@@ -30,22 +30,59 @@ const settingRoEEnforcement = "roe_enforcement"
 // newRoEConfig 把 settings 里的 roe_enforcement 与 task_scope(官方范围,不含
 // pending_scope)接到 guard。Scope 每次现读,不缓存,add_task_scope 即时生效。
 // pending_scope 只是范围扩张队列,不是出界行动硬闸。
+func globalRoEMode(pg *db.DB) string {
+	if pg == nil {
+		return "warn"
+	}
+	v, _, _ := pg.GetSetting(settingRoEEnforcement)
+	return normalizeRoEMode(v)
+}
+
+func maxRoEMode(a, b string) string {
+	rank := map[string]int{"off": 0, "warn": 1, "strict": 2}
+	a = normalizeRoEMode(a)
+	b = normalizeRoEMode(b)
+	if rank[b] > rank[a] {
+		return b
+	}
+	return a
+}
+
+// taskRoEMode resolves the effective per-task mode. The global setting is the
+// ceiling only in the permissive direction: high-risk engagement profiles may
+// tighten it (e.g. HackerOne defaults to strict), but never loosen it.
+func taskRoEMode(pg *db.DB, taskID int64) string {
+	mode := globalRoEMode(pg)
+	if pg == nil || taskID <= 0 {
+		return mode
+	}
+	profile, _, err := pg.TaskEngagement(taskID)
+	if err != nil {
+		// Unknown task/profile state must not silently stay permissive.
+		return maxRoEMode(mode, "warn")
+	}
+	switch profile {
+	case db.ProfileHackerOne, db.ProfileProdSensitive, db.ProfileInternalRedTeam:
+		return maxRoEMode(mode, "strict")
+	default:
+		return mode
+	}
+}
+
 func newRoEConfig(pg *db.DB) guard.RoEConfig {
 	if pg == nil {
 		return guard.RoEConfig{}
 	}
 	return guard.RoEConfig{
-		Mode: func() string {
-			v, _, _ := pg.GetSetting(settingRoEEnforcement)
-			return v
+		ModeForTask: func(taskID int64) string {
+			return taskRoEMode(pg, taskID)
 		},
 		Scope: func(taskID int64) ([]guard.ScopeRule, error) {
 			rows, err := pg.Assets().ListTaskScope(taskID)
 			if err != nil {
 				return nil, err // 读失败交给 guard:strict 不得当成空范围放行
 			}
-			modeVal, _, _ := pg.GetSetting(settingRoEEnforcement)
-			return resolveTaskScopeRules(pg, rows, modeVal)
+			return resolveTaskScopeRules(pg, rows, taskRoEMode(pg, taskID))
 		},
 		TaskIDOf: func(ctx context.Context) int64 {
 			return agent.RunInfoFrom(ctx).TaskID
@@ -145,19 +182,18 @@ func normalizeRoEMode(raw string) string {
 	}
 }
 
-func (s *Server) roeMode() string {
+func (s *Server) roeMode(taskID int64) string {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return "warn"
 	}
-	raw, _, _ := s.m.pg.GetSetting(settingRoEEnforcement)
-	return normalizeRoEMode(raw)
+	return taskRoEMode(s.m.pg, taskID)
 }
 
 // roeVerdictFor 是会话、隧道与任务代理共用的范围判定内核。
 // off 直接 ScopeUnknown；taskID<=0 或 host 为空也是 ScopeUnknown 且 err==nil；
 // ListTaskScope 失败返回 ScopeUnknown 与 err，由调用方按 strict/warn 决定。
 func (s *Server) roeVerdictFor(taskID int64, host string) (guard.ScopeVerdict, string, error) {
-	mode := s.roeMode()
+	mode := s.roeMode(taskID)
 	if mode == "off" {
 		return guard.ScopeUnknown, mode, nil
 	}

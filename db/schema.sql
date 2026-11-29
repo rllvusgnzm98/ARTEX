@@ -536,6 +536,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    engagement_profile TEXT NOT NULL DEFAULT 'generic',
+    policy_overrides JSONB NOT NULL DEFAULT '{}',
     footprint_pace BOOLEAN NOT NULL DEFAULT true,
     footprint_min_touch BOOLEAN NOT NULL DEFAULT true,
     footprint_no_dirty_data BOOLEAN NOT NULL DEFAULT true,
@@ -563,6 +565,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 交战形态与任务级策略快照；补旧库。generic 为保守默认，不能由 worker prompt 自行放宽。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS engagement_profile TEXT NOT NULL DEFAULT 'generic';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS policy_overrides JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_pace BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_min_touch BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_no_dirty_data BOOLEAN NOT NULL DEFAULT true;
@@ -1523,6 +1528,157 @@ CREATE TABLE IF NOT EXISTS tunnels (
 CREATE INDEX IF NOT EXISTS idx_tunnels_task ON tunnels(task_id);
 CREATE INDEX IF NOT EXISTS idx_tunnels_state ON tunnels(state);
 
+-- =====================================================================
+-- 交战治理状态（engagement governance，只追加 IF NOT EXISTS）
+-- =====================================================================
+-- route_health 描述端到端链路可用性，区别于 tunnels.state 的部署状态。
+-- layer 拆分“目标本身死了”和“我方接入通道死了”：
+-- host_liveness=目标存活，transport=端到端传输，access_channel=shell/webshell/隧道入口。
+CREATE TABLE IF NOT EXISTS route_health (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    route_key TEXT NOT NULL,
+    layer TEXT NOT NULL DEFAULT 'transport'
+        CHECK (layer IN ('host_liveness','transport','access_channel')),
+    src_host TEXT NOT NULL DEFAULT '',
+    dst_host TEXT NOT NULL DEFAULT '',
+    dst_port INT NOT NULL DEFAULT 0,
+    transport TEXT NOT NULL DEFAULT '',
+    tunnel_id BIGINT REFERENCES tunnels(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (status IN ('unknown','healthy','degraded','dead','recovery')),
+    consecutive_failures INT NOT NULL DEFAULT 0,
+    last_ok_at TIMESTAMPTZ,
+    last_fail_at TIMESTAMPTZ,
+    last_error TEXT NOT NULL DEFAULT '',
+    evidence_node_id BIGINT,
+    owner_intent BIGINT,
+    recovery_attempts INT NOT NULL DEFAULT 0,
+    recovery_cooldown_until TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, route_key, layer)
+);
+CREATE INDEX IF NOT EXISTS idx_route_health_task_status ON route_health(task_id, layer, status);
+-- Existing deployments created before layer was introduced.
+ALTER TABLE route_health ADD COLUMN IF NOT EXISTS layer TEXT NOT NULL DEFAULT 'transport';
+ALTER TABLE route_health DROP CONSTRAINT IF EXISTS route_health_task_id_route_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_route_health_task_key_layer ON route_health(task_id, route_key, layer);
+
+-- task_watchers 把“等某个目标恢复/事件出现”的值守从普通 intent 中拆出来。
+-- worker/脚本只上报 probe 结果；命中后由平台一次性生成 trigger intent。
+CREATE TABLE IF NOT EXISTS task_watchers (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    watcher_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    targets JSONB NOT NULL DEFAULT '[]'::jsonb,
+    probe_spec JSONB NOT NULL DEFAULT '{}'::jsonb,
+    interval_seconds INT NOT NULL DEFAULT 600,
+    ttl_seconds INT NOT NULL DEFAULT 0,
+    next_run_at TIMESTAMPTZ,
+    last_run_at TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','paused','triggering','triggered','expired','disabled','error')),
+    trigger_action JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_result TEXT NOT NULL DEFAULT '',
+    trigger_intent BIGINT,
+    trigger_payload JSONB,
+    triggered_at TIMESTAMPTZ,
+    owner_intent BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, watcher_key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_watchers_task_status ON task_watchers(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_task_watchers_next_run ON task_watchers(status, next_run_at)
+    WHERE status='active' AND next_run_at IS NOT NULL;
+
+-- artifact provenance：区分目标原生证据与 worker/platform 投放物，防止自证循环。
+CREATE TABLE IF NOT EXISTS task_artifacts (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    artifact_key TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (origin IN ('target_native','worker_created','platform_created','unknown')),
+    kind TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT '',
+    remote_path TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    size_bytes BIGINT NOT NULL DEFAULT 0,
+    producer_intent BIGINT,
+    source_tool TEXT NOT NULL DEFAULT '',
+    cleanup_state TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (cleanup_state IN ('unknown','none','pending','removed','failed')),
+    sensitivity TEXT NOT NULL DEFAULT 'normal'
+        CHECK (sensitivity IN ('normal','sensitive','credential','loot')),
+    metadata JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, artifact_key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_origin ON task_artifacts(task_id, origin);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_cleanup ON task_artifacts(task_id, cleanup_state);
+
+-- objective evidence ledger：goal 闭合必须引用结构化、可归因证据。
+CREATE TABLE IF NOT EXISTS objective_evidence (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    goal_node_id BIGINT NOT NULL,
+    evidence_node_id BIGINT NOT NULL,
+    proof_type TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'observed'
+        CHECK (confidence IN ('observed','inferred','unverified')),
+    provenance TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (provenance IN ('target_native','worker_created','platform_created','unknown')),
+    scope_status TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (scope_status IN ('in_scope','out_of_scope','unknown','excluded')),
+    artifact_ids JSONB NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(goal_node_id, evidence_node_id, proof_type)
+);
+CREATE INDEX IF NOT EXISTS idx_objective_evidence_task ON objective_evidence(task_id, goal_node_id);
+
+-- coverage matrix：已测/未测/受阻/不可复验分离，避免重复全量扫描。
+CREATE TABLE IF NOT EXISTS coverage_items (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    dimension TEXT NOT NULL,
+    subject_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('untested','negative','inconclusive','blocked','confirmed','out_of_scope','not_attempted_due_to_risk','stale')),
+    method TEXT NOT NULL DEFAULT '',
+    artifact_hash TEXT NOT NULL DEFAULT '',
+    producer_intent BIGINT,
+    evidence_node_id BIGINT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, dimension, subject_key, method)
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_items_status ON coverage_items(task_id, status);
+
+-- hypothesis ledger：每条高成本假设有证伪器、最便宜下一测与成本预算。
+CREATE TABLE IF NOT EXISTS task_hypotheses (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    statement TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open','supported','weakened','disproved','blocked','closed')),
+    falsifier TEXT NOT NULL DEFAULT '',
+    cheapest_next_test TEXT NOT NULL DEFAULT '',
+    evidence_for JSONB NOT NULL DEFAULT '[]',
+    evidence_against JSONB NOT NULL DEFAULT '[]',
+    cost_budget_tokens INT NOT NULL DEFAULT 0,
+    cost_used_tokens INT NOT NULL DEFAULT 0,
+    expected_yield TEXT NOT NULL DEFAULT '',
+    owner_intent BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_hypotheses_status ON task_hypotheses(task_id, status);
 
 -- =====================================================================
 -- 凭据库（PR-H, 只追加 IF NOT EXISTS）

@@ -412,6 +412,11 @@ func (s *AssetStore) AddAutoScopeCtx(ctx context.Context, taskID int64, assetTyp
 		return err
 	}
 	decision, pendingKind, pendingVal := evaluateAutoScope(existing, cand)
+	if decision == autoScopePending {
+		if policy, err := s.db.TaskPolicy(taskID); err == nil && policy.ScopeExpansion == "auto" {
+			return s.upsertTaskScope(cand)
+		}
+	}
 	switch decision {
 	case autoScopeAllow:
 		return s.upsertTaskScope(cand)

@@ -91,6 +91,9 @@ type RoEConfig struct {
 	// Mode returns the enforcement mode from settings 键 roe_enforcement:
 	// "off" | "warn" | "strict". 空/未知值按 warn(默认)。
 	Mode func() string
+	// ModeForTask optionally refines Mode per task (engagement profile/policy may
+	// tighten but never loosen the global setting). nil falls back to Mode.
+	ModeForTask func(taskID int64) string
 	// Scope returns the task's registered scope rules; server 装配时从
 	// db task_scope 拉取。空列表且 err==nil = 未登记/空范围 → Unknown → 放行
 	// (warn 与 strict 都是既定语义)。err!=nil 表示 ListTaskScope 读失败,
@@ -113,11 +116,17 @@ func (g *Guard) SetRoE(cfg RoEConfig) {
 }
 
 // roeMode normalizes the configured mode; 默认 warn。
-func (c RoEConfig) mode() string {
-	if c.Mode == nil {
+func (c RoEConfig) mode(taskID int64) string {
+	raw := ""
+	if c.ModeForTask != nil {
+		raw = c.ModeForTask(taskID)
+	} else if c.Mode != nil {
+		raw = c.Mode()
+	}
+	if raw == "" {
 		return "warn"
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Mode())) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "off":
 		return "off"
 	case "strict":
@@ -138,13 +147,13 @@ func (g *Guard) checkRoE(ctx context.Context, ev hook.Event, cmd string) (hook.R
 	if cfg.Scope == nil {
 		return hook.Result{}, false
 	}
-	mode := cfg.mode()
-	if mode == "off" {
-		return hook.Result{}, false
-	}
 	var taskID int64
 	if cfg.TaskIDOf != nil {
 		taskID = cfg.TaskIDOf(ctx)
+	}
+	mode := cfg.mode(taskID)
+	if mode == "off" {
+		return hook.Result{}, false
 	}
 	if taskID <= 0 {
 		return hook.Result{}, false // 非任务运行(chat 等),无范围可查 → Unknown → 放行

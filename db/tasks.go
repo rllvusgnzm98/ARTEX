@@ -52,6 +52,10 @@ type Task struct {
 	// overview 只给计数。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
 	CoverageEnabled bool `json:"coverage_enabled"`
+	// EngagementProfile/PolicyOverrides are the task's operating boundary snapshot.
+	// They are set at creation and must not be widened by worker/model output.
+	EngagementProfile string          `json:"engagement_profile"`
+	PolicyOverrides   json.RawMessage `json:"policy_overrides"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -188,6 +192,10 @@ type TaskCreateOptions struct {
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
 	// 路径(编排 spawn、老 API)沿用原行为。仅 web 创建任务时可显式传 false 关闭。
 	CoverageEnabled *bool
+	// EngagementProfile selects the task's policy defaults; empty resolves to generic.
+	// PolicyOverrides is a validated creation-time snapshot, not a worker-editable field.
+	EngagementProfile string
+	PolicyOverrides   json.RawMessage
 	// Footprint 开关仅创建时设置;nil=默认开(true)。
 	FootprintPace          *bool
 	FootprintMinTouch      *bool
@@ -253,6 +261,13 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	footprintNoDirtyData := opts.FootprintNoDirtyData == nil || *opts.FootprintNoDirtyData
 	footprintNoDestructive := opts.FootprintNoDestructive == nil || *opts.FootprintNoDestructive
 	footprintNoHarmOthers := opts.FootprintNoHarmOthers == nil || *opts.FootprintNoHarmOthers
+	opts.EngagementProfile = NormalizeEngagementProfile(opts.EngagementProfile)
+	if len(opts.PolicyOverrides) == 0 {
+		opts.PolicyOverrides = json.RawMessage(`{}`)
+	}
+	if _, err := ResolveEngagementPolicy(opts.EngagementProfile, opts.PolicyOverrides); err != nil {
+		return nil, err
+	}
 	var categoryName string
 	if opts.CategoryID != nil {
 		if *opts.CategoryID <= 0 {
@@ -279,12 +294,14 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		CollectionIDs:  append([]int64(nil), opts.CollectionIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled:   coverageEnabled,
+		EngagementProfile: opts.EngagementProfile,
+		PolicyOverrides:   append(json.RawMessage(nil), opts.PolicyOverrides...),
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, footprint_pace, footprint_min_touch, footprint_no_dirty_data, footprint_no_destructive, footprint_no_harm_others)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, footprintPace, footprintMinTouch, footprintNoDirtyData, footprintNoDestructive, footprintNoHarmOthers).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, engagement_profile, policy_overrides, footprint_pace, footprint_min_touch, footprint_no_dirty_data, footprint_no_destructive, footprint_no_harm_others)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.EngagementProfile, string(opts.PolicyOverrides), footprintPace, footprintMinTouch, footprintNoDirtyData, footprintNoDestructive, footprintNoHarmOthers).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -455,11 +472,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(engagement_profile,'generic'), COALESCE(policy_overrides,'{}'::jsonb), first_run_at, deadline_at`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.EngagementProfile, &t.PolicyOverrides, &t.FirstRunAt, &t.DeadlineAt); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil

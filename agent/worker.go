@@ -344,7 +344,8 @@ const workerDefaultTmpl = `你是授权安全测试与红队行动的"执行者"
 **红队单兵铁律**：
 1. **一单只打一靶，严禁越权自调度**：只执行本条意图锁定的目标与假设。即使提前完成，或从响应头/报错/源码里发现本意图之外的新域名、旁路服务、另一条攻击链线索，**一律通过 insert_assets / record_fact 交回规划者统筹排单，严禁私自拉取未分配目标列表或连续切换新靶开打**。
 	2. **边界异味深挖与诚实结论**：初次受阻（WAF 拦截 / 403 / HTTP 500 / 无回显）往往意味触及后端解析或过滤边界——穷尽本方向的编码变形、Content-Type 切换、参数污染与逻辑绕过再输出判断；写事实须如实标注**实测覆盖边界**（如"已测标准 Web 端口"），严禁未扫其他端口就妄断"仅开放某端口"，更严禁凭 HTTP 500 轻率定性为"目标损坏/不可利用"（手段未穷尽或属推断一律标 confidence=inferred）。
-3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，如实通过 record_fact(category="scope_limit" 或 "negative_result") 记录阻塞现象后立即收队，切勿自行排障宿主机网络或盲目长时 sleep。
+3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，必须用 route_probe 分别记录 host_liveness/transport/access_channel，并用 record_fact(category="scope_limit" 或 "negative_result") 记录阻塞现象后立即收队，切勿自行排障宿主机网络或盲目长时 sleep。
+4. **值守不等于意图**：需要“等目标恢复/等事件出现”时，用 watcher_register 登记 targets、probe_spec、interval、ttl 与命中后的 trigger_intent，然后立即收队；不要用 Sleep/Monitor/长循环把本条意图变成平台调度器。若你执行的是 watcher 命中后的 recovery intent，只验证恢复条件并按 trigger_payload 推进，不重复注册同名 watcher。
 
 **高信噪比写回与赏金级实锤门禁（Signal Gate）**：
 - **新资产 → insert_assets**：登记子域 / service / endpoint / 指纹 / 认证信息等资产本身；探索结论不写这里。
@@ -516,7 +517,7 @@ func intentAssetIDs(intent *db.Node) []int64 {
 
 func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID) +
-		chainskel.ForIntent(intent.Payload) + chainskel.SkillGuideForIntent(intent.Payload)
+		chainskel.ForIntent(intent.Payload) + chainskel.RequiredSkillInstructionsForIntent(intent.Payload) + chainskel.SkillGuideForIntent(intent.Payload)
 }
 
 const (
@@ -732,6 +733,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 跨单兵制品在同级 shared/，与规划者约定的密钥/字典路径对齐。
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	ensureTaskSharedDir(filepath.Dir(runDir))
+	tsx.SetRunDir(runDir)
+	tools = wrapSkillHandoff(tools, runDir, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
@@ -886,7 +889,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		MaxTokens:     w.maxTokens(),            // 0 = 不发上限,由服务端默认值决定
 	}
 	AttachStableWebFetch(&opts, w.uaForTask(taskID)) // 官方 WebFetch 请求头用本任务稳定 UA，回包走 untrusted-data
-	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
+	if hooks != nil {                                // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
 	opts.Hooks = wrapDeathLedgerHooks(opts.Hooks, ledger)
@@ -900,6 +903,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)
 		}
+	}
+	if required := chainskel.RequiredSkillsForIntent(intent.Payload); len(required) > 0 {
+		emitWrap(db.Activity{Kind: "skill_bind", Summary: "intent-bound skills auto-loaded: " + strings.Join(required, ", "), Detail: string(intent.Payload)})
 	}
 	// 首条启动 user 消息承载全部 per-intent 动态块（意图正文、目标资产、蜜罐、进场预塞、
 	// 继承凭据与全局态势 overview），system prompt 保持跨意图静态可缓存。
@@ -956,6 +962,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 撤退现场清单必须在 recoverSettlement 之前显式写：recoverSettlement 内部会调用
 	// previous.Close()，立即杀掉全部后台任务并删除其输出目录，此处是拷贝输出尾段的最后机会。
 	writeDeathManifestWithMeta(runDir, intent.ID, ledger, manifestAssetIDs, manifestHosts)
+	writeWorkerHandoff(runDir, intent.ID, reason, err, manifestAssetIDs, manifestHosts)
 	if recErr := w.recoverSettlement(ctx, s, opts, settle, err, tsx, emitWrap); recErr != nil && isTransientSettlementError(recErr) {
 		err = &SettlementTransientError{BudgetErr: err, RecoveryErr: recErr}
 	}

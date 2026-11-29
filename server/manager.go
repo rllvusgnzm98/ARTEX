@@ -62,6 +62,8 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	EngagementProfile    string                 `json:"engagement_profile"`     // 交战形态快照(创建时定)
+	PolicyOverrides      json.RawMessage        `json:"policy_overrides"`       // 任务级策略覆盖快照
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -259,6 +261,8 @@ type Manager struct {
 	// taskProxy 按任务 MITM 实例管理器（见 taskproxy.go）；nil = 关闭。
 	// 不得用进程级 SetUpstream 让任务互相踩踏上游。
 	taskProxy *taskProxyManager
+	// watcherCancel stops the platform watcher scheduler on Manager.Close.
+	watcherCancel context.CancelFunc
 }
 
 // Settings keys the UI toggles at runtime.
@@ -502,6 +506,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
+	watcherCtx, watcherCancel := context.WithCancel(context.Background())
+	m.watcherCancel = watcherCancel
+	go m.runTaskWatchers(watcherCtx)
 	return m, nil
 }
 
@@ -916,6 +923,10 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 }
 
 func (m *Manager) Close() error {
+	if m.watcherCancel != nil {
+		m.watcherCancel()
+		m.watcherCancel = nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.taskProxy != nil {
@@ -965,12 +976,11 @@ func (m *Manager) InvalidateProxyRoE(taskID int64) {
 // proxyRoEDeps wires the task proxy host gate to settings, task_scope and activity.
 func (m *Manager) proxyRoEDeps() roeGateDeps {
 	return roeGateDeps{
-		mode: func() string {
+		mode: func(taskID int64) string {
 			if m == nil || m.pg == nil {
 				return ""
 			}
-			v, _, _ := m.pg.GetSetting(settingRoEEnforcement)
-			return v
+			return taskRoEMode(m.pg, taskID)
 		},
 		scope: func(taskID int64) ([]guard.ScopeRule, error) {
 			if m == nil || m.pg == nil {
@@ -980,8 +990,7 @@ func (m *Manager) proxyRoEDeps() roeGateDeps {
 			if err != nil {
 				return nil, err
 			}
-			modeVal, _, _ := m.pg.GetSetting(settingRoEEnforcement)
-			return resolveTaskScopeRules(m.pg, rows, modeVal)
+			return resolveTaskScopeRules(m.pg, rows, taskRoEMode(m.pg, taskID))
 		},
 		warn: m.recordProxyRoEWarn,
 	}
@@ -1092,8 +1101,10 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		CoverageEnabled:   pt.CoverageEnabled,
+		EngagementProfile: pt.EngagementProfile,
+		PolicyOverrides:   append(json.RawMessage(nil), pt.PolicyOverrides...),
+		FirstRunAt:        unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: g, notify: make(chan struct{}, 1),
 	}
 }

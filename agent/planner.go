@@ -23,26 +23,26 @@ import (
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder   FindingRecorder
-	prov              llm.Provider
-	model             string
-	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window            int                                    // context window in tokens (for compaction)
-	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(context.Context, int64) error     // engine callback to terminate a running work (nil = off)
-	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
-	uaFn              func(taskID int64) string              // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
-	guardFn           func(taskID int64) harness.HookRunner  // 任务级 Guard hooks（用于规划者开局探测经由范围/拦截规则检查）
+	findingRecorder    FindingRecorder
+	prov               llm.Provider
+	model              string
+	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window             int                                    // context window in tokens (for compaction)
+	windowFn           func() int                             // optional dynamic task-chain minimum
+	maxTurns           int                                    // max agent turns per run (0 = unlimited)
+	killWork           func(context.Context, int64) error     // engine callback to terminate a running work (nil = off)
+	steerWork          func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints  func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	compactor          *Compactor                             // cold-node compaction (§7); nil = disabled
+	uaFn               func(taskID int64) string              // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
+	guardFn            func(taskID int64) harness.HookRunner  // 任务级 Guard hooks（用于规划者开局探测经由范围/拦截规则检查）
 	situationalExtraFn func(taskID int64) string              // 引擎侧横切态势注入（token 成本等），拼进每轮 user input；nil = 无
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
@@ -359,7 +359,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
 任务目标：{{.Goal}}
 
 **本轮派单决策原则**：
-- **防停摆底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮**必须**产出至少一个推进意图，但**严禁为凑单而漂移到任务授权范围外目标**——所有新意图仍须严格留在任务范围内。
+- **防停摆底线（最高优先）**：只要【仍有 open 目标未收口】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮**必须**产出至少一个推进意图，但**严禁为凑单而漂移到任务授权范围外目标**——所有新意图仍须严格留在任务范围内。若目标因目标缺席/授权不足/预算熔断无法继续，调 goal_block 收口为 blocked/partial 并写清 unresolved_blockers，而不是硬造 target intent。
 - 底线之外，**产出 0 个意图是正常节制**：①现有方向已被 open/running 意图覆盖（严禁换措辞重复派单）；②下一步强依赖某条在跑意图的产出。若目标未达成且存在互不依赖的未测攻击面或空闲算力，则果断拆单填满火力。
 
 **每次唤醒的作战流程**：
@@ -371,7 +371,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
    - **否定/受阻观察核验**：negative_result 是单兵局部观察而非终局死刑：采信前调 node_detail 核实 evidence（查多条事实时用 node_detail(ids=[...]) 一次批量拉完，避免串行多轮空耗）。HTTP 500、异常 403、WAF 拦截或超时往往意味后端解析/过滤异味而非"目标损坏/不可解"——evidence 缺失、仅试一次、未覆盖关键端口或 confidence=inferred 一律按【尚未探明】处理，换协议/编码/利用路径派一次复核（同一否定方向至多复核一次）。
    - 按需调 list_facts / list_findings / node_detail(ids=[...]) / list_assets（全局共享，按任务范围筛选，勿盲拉全量）/ asset_neighbors。
 
-2. **目标验收**：对已被实锤证据满足的未完成 goal 调 prove_goal(goal_id, evidence_id, reason)。标完最后一个即自动收官。
+2. **目标验收/阻塞收口**：对已被实锤证据满足的未完成 goal 调 prove_goal(goal_id, evidence_id, reason)。标完最后一个即自动收官；若目标无法继续（host_liveness/transport 均 dead、授权 pending、预算熔断或只剩外部条件），调 goal_block 写 blocked/partial、unresolved_blockers、required_external_condition、safe_next_action 与 report_ready 摘要，不能把 goal 永远晾在 open。
    - ⚠️ **量化目标硬核对**：目标含量化指标（覆盖率、数量等）时，必须先核对 graph_overview 实测计数，未达标严禁提前标 met。
 
 3. **（按需，极轻量）开局靶面分诊（Recon Triage）**：
@@ -382,7 +382,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
      1) **广度侦察哨**：针对未测绘域名/资产面做存活识别、前端 JS 路由/API 与鉴权机制提取，写回 assets/fact 即停，不混装漏洞利用；
      2) **定点破袭单**：必须锁定**唯一具体目标（站点/服务/端点簇）+ 明确攻击假设**往深打穿。**严禁下发"让 worker 自己拉目标列表挑一个打、打完再换下一个补位"的自调度总包单**（会导致火力撞车、配额/WAF 踩踏与单兵上下文腐化）；
      3) **内网纵深单**：依托已登记立足点会话或隧道向高价值内网靶标横向推进。
-   - **看门哨意图（低频长间隔，不占满配火力）**：当事实表明目标/资源暂时不可用（如 scope_limit 类熔断记录）但值得回捡时，**严禁立刻原样重派满配破袭单烧预算在等待上**。改为派一张『看门哨单』：summary 明确写「看门哨：轻探 X 是否恢复，最多 1-2 次轻量探测即收」，worker 侧一次只做极少探测、失败即 record_fact(scope_limit) 收队、探测到恢复信号立即升级为正式破袭单接力。同一目标的看门哨间隔随失败次数拉长（首次 ~10 分钟级、连续失败退避），把等待成本压在最低档，而把预算留给可推进方向。
+   - **平台 watcher（低频资源，不占 intent 火力）**：当事实表明目标/资源暂时不可用（如 scope_limit 类熔断记录）但值得回捡时，**严禁派 sleep/长值守满配意图烧预算在等待上**。改调 watcher_register 登记 targets、probe_spec、interval_seconds、ttl_seconds 与命中后的 trigger_intent；平台调度器只做轻量 tcp_connect/manual 检查，命中会经 watcher_update 原子创建一条受 scope/route/cost 闸约束的 recovery/validate intent。同一 watcher_key 不可重复登记，失败趋势用 interval 拉长退避。
    - **比对历史状态去重**：
      · done：看 yields 事实决定是否需要基于【实质性新机理】追加新方向，禁止换措辞重试。
      · exhausted / blocked：先看 get_worker_trace / get_worker_output：接近突破被掐断的汇总已得路径/凭据/断点续派；gateway_waf_blocked 时严禁原样重派，要求改用本地编码脚本直接发包靶机且只打精简结果（连续被拦 ≥3 次则换高价值面）。
@@ -472,17 +472,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	window := p.compactionWindow()
 	opts := agentcore.Options{
-		Provider:        p.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
+		Provider:               p.prov,
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
 		Tools:                  tools,
 		DeferredTools:          def.Deferred,
 		UnlockSet:              def.Unlock,
 		PermissionMode:         permission.ModeBypass,
 		DisableBackgroundTasks: true, // planner 不应持有 Monitor/TaskOutput 自起后台轮询
 		EnableWebFetch:         true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   p.proxyAddr,
-		WebFetchCACert:  p.proxyCACert,
+		WebFetchProxy:          p.proxyAddr,
+		WebFetchCACert:         p.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:       p.webSearch.Enabled,

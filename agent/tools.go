@@ -146,6 +146,10 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// runDir is the per-intent worker directory used by handoff_update. Empty for
+	// planner/main tools, where the handoff tool must be unavailable rather than
+	// silently writing into a task-level directory.
+	runDir string
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -164,6 +168,9 @@ func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).
 func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
+
+// SetRunDir binds the per-intent run directory used by worker handoff_update.
+func (t *ToolSet) SetRunDir(dir string) { t.runDir = strings.TrimSpace(dir) }
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
 func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
@@ -480,7 +487,13 @@ func (t *ToolSet) graphOverviewDataFrom(g *graphSnapshot) map[string]any {
 	for _, g := range goals {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		item := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
+		for _, key := range []string{"terminal_reason", "unresolved_blockers", "required_external_condition", "safe_next_action", "report_ready", "report_summary"} {
+			if v, ok := p[key]; ok {
+				item[key] = v
+			}
+		}
+		gsum = append(gsum, item)
 	}
 	out["goals"] = gsum
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
@@ -1330,7 +1343,39 @@ type intentItem struct {
 	ParentIDs     []json.RawMessage `json:"parent_ids"`
 	Priority      int               `json:"priority"`
 	ChainTags     []string          `json:"chain_tags"`
+	ExecutionMode string            `json:"execution_mode"`
+	RouteKey      string            `json:"route_key"`
+	RouteLayer    string            `json:"route_layer"`
 	NestedIntents json.RawMessage   `json:"intents"`
+}
+
+func normalizeIntentExecutionMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		mode = "target"
+	}
+	switch mode {
+	case "target", "recon", "validate", "exploit", "post_exploitation":
+		return mode, nil
+	case "cleanup", "recovery", "offline", "analysis":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("execution_mode %q 非法：可取 target|recon|validate|exploit|post_exploitation|cleanup|recovery|offline|analysis", raw)
+	}
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func targetFacingIntentMode(mode string) bool {
+	switch mode {
+	case "target", "recon", "validate", "exploit", "post_exploitation":
+		return true
+	default:
+		return false
+	}
 }
 
 func isPlaceholderIntentSummary(s string) bool {
@@ -1390,6 +1435,13 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 	if err := chainskel.ValidateChainTags(tags); err != nil {
 		return 0, err
 	}
+	execMode, err := normalizeIntentExecutionMode(it.ExecutionMode)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
+		return 0, err
+	}
 	anchors := pidList(it.AssetIDs)
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
@@ -1406,12 +1458,86 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
-	payload := map[string]any{"summary": it.Summary}
+	if t.as != nil && targetFacingIntentMode(execMode) {
+		policy, err := t.as.TaskPolicy(t.taskID)
+		if err != nil {
+			return 0, fmt.Errorf("任务策略读取失败，target-facing 意图已 fail closed：%w", err)
+		}
+		if policy.CostBudgetTokens > 0 {
+			used, err := t.as.TaskTokenUsage(t.taskID)
+			if err != nil {
+				return 0, fmt.Errorf("成本计量读取失败，target-facing 意图已 fail closed：%w", err)
+			}
+			if used >= int64(policy.CostBudgetTokens) {
+				return 0, fmt.Errorf("任务成本预算已耗尽(%d/%d tokens)：禁止继续派 target-facing 意图，只能派 offline/analysis/cleanup/recovery", used, policy.CostBudgetTokens)
+			}
+		}
+		if policy.MaxTargetIntents > 0 {
+			count, err := t.as.CountTargetFacingIntents(t.taskID)
+			if err != nil {
+				return 0, fmt.Errorf("target-facing 意图预算读取失败，已 fail closed：%w", err)
+			}
+			if count >= policy.MaxTargetIntents {
+				return 0, fmt.Errorf("target-facing 意图数已达任务预算上限 %d：只能派 offline/analysis/cleanup/recovery", policy.MaxTargetIntents)
+			}
+		}
+	}
+	if t.as != nil && targetFacingIntentMode(execMode) && strings.TrimSpace(it.RouteKey) != "" {
+		var layers []string
+		if strings.TrimSpace(it.RouteLayer) != "" {
+			layers = append(layers, it.RouteLayer)
+		}
+		if !t.as.RouteAllowsTarget(t.taskID, it.RouteKey, layers...) {
+			return 0, fmt.Errorf("意图「%s」使用的 route %s(%s) 当前不可用于 target-facing 执行（dead/recovery）：请改派 recovery/offline/cleanup intent", it.Summary, it.RouteKey, strings.TrimSpace(it.RouteLayer))
+		}
+	}
+	if t.as != nil && len(anchors) > 0 && targetFacingIntentMode(execMode) {
+		blockedRoutes, err := t.as.RouteBlockedAssets(t.taskID, anchors)
+		if err != nil {
+			return 0, fmt.Errorf("链路健康校验失败：%w", err)
+		}
+		if len(blockedRoutes) > 0 {
+			var b strings.Builder
+			for _, d := range blockedRoutes {
+				fmt.Fprintf(&b, "\n - asset #%d %s：%s", d.AssetID, d.Host, d.Reason)
+			}
+			return 0, fmt.Errorf("意图「%s」绑定的资产已无可用 target-facing 链路：%s；只能派 recovery/offline/cleanup intent", it.Summary, b.String())
+		}
+		decisions, err := t.as.CheckAssetsAuthorized(t.taskID, anchors)
+		if err != nil {
+			return 0, fmt.Errorf("任务策略/授权范围校验失败：%w", err)
+		}
+		var b strings.Builder
+		for _, d := range decisions {
+			switch d.Decision {
+			case "pending":
+				fmt.Fprintf(&b, "\n - asset #%d %s：仍在 pending_scope(%s:%s)，批准前不能派发 target-facing 意图", d.AssetID, d.Host, d.Kind, d.Value)
+			case "excluded", "invalid":
+				fmt.Fprintf(&b, "\n - asset #%d %s：%s", d.AssetID, d.Host, d.Reason)
+			}
+		}
+		if b.Len() > 0 {
+			return 0, fmt.Errorf("意图「%s」绑定的资产未获得目标执行授权(execution_mode=%s)：%s", it.Summary, execMode, b.String())
+		}
+	}
+	payload := map[string]any{"summary": it.Summary, "execution_mode": execMode}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
 	if len(tags) > 0 {
 		payload["chain_tags"] = tags
+	}
+	if required := chainskel.RequiredSkillsForIntent(mustJSON(payload)); len(required) > 0 {
+		payload["required_skills"] = required[:min(2, len(required))]
+	}
+	if strings.TrimSpace(it.RouteKey) != "" {
+		payload["route_key"] = strings.TrimSpace(it.RouteKey)
+	}
+	if strings.TrimSpace(it.RouteLayer) != "" {
+		if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
+			return 0, err
+		}
+		payload["route_layer"] = strings.ToLower(strings.TrimSpace(it.RouteLayer))
 	}
 	id, err := t.ts.AddIntentCtx(ctx, payload, priority, anchors, "planner")
 	if err != nil {
@@ -1462,11 +1588,14 @@ func validateAtomicPlannerIntent(summary string) error {
 
 func (t *ToolSet) addIntent() actool.CoreTool {
 	itemProps := map[string]any{
-		"summary":    str("一句话描述本条意图（动作类型 + 唯一目标资产 + 要验证的具体假设/关注点）；禁止只写“批量派单”之类空壳标题或让 worker 自行挑选目标。"),
-		"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（凡针对已知具体资产必传，0/1/多个；是 graph_overview.task_assets 或 list_assets 返回的资产 id，不是探索节点 id）：只要方向围绕某些具体资产就务必传上——用于覆盖去重、把意图连入资产链路，并让执行结论自动回锚到对应资产。仅当纯开局全局侦察、确实没有具体目标资产时才留空。"},
-		"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
-		"priority":   intp("优先级 0-10，默认5"),
-		"chain_tags": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "【强烈建议传】本方向的主要攻击面标签，决定 worker 进场注入哪套反问决策链骨架（" + strings.Join(chainskel.Categories, "/") + "）。**至多 2 个**，合法标签按序注入对应骨架（单类约 4K 封顶），主要攻击面放首位；取值非法或超过 2 个会直接报错。只描述攻击面，不是优先级。"},
+		"summary":        str("一句话描述本条意图（动作类型 + 唯一目标资产 + 要验证的具体假设/关注点）；禁止只写“批量派单”之类空壳标题或让 worker 自行挑选目标。"),
+		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（凡针对已知具体资产必传，0/1/多个；是 graph_overview.task_assets 或 list_assets 返回的资产 id，不是探索节点 id）：只要方向围绕某些具体资产就务必传上——用于覆盖去重、把意图连入资产链路，并让执行结论自动回锚到对应资产。仅当纯开局全局侦察、确实没有具体目标资产时才留空。"},
+		"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+		"priority":       intp("优先级 0-10，默认5"),
+		"chain_tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "【强烈建议传】本方向的主要攻击面标签，决定 worker 进场注入哪套反问决策链骨架（" + strings.Join(chainskel.Categories, "/") + "）。**至多 2 个**，合法标签按序注入对应骨架（单类约 4K 封顶），主要攻击面放首位；取值非法或超过 2 个会直接报错。只描述攻击面，不是优先级。"},
+		"execution_mode": str("执行模式，默认 target。target/recon/validate/exploit/post_exploitation 会真实触碰资产并做 scope/pending_scope 授权闸；offline/analysis/cleanup/recovery 只允许离线分析、链路恢复或清理，不得作为绕过授权的目标访问。"),
+		"route_key":      str("可选：本条意图依赖的 route_health.route_key。dead/recovery 路由禁止派 target-facing intent。"),
+		"route_layer":    str("可选：host_liveness|transport|access_channel；指定 route_key 时说明要复用哪一层。未填时只按 host/transport 阻断，不会因死 shell 误杀整条传输链路。"),
 	}
 	props := make(map[string]any, len(itemProps)+1)
 	for k, v := range itemProps {
@@ -1529,7 +1658,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 }
 
 func (t *ToolSet) listGoals() actool.CoreTool {
-	return t.readExpTool("list_goals", "列出本任务的目标节点及其状态（open/met），用于判断是否达成。",
+	return t.readExpTool("list_goals", "列出本任务的目标节点及终态（open/met/blocked/partial/abandoned/dismissed），用于判断达成或阻塞收口。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			g, _ := t.ts.ListByKind(db.KindGoal, 100)
@@ -1729,6 +1858,48 @@ func (t *ToolSet) evidenceAnchorIDs(evidenceNode *db.Node) []int64 {
 	return uniqueIDs(anchors)
 }
 
+// evidenceArtifactAttribution resolves artifact_paths/payload provenance. It
+// returns artifact ids plus the strongest known provenance. Self-created or
+// platform-created material must never be used as proof of target behavior.
+func (t *ToolSet) evidenceArtifactAttribution(evidenceNode *db.Node) ([]int64, string, error) {
+	provenance := "unknown"
+	if evidenceNode == nil {
+		return nil, provenance, nil
+	}
+	var p struct {
+		SubjectProvenance string   `json:"subject_provenance"`
+		ArtifactPaths     []string `json:"artifact_paths"`
+	}
+	_ = json.Unmarshal(evidenceNode.Payload, &p)
+	if pv := strings.ToLower(strings.TrimSpace(p.SubjectProvenance)); pv != "" {
+		provenance = pv
+		if pv == "worker_created" || pv == "platform_created" {
+			return nil, pv, fmt.Errorf("证据 #%d 的 subject_provenance=%s，不能作为目标原生完成证据", evidenceNode.ID, pv)
+		}
+	}
+	var ids []int64
+	if t.as == nil || t.taskID <= 0 {
+		return ids, provenance, nil
+	}
+	for _, path := range p.ArtifactPaths {
+		a, err := t.as.ArtifactByPath(t.taskID, path)
+		if err != nil {
+			return ids, provenance, err
+		}
+		if a == nil {
+			continue
+		}
+		ids = append(ids, a.ID)
+		if a.Origin == "worker_created" || a.Origin == "platform_created" {
+			return ids, a.Origin, fmt.Errorf("证据 #%d 引用制品 %s 的来源是 %s，不能作为目标原生完成证据", evidenceNode.ID, a.ArtifactKey, a.Origin)
+		}
+		if a.Origin == "target_native" {
+			provenance = "target_native"
+		}
+	}
+	return uniqueIDs(ids), provenance, nil
+}
+
 func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) error {
 	if evidenceNode == nil {
 		return fmt.Errorf("evidence_id #%d 不存在", ev)
@@ -1747,6 +1918,11 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 		if !strings.EqualFold(strings.TrimSpace(fp.Confidence), "observed") {
 			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 confidence=%q 不是 \"observed\"，不能作为目标达成的实锤证据（请提供直接观测到的 observed 事实或已确认的 finding）", ev, strings.TrimSpace(fp.Confidence))
 		}
+	}
+	if _, provenance, err := t.evidenceArtifactAttribution(evidenceNode); err != nil {
+		return fmt.Errorf("prove_goal 拒绝：%v", err)
+	} else if provenance == "worker_created" || provenance == "platform_created" {
+		return fmt.Errorf("prove_goal 拒绝：证据 #%d 的来源是 %s，不能证明目标原生状态", ev, provenance)
 	}
 	if t.as == nil || t.ts == nil {
 		return nil
@@ -1854,6 +2030,17 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			if err := t.validateProveGoalEvidence(ev, evidenceNode); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			artifactIDs, provenance, attrErr := t.evidenceArtifactAttribution(evidenceNode)
+			if attrErr != nil {
+				return actool.Errorf(attrErr.Error()), nil
+			}
+			if t.as != nil && t.taskID > 0 {
+				scopeStatus := "unknown"
+				if anchors := t.evidenceAnchorIDs(evidenceNode); len(anchors) > 0 {
+					scopeStatus = "in_scope"
+				}
+				_ = t.as.AddObjectiveEvidence(t.taskID, goal, ev, "supports", "observed", provenance, scopeStatus, artifactIDs, a.Reason)
 			}
 			_ = t.ts.LinkCtx(ctx, ev, db.RelProves, goal)
 			_ = t.ts.SetNodeStateCtx(ctx, goal, "met")
@@ -2016,6 +2203,7 @@ type factItem struct {
 	Category              string            `json:"category"`
 	EvidenceIDs           []string          `json:"evidence_ids"`
 	ArtifactPaths         []string          `json:"artifact_paths"`
+	SubjectProvenance     string            `json:"subject_provenance"`
 	InvalidatesFindingIDs []json.RawMessage `json:"invalidates_finding_ids"`
 	IntentID              json.RawMessage   `json:"intent_id"`
 	AssetIDs              []json.RawMessage `json:"asset_ids"`
@@ -2065,6 +2253,19 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	}
 	if paths := cleanArtifactPaths(it.ArtifactPaths); len(paths) > 0 {
 		payload["artifact_paths"] = paths
+		if t.as != nil {
+			for _, p := range paths {
+				_, _ = t.as.UpsertArtifact(t.taskID, "", it.SubjectProvenance, "file", p, "", "", "", 0, nil, "record_fact", "unknown", "normal", nil)
+			}
+		}
+	}
+	if pv := strings.ToLower(strings.TrimSpace(it.SubjectProvenance)); pv != "" {
+		switch pv {
+		case "target_native", "worker_created", "platform_created", "unknown":
+			payload["subject_provenance"] = pv
+		default:
+			return 0, fmt.Errorf("subject_provenance %q 非法", it.SubjectProvenance)
+		}
 	}
 	if len(invalIDs) > 0 {
 		payload["invalidates_finding_ids"] = invalIDs
@@ -2169,6 +2370,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：否定结果 / 授权范围限制 / 清理状态 / 关键证据。省略表示 general 普通事实；漏洞 finding 仍用 report_finding 单独记录。"},
 		"evidence_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：支撑结论的已有证据记录 ID 或工件引用，保留可恢复的准确标识；不要编造。"},
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
+		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
 		"invalidates_finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 category=negative_result 时可用）：被本否定事实推翻/证伪的本任务 finding 节点 id 列表；系统会将对应 finding 状态置为 dismissed 并关联否定证据。"},
 	}
 	props := make(map[string]any, len(itemProps)+1)
@@ -2860,6 +3062,13 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// engagement governance：链路/制品/覆盖/假设/目标证据的一等状态。
+		t.routeList(), t.routeProbe(), t.routeRecover(),
+		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
+		t.artifactList(), t.artifactOrigin(), t.artifactRegister(), t.artifactCleanup(),
+		t.coverageList(), t.coverageUpdate(), t.coverageSeed(),
+		t.hypothesisList(), t.hypothesisOpen(), t.hypothesisUpdate(),
+		t.objectiveEvidenceUpdate(), t.objectiveEvidenceList(), t.goalBlock(),
 	}
 }
 

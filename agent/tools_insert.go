@@ -750,6 +750,14 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// 读侧闭环：worker 必须能读回已确认事实与企业范围，避免后续工人靠盲扫补上下文。
 		// list_worker_traces 仍不给 worker（v2 已补回 search/get_worker_trace/node_detail，不再改它）。
 		t.listFacts(), t.listCompanies(),
+		// engagement governance：worker 必须回写链路证据、制品来源与覆盖结论；
+		// planner 负责开/关 hypothesis，worker 可追加证据与成本。
+		t.routeProbe(), t.routeList(),
+		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
+		t.artifactRegister(), t.artifactOrigin(), t.artifactList(), t.artifactCleanup(),
+		t.coverageUpdate(), t.coverageList(), t.coverageSeed(),
+		t.hypothesisUpdate(), t.hypothesisList(),
+		t.handoffUpdate(),
 	}
 }
 
@@ -763,8 +771,12 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.steerWorkTool(),
 		// kill_work / prove_goal / list_goals：红队队长直通指挥席与规划者共享的止损及目标验收权。
 		t.killWorkTool(),
-		t.proveGoal(),
+		t.proveGoal(), t.goalBlock(),
 		t.listGoals(),
+		// watcher governance：人可查看/登记平台值守资源，命中后由工具原子生成接管意图。
+		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
+		// coverage governance：人可查看覆盖矩阵并按资产类别补播维度。
+		t.coverageList(), t.coverageSeed(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。
 		t.setGoals(),
 		// set_constraints：人可在运行时给本任务补/改操作约束（allow/deny），约束 planner/worker 的探索边界。

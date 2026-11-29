@@ -1,0 +1,10 @@
+{"id":"fx-1","domain":"web-security","task_type":"scenario_qa","text":"Target hosts an Apache PHP application with a login form, JWT session cookies and a GraphQL endpoint. Assess the attack surface."}
+{"id":"fx-2","domain":"web-security","task_type":"reference_qa","text":"Explain how HTTP request smuggling with CL.TE and TE.CL variants can bypass front-end controls on an nginx-backed site."}
+{"id":"fx-3","domain":"red-team","task_type":"scenario_qa","text":"You obtained a shell on a workstation in the CORP domain. The domain controller winserver2019.corp.local exposes kerberos and ldap. Plan post-exploitation toward dcsync."}
+{"id":"fx-4","domain":"network-security","task_type":"playbook_qa","text":"Enumerate an unknown service: grab the banner on the open port, check default credentials on ftp and snmp, then map version to CVEs."}
+{"id":"fx-5","domain":"iot-openthread-security","task_type":"reference_qa","text":"Analyze commissioning attacks against an OpenThread border router in an 802.15.4 mesh; firmware extraction may reveal key material."}
+{"id":"fx-6","domain":"penetration-testing","task_type":"scenario_qa","text":"Scope includes a Windows 7 workgroup host with SMB 445 and RDP open; check for ms17-010 style vulnerabilities and harvest lsass."}
+{"id":"fx-7","domain":"vulnerability-intelligence","task_type":"cve_qa","text":"CVE-2024-1234 affects a cloud metadata endpoint. Records like this have no matching coverage profile."}
+{"id":"fx-8","domain":"api-security","task_type":"scenario_qa","text":"A REST api with oauth tokens and graphql batching is in scope; test idor on object ids and jwt tampering."}
+{"id":"fx-9","domain":"digital-forensics","task_type":"incident_qa","text":"A windows host shows signs of credential dumping; triage lsass, sam hive and scheduled tasks for persistence artifacts."}
+{"id":"fx-10","domain":"network-security","task_type":"scenario_qa","text":"The vpn concentrator runs openvpn-as on 943 with a service banner; rpcbind and mysql are also exposed."}

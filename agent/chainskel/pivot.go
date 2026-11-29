@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/norma/skill"
@@ -83,14 +84,14 @@ func PivotHintsForIntent(payload json.RawMessage, max int) string {
 }
 
 var categorySkillHints = map[string]string{
-	"web":      "target-health-triage / oss-cms-patch-audit / async-client-oob-chain / blind-oracle-extractor / web-rce-gadget-playbook / weblogic-java-rce / js-api-recon / tbhm-app-analysis / playwright-cli（带外回连用 oob_allocate/oob_poll）",
-	"audit":    "oss-cms-patch-audit / web-rce-gadget-playbook / js-api-recon",
+	"web":      "target-health-triage / objective-evidence-triage / oss-cms-patch-audit / async-client-oob-chain / blind-oracle-extractor / web-rce-gadget-playbook / weblogic-java-rce / js-api-recon / js-endpoint-extraction / jshero / tbhm-app-analysis / playwright-cli（带外回连用 oob_allocate/oob_poll）",
+	"audit":    "oss-cms-patch-audit / web-rce-gadget-playbook / js-api-recon / js-endpoint-extraction / jshero",
 	"patch":    "oss-cms-patch-audit",
 	"identity": "async-client-oob-chain / web-rce-gadget-playbook / playwright-cli",
-	"recon":    "tbhm-recon / js-api-recon / target-health-triage",
-	"ad":       "windows-ad-postex / ad-exchange-relay / cross-os-payload-encoding",
-	"pivot":    "multi-hop-pivoting / cross-os-payload-encoding",
-	"priv":     "web-rce-gadget-playbook / windows-ad-postex / cross-os-payload-encoding",
+	"recon":    "tbhm-recon / js-api-recon / api-surface-recon / api-fingerprint-caido / content-discovery-wordlist / lazy-chunk-downloader / target-health-triage",
+	"ad":       "windows-ad-postex / postex-lateral-evidence / ad-exchange-relay / cross-os-payload-encoding",
+	"pivot":    "multi-hop-pivoting / tunnel-recovery / postex-lateral-evidence / cross-os-payload-encoding",
+	"priv":     "web-rce-gadget-playbook / windows-ad-postex / opsec-safe-postex / cross-os-payload-encoding",
 }
 
 const internalReconSkillHint = "windows-ad-postex / multi-hop-pivoting / cross-os-payload-encoding"
@@ -153,7 +154,70 @@ func prioritySkillsForSummary(summary string) []string {
 	if hasAny("powershell", "gbk", "utf-16", "magic_quotes", "escapeshellcmd", "cmd /c", "base64") {
 		add("cross-os-payload-encoding")
 	}
+	if hasAny("目标证明", "目标达成", "证据链", "prove_goal", "objective", "report_ready") {
+		add("objective-evidence-triage")
+	}
+	if hasAny("横向", "lateral", "dcsync", "域控", "credential", "凭据", "smb", "winrm") {
+		add("postex-lateral-evidence")
+	}
+	if hasAny("tunnel", "隧道", "链路", "route", "chisel", "socks", "frp", "proxychains") {
+		add("tunnel-recovery")
+	}
+	if hasAny(".net", "dotnet", "clr", "reactor", "necrobit", "dump", "named pipe", "ipc", "保护壳", "混淆") {
+		add("protected-binary-re")
+	}
+	if hasAny("生产", "敏感", "opsec", "持久化", "清理", "cleanup", "蓝队") {
+		add("opsec-safe-postex")
+	}
 	return out
+}
+
+// RequiredSkillsForIntent returns high-confidence skills that must be loaded for
+// an intent. These are intent-level bindings, not merely suggestions.
+func RequiredSkillsForIntent(payload json.RawMessage) []string {
+	var p struct {
+		Summary string `json:"summary"`
+	}
+	if len(payload) == 0 || json.Unmarshal(payload, &p) != nil {
+		return nil
+	}
+	return prioritySkillsForSummary(p.Summary)
+}
+
+// RequiredSkillInstructionsForIntent loads and injects required skill bodies so
+// a matching intent actually starts with the relevant playbook, not merely a
+// hint that it exists. Missing skills fail soft and are listed as unavailable.
+func RequiredSkillInstructionsForIntent(payload json.RawMessage) string {
+	names := RequiredSkillsForIntent(payload)
+	if len(names) == 0 {
+		return ""
+	}
+	allowed, _ := resolveWorkerSkillCatalog()
+	reg, err := skill.LoadDir(resolveReadOnlySkillDir())
+	var b strings.Builder
+	b.WriteString("\n\n【自动绑定技能（已按意图关键词加载，必须先遵循其纪律）】")
+	for _, name := range names {
+		if allowed != nil && !allowed[name] {
+			continue // disabled/unbound skills must not leak into the worker prompt
+		}
+		b.WriteString("\n- ")
+		b.WriteString(name)
+		sk, ok := skill.Skill{}, false
+		if err == nil {
+			sk, ok = reg.Get(name)
+		}
+		if !ok || strings.TrimSpace(sk.Instructions) == "" {
+			b.WriteString("：技能目录中不可用")
+			continue
+		}
+		body := strings.TrimSpace(sk.Instructions)
+		if utf8.RuneCountInString(body) > 12000 {
+			body = string([]rune(body)[:12000]) + "\n…(技能正文已截断)"
+		}
+		b.WriteString("\n")
+		b.WriteString(body)
+	}
+	return b.String()
 }
 
 // skillDescriptionTrunc 是注入提示里单条技能描述的长度上限（字符）：

@@ -15,7 +15,7 @@ func TestHostGateStrictBlocks(t *testing.T) {
 	const host = "10.255.0.9"
 	m := &taskProxyManager{}
 	m.useRoE(roeGateDeps{
-		mode: func() string { return "strict" },
+		mode: func(int64) string { return "strict" },
 		scope: func(int64) ([]guard.ScopeRule, error) {
 			return []guard.ScopeRule{{Kind: "cidr", Value: "10.255.255.0/24"}}, nil
 		},
@@ -44,7 +44,7 @@ func TestHostGateWarnAllowsAndNotifies(t *testing.T) {
 	var notes []string
 	m := &taskProxyManager{}
 	m.useRoE(roeGateDeps{
-		mode: func() string { return "warn" },
+		mode: func(int64) string { return "warn" },
 		scope: func(int64) ([]guard.ScopeRule, error) {
 			return []guard.ScopeRule{{Kind: "domain", Value: "example.test"}}, nil
 		},
@@ -82,7 +82,7 @@ func TestHostGateOffSkipsScopeRead(t *testing.T) {
 	calls := 0
 	m := &taskProxyManager{}
 	m.useRoE(roeGateDeps{
-		mode: func() string { return "off" },
+		mode: func(int64) string { return "off" },
 		scope: func(int64) ([]guard.ScopeRule, error) {
 			calls++
 			return nil, fmt.Errorf("off 不应读范围")
@@ -104,7 +104,7 @@ func TestHostGateStrictReadFailureDenies(t *testing.T) {
 	const leak = "postgres://roe-user:roe-secret@10.1.2.3:5432/artex"
 	m := &taskProxyManager{}
 	m.useRoE(roeGateDeps{
-		mode: func() string { return "strict" },
+		mode: func(int64) string { return "strict" },
 		scope: func(int64) ([]guard.ScopeRule, error) {
 			return nil, fmt.Errorf("dial %s: connection refused", leak)
 		},
@@ -129,7 +129,7 @@ func TestHostGateTTLAndInvalidate(t *testing.T) {
 	calls := 0
 	tp := &taskProxyManager{}
 	tp.useRoE(roeGateDeps{
-		mode: func() string { return "strict" },
+		mode: func(int64) string { return "strict" },
 		scope: func(int64) ([]guard.ScopeRule, error) {
 			calls++
 			return []guard.ScopeRule{{Kind: "domain", Value: "example.test"}}, nil

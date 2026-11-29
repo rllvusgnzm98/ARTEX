@@ -50,7 +50,7 @@ const roeGateTTL = 5 * time.Second
 
 // roeGateDeps 是任务代理 host gate 的读取与告警依赖。测试可注入。
 type roeGateDeps struct {
-	mode  func() string
+	mode  func(taskID int64) string
 	scope func(taskID int64) ([]guard.ScopeRule, error)
 	warn  func(taskID int64, host, msg string)
 }
@@ -94,7 +94,7 @@ func (c *roeGateCache) get(taskID int64) (string, []guard.ScopeRule, error) {
 	}
 	mode := "warn"
 	if c.deps.mode != nil {
-		mode = normalizeRoEMode(c.deps.mode())
+		mode = normalizeRoEMode(c.deps.mode(taskID))
 	}
 	var (
 		rules []guard.ScopeRule

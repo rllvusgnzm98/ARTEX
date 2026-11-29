@@ -319,7 +319,7 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 }
 
 func (s *ExplorationStore) SetNodeStateCtx(ctx context.Context, id int64, state string) error {
-	terminal := state == "met" || state == "abandoned" || state == "dismissed"
+	terminal := state == "met" || state == "blocked" || state == "partial" || state == "abandoned" || state == "dismissed"
 	_, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1,
     completed_at = CASE WHEN $4 THEN COALESCE(completed_at, now()) ELSE NULL END
@@ -1049,6 +1049,26 @@ func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 
 func (s *ExplorationStore) GetNodeCtx(ctx context.Context, id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRowContext(ctx, `SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return n, err
+}
+
+// PatchNodePayloadCtx merges structured fields into one node's JSONB payload
+// and returns the refreshed node. Terminal objective details (blocked reason,
+// unresolved blockers, report-ready summary) use this instead of free-text
+// notes so they can be exported into reports.
+func (s *ExplorationStore) PatchNodePayloadCtx(ctx context.Context, id int64, patch map[string]any) (*Node, error) {
+	if len(patch) == 0 {
+		return s.GetNodeCtx(ctx, id)
+	}
+	b, err := json.Marshal(patch)
+	if err != nil {
+		return nil, err
+	}
+	n, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE exploration_nodes SET payload=payload || $3::jsonb, updated_at=now()
+WHERE id=$1 AND exploration_id=$2 RETURNING `+nodeCols, id, s.expID, string(b)))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
