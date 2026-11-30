@@ -32,7 +32,7 @@ type Planner struct {
 	maxTurns           int                                                // max agent turns per run (0 = unlimited)
 	killWork           func(context.Context, int64) error                 // engine callback to terminate a running work (nil = off)
 	steerWork          func(intentID int64, msg string) error             // engine callback to steer a running work mid-run (nil = off)
-	emitSys            func(taskID int64, worker, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
+	emitSys            func(taskID int64, worker, kind, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
 	proxyAddr          string                                             // recording proxy for WebFetch (empty = direct)
 	proxyCACert        string                                             // recording proxy's CA cert path (HTTPS verify)
 	webSearch          WebSearchOpts                                      // web_search tool backend selection (off by default)
@@ -186,7 +186,7 @@ func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.st
 
 // SetEmitSys wires the activity-stream emitter for agent tools that surface
 // operator-facing cards (currently: policy_change_request).
-func (p *Planner) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { p.emitSys = fn }
+func (p *Planner) SetEmitSys(fn func(taskID int64, worker, kind, summary, detail string)) { p.emitSys = fn }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).

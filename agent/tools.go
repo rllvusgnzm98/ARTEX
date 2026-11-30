@@ -126,7 +126,7 @@ type ToolSet struct {
 	// emitSys, if set, appends one system-kind record to the task's activity stream
 	// (worker/summary/detail). Wired by the engine for planner/main so agent tools
 	// can surface operator-facing cards (policy-change requests). nil = silently off.
-	emitSys func(taskID int64, worker, summary, detail string)
+	emitSys func(taskID int64, worker, kind, summary, detail string)
 	// notifyFinding, if set, wakes the task's planner when this run reports a finding,
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
@@ -170,7 +170,9 @@ func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
 
 // SetEmitSys wires the activity-stream emitter (see ToolSet.emitSys).
-func (t *ToolSet) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { t.emitSys = fn }
+func (t *ToolSet) SetEmitSys(fn func(taskID int64, worker, kind, summary, detail string)) {
+	t.emitSys = fn
+}
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).
@@ -1655,7 +1657,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 					if open, err := t.ts.HasOpenGoal(); err == nil && !open {
 						if gid, rerr := t.ts.ReopenLatestGoal(); rerr == nil && gid > 0 {
 							if t.emitSys != nil {
-								t.emitSys(t.taskID, "system",
+								t.emitSys(t.taskID, "system", "text",
 									fmt.Sprintf("主 agent 续打任务：重开 goal #%d 恢复规划循环", gid), "")
 							}
 						}

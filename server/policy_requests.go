@@ -37,7 +37,7 @@ func (s *Server) notifyPolicyRequest(taskID int64, rec *db.PolicyChangeRequest) 
 		"require_auth": true,
 	})
 	s.engine.emitActivity(t, db.Activity{
-		Worker: "system", Kind: "text",
+		Worker: "system", Kind: "policy_request",
 		Summary: fmt.Sprintf("AI 提议策略变更(请求 #%d): %s", rec.ID, preview(rec.Reason, 80)),
 		Detail:  string(detail),
 	})
@@ -143,7 +143,7 @@ func (s *Server) policyRequestDecide(w http.ResponseWriter, r *http.Request) {
 				"decided_value": json.RawMessage(row.DecidedValue), "decided_by": by,
 			})
 			s.engine.emitActivity(t, db.Activity{
-				Worker: "system", Kind: "text",
+				Worker: "system", Kind: "policy_request",
 				Summary: fmt.Sprintf("策略变更请求 #%d %s（by %s）", row.ID, label, by),
 				Detail:  string(detail),
 			})
@@ -193,7 +193,7 @@ func (s *Server) policyRequestCreate(w http.ResponseWriter, r *http.Request) {
 
 // emitSysActivity 是 agent ToolSet.emitSys 的引擎侧实现：按 taskID 解出 Task，
 // 往该任务的对话活动流写一条 system 卡（用于 AI 工具发起的人审请求等）。
-func (s *Server) emitSysActivity(taskID int64, worker, summary, detail string) {
+func (s *Server) emitSysActivity(taskID int64, worker, kind, summary, detail string) {
 	if s.m == nil || s.engine == nil || taskID <= 0 {
 		return
 	}
@@ -204,5 +204,31 @@ func (s *Server) emitSysActivity(taskID int64, worker, summary, detail string) {
 	if worker == "" {
 		worker = "system"
 	}
-	s.engine.emitActivity(t, db.Activity{Worker: worker, Kind: "text", Summary: summary, Detail: detail})
+	if kind == "" {
+		kind = "text"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: worker, Kind: kind, Summary: summary, Detail: detail})
+}
+
+// GET /api/policy-requests/{id} — 单条（对话卡片刷新后取当前状态用）。
+func (s *Server) policyRequestGet(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.Assets() == nil {
+		writeErr(w, 503, "asset store 未启用")
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	row, err := s.m.Assets().GetPolicyChangeRequest(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "policy_change_request 不存在")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, row)
 }

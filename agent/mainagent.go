@@ -34,7 +34,7 @@ type MainAgent struct {
 	workDir            string                                             // shared work dir (surfaced in prompt as artifact-output target)
 	steerWork          func(intentID int64, msg string) error             // engine callback: steer a running work (nil = off)
 	killWork           func(context.Context, int64) error                 // engine callback: terminate a running work (nil = off)
-	emitSys            func(taskID int64, worker, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
+	emitSys            func(taskID int64, worker, kind, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
 	todoFn             func(expID int64) *actool.TodoStore                // shared whiteboard with Planner (nil = local ephemeral)
 	guardFn            func(taskID int64) harness.HookRunner              // per-task Guard/RoE hooks (shared with Planner/Worker)
 	constraintInjectFn func() bool                                        // inject task operation constraints? (nil = yes)
@@ -113,7 +113,7 @@ func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.
 func (m *MainAgent) SetKillWork(fn func(context.Context, int64) error) { m.killWork = fn }
 
 // SetEmitSys wires the activity-stream emitter (same role as Planner.SetEmitSys).
-func (m *MainAgent) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { m.emitSys = fn }
+func (m *MainAgent) SetEmitSys(fn func(taskID int64, worker, kind, summary, detail string)) { m.emitSys = fn }
 
 // SetTodoResolver binds MainAgent to Planner's persistent per-exploration TodoStore whiteboard.
 func (m *MainAgent) SetTodoResolver(fn func(expID int64) *actool.TodoStore) { m.todoFn = fn }

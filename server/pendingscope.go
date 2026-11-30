@@ -153,20 +153,25 @@ func (s *Server) notifyPendingScopeItem(taskID int64, kind, value, example strin
 	if !ok {
 		return
 	}
-	detailMap := map[string]any{
-		"kind": kind, "value": value,
-		"list_api": fmt.Sprintf("/api/tasks/%d/pending-scope", taskID),
+	var pendingID int64
+	if as := s.m.Assets(); as != nil {
+		pendingID, _ = as.PendingScopeID(taskID, kind, value)
 	}
-	summary := fmt.Sprintf("发现范围外资产 %s=%s,已登记待授权;人工批准后才扩 scope", kind, value)
+	detailMap := map[string]any{
+		"kind": kind, "value": value, "pending_id": pendingID,
+		"list_api":   fmt.Sprintf("/api/tasks/%d/pending-scope", taskID),
+		"decide_api": fmt.Sprintf("/api/pending-scope/%d/decide", pendingID),
+	}
+	summary := fmt.Sprintf("发现范围外资产 %s=%s,已登记待授权(#%d);人工批准后才扩 scope", kind, value, pendingID)
 	if kind == "cidr" {
 		detailMap["cidr"] = value
 		detailMap["example_ip"] = example
-		summary = fmt.Sprintf("发现未授权网段 %s(示例 IP %s),已登记待授权;人工批准后才扩 scope", value, example)
+		summary = fmt.Sprintf("发现未授权网段 %s(示例 IP %s),已登记待授权(#%d);人工批准后才扩 scope", value, example, pendingID)
 	} else if example != "" && example != value {
 		detailMap["example"] = example
 	}
 	detail, _ := json.Marshal(detailMap)
-	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary, Detail: string(detail)})
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "scope_request", Summary: summary, Detail: string(detail)})
 }
 
 // GET /api/tasks/{id}/pending-scope — 待授权网段列表(默认只 pending,?all=1 含已决)。
@@ -248,6 +253,29 @@ func (s *Server) pendingScopeDecide(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	row, err = as.DecidePendingScope(id, approve)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, row)
+}
+
+// GET /api/pending-scope/{id} — 单条（对话卡片刷新后取当前状态用）。
+func (s *Server) pendingScopeGet(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.Assets() == nil {
+		writeErr(w, 503, "asset store 未启用")
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	row, err := s.m.Assets().GetPendingScope(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "pending_scope 条目不存在")
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

@@ -22,7 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ApprovalDetail } from "@/components/approval-records";
-import type { Activity, InterceptPending } from "@/lib/types";
+import type { Activity, InterceptPending, PendingScopeRow, PolicyChangeRequest } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
 const workerColors = [
@@ -82,7 +82,9 @@ type Group =
   | { type: "round"; key: number; label: string }
   | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
   | { type: "msg"; key: number; worker: string; steps: Activity[] }
-  | { type: "intercept"; key: number; step: Activity };
+  | { type: "intercept"; key: number; step: Activity }
+  | { type: "policyreq"; key: number; step: Activity }
+  | { type: "scopereq"; key: number; step: Activity };
 
 function groupSteps(steps: Activity[], chat: boolean): Group[] {
   const out: Group[] = [];
@@ -95,6 +97,14 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     }
     if (s.kind === "intercept_request") {
       out.push({ type: "intercept", key: s.seq, step: s });
+      continue;
+    }
+    if (s.kind === "policy_request") {
+      out.push({ type: "policyreq", key: s.seq, step: s });
+      continue;
+    }
+    if (s.kind === "scope_request") {
+      out.push({ type: "scopereq", key: s.seq, step: s });
       continue;
     }
     if (s.kind === "user" || s.kind === "intent") {
@@ -720,6 +730,10 @@ function ExecView({
           />
         ) : g.type === "intercept" ? (
           <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
+        ) : g.type === "policyreq" ? (
+          <PolicyRequestCard key={"pr" + g.key} step={g.step} />
+        ) : g.type === "scopereq" ? (
+          <ScopeRequestCard key={"sr" + g.key} step={g.step} />
         ) : (
           <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
         ),
@@ -771,6 +785,169 @@ export function Transcript({
           实时流式中…
         </div>
       )}
+    </div>
+  );
+}
+
+// PolicyRequestCard: inline approve/reject/custom for a policy_change_request.
+// Detail JSON carries request_id; status refetched so a refresh shows decisions.
+function PolicyRequestCard({ step }: { step: Activity }) {
+  const requestId = React.useMemo(() => {
+    const m = /#(\d+)/.exec(step.summary);
+    return m ? parseInt(m[1], 10) : null;
+  }, [step.summary]);
+  const [row, setRow] = React.useState<PolicyChangeRequest | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [customOpen, setCustomOpen] = React.useState(false);
+  const [customText, setCustomText] = React.useState("");
+
+  const load = React.useCallback(() => {
+    if (!requestId) return;
+    api.policyRequestGet(requestId).then(setRow).catch(() => {});
+  }, [requestId]);
+  React.useEffect(load, [load]);
+
+  async function decide(action: "approve" | "reject" | "custom") {
+    if (!requestId || busy || step.inherited) return;
+    let overrides: Record<string, unknown> | undefined;
+    if (action === "custom") {
+      try {
+        overrides = JSON.parse(customText || "{}");
+      } catch {
+        toast.error("自定义 patch 不是合法 JSON");
+        return;
+      }
+      setCustomOpen(false);
+    }
+    setBusy(true);
+    try {
+      await api.decidePolicyRequest(requestId, action, overrides);
+      toast.success(action === "reject" ? "已拒绝该策略变更" : "已批准并生效");
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const decided = row && row.status !== "pending";
+  const statusLabel: Record<string, string> = { approved: "已批准", rejected: "已拒绝", custom: "自定义批准" };
+  return (
+    <div className="my-2 rounded-lg border border-blue-400/50 bg-blue-50/40 p-3 text-xs dark:bg-blue-950/15">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-2">
+          <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-500" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
+              <span className="text-blue-700 dark:text-blue-400">策略变更审批</span>
+              {requestId && <span className="text-muted-foreground">#{requestId}</span>}
+            </div>
+            <p className="mt-0.5 break-words">{step.summary}</p>
+            {row && (
+              <pre className="mt-1.5 max-h-28 overflow-auto rounded border bg-background/60 p-2 font-mono text-[11px] whitespace-pre-wrap">
+                {JSON.stringify(row.proposed, null, 2)}
+              </pre>
+            )}
+          </div>
+        </div>
+        {step.inherited ? (
+          <Badge variant="outline">历史记录 · 只读</Badge>
+        ) : decided ? (
+          <span className="shrink-0 rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400">
+            {statusLabel[row!.status] ?? row!.status}
+          </span>
+        ) : (
+          <div className="flex shrink-0 gap-1.5">
+            <Button size="sm" className="h-6 px-2 text-xs" disabled={busy || !requestId} onClick={() => decide("approve")}>
+              <CheckIcon className="h-3 w-3" /> 接受
+            </Button>
+            <Button size="sm" variant="destructive" className="h-6 px-2 text-xs" disabled={busy || !requestId} onClick={() => decide("reject")}>
+              <XIcon className="h-3 w-3" /> 拒绝
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={busy || !requestId}
+              onClick={() => { setCustomOpen((v) => !v); if (row) setCustomText(JSON.stringify(row.proposed, null, 2)); }}>
+              自定义
+            </Button>
+          </div>
+        )}
+      </div>
+      {customOpen && !decided && (
+        <div className="mt-2 flex items-start gap-2">
+          <textarea
+            value={customText}
+            onChange={(e) => setCustomText(e.target.value)}
+            rows={4}
+            className="w-full rounded-md border bg-background p-2 font-mono text-xs"
+            placeholder='{"max_target_intents": 24}'
+          />
+          <Button size="sm" className="h-6 px-2 text-xs" disabled={busy} onClick={() => decide("custom")}>提交</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ScopeRequestCard: inline approve/dismiss for a pending_scope registration.
+function ScopeRequestCard({ step }: { step: Activity }) {
+  const pendingId = React.useMemo(() => {
+    const m = /#(\d+)/.exec(step.summary);
+    return m ? parseInt(m[1], 10) : null;
+  }, [step.summary]);
+  const [row, setRow] = React.useState<PendingScopeRow | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const load = React.useCallback(() => {
+    if (!pendingId) return;
+    api.pendingScopeGet(pendingId).then(setRow).catch(() => {});
+  }, [pendingId]);
+  React.useEffect(load, [load]);
+
+  async function decide(action: "approve" | "dismiss") {
+    if (!pendingId || busy || step.inherited) return;
+    setBusy(true);
+    try {
+      await api.decidePendingScope(pendingId, action);
+      toast.success(action === "approve" ? "已批准扩 scope" : "已忽略");
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const decided = row && row.status !== "pending";
+  return (
+    <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 p-3 text-xs dark:bg-amber-950/15">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-2">
+          <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
+              <span className="text-amber-700 dark:text-amber-400">网段授权</span>
+              {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
+            </div>
+            <p className="mt-0.5 break-words">{step.summary}</p>
+          </div>
+        </div>
+        {step.inherited ? (
+          <Badge variant="outline">历史记录 · 只读</Badge>
+        ) : decided ? (
+          <span className="shrink-0 rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400">
+            {row!.status === "approved" ? "已批准" : "已忽略"}
+          </span>
+        ) : (
+          <div className="flex shrink-0 gap-1.5">
+            <Button size="sm" className="h-6 px-2 text-xs" disabled={busy || !pendingId} onClick={() => decide("approve")}>
+              <CheckIcon className="h-3 w-3" /> 批准
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={busy || !pendingId} onClick={() => decide("dismiss")}>
+              <XIcon className="h-3 w-3" /> 忽略
+            </Button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -786,6 +786,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/pending-scope", s.pendingScopeList)
 	mux.HandleFunc("POST /api/pending-scope/{id}/decide", s.pendingScopeDecide)
+	mux.HandleFunc("GET /api/pending-scope/{id}", s.pendingScopeGet)
+	mux.HandleFunc("GET /api/policy-requests/{id}", s.policyRequestGet)
 	mux.HandleFunc("GET /api/tasks/{id}/policy-requests", s.policyRequestList)
 	mux.HandleFunc("POST /api/tasks/{id}/policy-requests", s.policyRequestCreate)
 	mux.HandleFunc("POST /api/policy-requests/{id}/decide", s.policyRequestDecide)

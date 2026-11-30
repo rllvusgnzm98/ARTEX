@@ -848,7 +848,7 @@ func (t *ToolSet) policyChangeRequest() actool.CoreTool {
 				"list_api":    fmt.Sprintf("/api/tasks/%d/policy-requests", t.taskID),
 				"decide_api":  fmt.Sprintf("/api/policy-requests/%d/decide", rec.ID),
 			})
-			t.emitSys(t.taskID, "system", fmt.Sprintf("AI 提议策略变更(请求 #%d): %s", rec.ID, func() string {
+			t.emitSys(t.taskID, "system", "policy_request", fmt.Sprintf("AI 提议策略变更(请求 #%d): %s", rec.ID, func() string {
 				r := rec.Reason
 				if len(r) > 80 {
 					r = r[:80] + "…"

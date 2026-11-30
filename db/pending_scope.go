@@ -100,3 +100,11 @@ UPDATE pending_scope SET status=$2, decided_at=now() WHERE id=$1 AND status='pen
 	}
 	return s.GetPendingScope(id)
 }
+
+// PendingScopeID resolves a registered pending_scope row's id for activity-card
+// linking; 0 when absent or on error (best-effort, card degrades to list link).
+func (s *AssetStore) PendingScopeID(taskID int64, kind, value string) (int64, error) {
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM pending_scope WHERE task_id=$1 AND kind=$2 AND value=$3`, taskID, kind, value).Scan(&id)
+	return id, err
+}

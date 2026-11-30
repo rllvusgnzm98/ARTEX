@@ -1433,6 +1433,8 @@ export const api = {
     ),
   decidePolicyRequest: (id: number, action: "approve" | "reject" | "custom", overrides?: Record<string, unknown>) =>
     post<PolicyChangeRequest>(`/policy-requests/${id}/decide`, { action, overrides }),
+  policyRequestGet: (id: number) => get<PolicyChangeRequest>(`/policy-requests/${id}`),
+  pendingScopeGet: (id: number) => get<PendingScopeRow>(`/pending-scope/${id}`),
 
   intranetTopology: (taskId?: string) =>
     get<IntranetTopology>(`/intranet/topology${taskQuery(taskId)}`).then((r) => ({
