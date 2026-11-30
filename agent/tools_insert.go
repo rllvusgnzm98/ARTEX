@@ -781,6 +781,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.coverageList(), t.coverageSeed(),
 		// hackerone：官方 program scope 导入 + 披露报告查重。
 		t.h1ScopeImport(), t.h1ReportSearch(),
+		// engagement：运行时调整交战策略。
+		t.engagementPolicyUpdate(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。
 		t.setGoals(),
 		// set_constraints：人可在运行时给本任务补/改操作约束（allow/deny），约束 planner/worker 的探索边界。

@@ -50,3 +50,42 @@ func TestResolveEngagementPolicyOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestMergePolicyOverrides(t *testing.T) {
+	merged, err := MergePolicyOverrides(
+		json.RawMessage(`{"max_target_intents":8,"scope_expansion":"forbid"}`),
+		json.RawMessage(`{"max_target_intents":24}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveEngagementPolicy(ProfileGeneric, merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.MaxTargetIntents != 24 || p.ScopeExpansion != "forbid" {
+		t.Fatalf("merged %+v", p)
+	}
+	// patch 非 object / 已存损坏都要报错
+	if _, err := MergePolicyOverrides(nil, json.RawMessage(`[1]`)); err == nil {
+		t.Fatal("array patch accepted")
+	}
+	if _, err := MergePolicyOverrides(json.RawMessage(`not-json`), nil); err == nil {
+		t.Fatal("corrupt existing accepted")
+	}
+}
+
+func TestDefaultMaxTargetIntents(t *testing.T) {
+	want := map[string]int{
+		ProfileGeneric: 16, ProfileCTFLab: 24, ProfileInternalRedTeam: 32,
+		ProfileHackerOne: 12, ProfileProdSensitive: 4,
+	}
+	for profile, n := range want {
+		p, err := ResolveEngagementPolicy(profile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.MaxTargetIntents != n {
+			t.Fatalf("%s MaxTargetIntents=%d want %d", profile, p.MaxTargetIntents, n)
+		}
+	}
+}

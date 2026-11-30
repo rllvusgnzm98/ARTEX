@@ -763,3 +763,47 @@ func (t *ToolSet) objectiveEvidenceUpdate() actool.CoreTool {
 		return jsonResult(map[string]any{"ok": true})
 	})
 }
+
+// engagementPolicyUpdate lets planner/main re-tune the task's RoE policy at
+// runtime — profile swap and/or overrides patch. The dispatch gate re-reads
+// TaskPolicy per intent, so the change applies to the very next dispatch;
+// lowering a budget below the used count simply stops new target work, which
+// is exactly the fail-closed semantics we want.
+func (t *ToolSet) engagementPolicyUpdate() actool.CoreTool {
+	return t.writeExpTool("engagement_policy_update", "运行时调整任务交战策略：换 engagement_profile 和/或按 key 合并 policy_overrides（如 max_target_intents、cost_budget_tokens）。调低到已用量以下即停止新派 target-facing。仅 planner/main 可用。", obj(map[string]any{
+		"profile":          str("可选：generic|ctf_lab|internal_redteam|hackerone|prod_sensitive"),
+		"policy_overrides": map[string]any{"type": "object", "description": "按 key 合并进现有 overrides，例如 {\"max_target_intents\": 24}"},
+	}), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		if err := t.needAssets("engagement_policy_update"); err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		var a struct {
+			Profile         string          `json:"profile"`
+			PolicyOverrides json.RawMessage `json:"policy_overrides"`
+		}
+		_ = json.Unmarshal(in, &a)
+		if strings.TrimSpace(a.Profile) == "" && len(a.PolicyOverrides) == 0 {
+			return actool.Errorf("profile 或 policy_overrides 至少给一个"), nil
+		}
+		_, curOverrides, err := t.as.TaskEngagement(t.taskID)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		merged, err := db.MergePolicyOverrides(curOverrides, a.PolicyOverrides)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		resolved, err := t.as.UpdateTaskEngagement(t.taskID, strings.TrimSpace(a.Profile), merged)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		used, _ := t.as.CountTargetFacingIntents(t.taskID)
+		note := "已生效，下次派单起按新策略校验"
+		if resolved.MaxTargetIntents > 0 && used >= resolved.MaxTargetIntents {
+			note = fmt.Sprintf("已生效；当前已用 %d 个 target-facing 意图 ≥ 新上限 %d，新的 target-facing 意图将被拒，只能派 offline/analysis/cleanup/recovery", used, resolved.MaxTargetIntents)
+		}
+		return jsonResult(map[string]any{
+			"resolved": resolved, "target_intents_used": used, "note": note,
+		})
+	})
+}

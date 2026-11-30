@@ -1,9 +1,11 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -63,4 +65,50 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
+}
+
+// updateTaskEngagement re-tunes a task's RoE policy at runtime — profile swap
+// and/or overrides patch. The dispatch gate re-reads TaskPolicy per intent so
+// the change applies to the next dispatch; lowering a budget below the used
+// count just stops new target-facing work.
+func (s *Server) updateTaskEngagement(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if _, ok := s.m.Task(taskID); !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
+	var request struct {
+		Profile         string          `json:"profile"`
+		PolicyOverrides json.RawMessage `json:"policy_overrides"`
+	}
+	if err := decode(r, &request); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(request.Profile) == "" && len(request.PolicyOverrides) == 0 {
+		writeErr(w, http.StatusBadRequest, "profile 或 policy_overrides 至少给一个")
+		return
+	}
+	tid, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || tid <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	_, curOverrides, err := s.m.pg.TaskEngagement(tid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	merged, err := db.MergePolicyOverrides(curOverrides, request.PolicyOverrides)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resolved, err := s.m.pg.UpdateTaskEngagement(tid, strings.TrimSpace(request.Profile), merged)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"resolved": resolved})
 }

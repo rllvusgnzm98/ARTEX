@@ -213,6 +213,20 @@ func (s *AssetStore) TaskPolicy(taskID int64) (EngagementPolicy, error) {
 	return s.db.TaskPolicy(taskID)
 }
 
+// TaskEngagement returns the stored profile/overrides through AssetStore so
+// agent tools can merge a patch before calling UpdateTaskEngagement.
+func (s *AssetStore) TaskEngagement(taskID int64) (string, json.RawMessage, error) {
+	return s.db.TaskEngagement(taskID)
+}
+
+// UpdateTaskEngagement persists a new profile/overrides pair (already merged by
+// the caller) after re-validating it resolves cleanly. The policy is re-read
+// per intent dispatch, so mid-run changes take effect on the next dispatch —
+// lowering max_target_intents below the used count just stops new target work.
+func (s *AssetStore) UpdateTaskEngagement(taskID int64, profile string, overrides json.RawMessage) (EngagementPolicy, error) {
+	return s.db.UpdateTaskEngagement(taskID, profile, overrides)
+}
+
 // TaskTokenUsage reads the task's total metered LLM spend. The error is
 // returned so callers can fail closed on authorization-affecting decisions.
 func (s *AssetStore) TaskTokenUsage(taskID int64) (int64, error) {

@@ -54,15 +54,15 @@ func validPolicyValue(v string, allowed ...string) bool {
 func defaultEngagementPolicy(profile string) EngagementPolicy {
 	switch NormalizeEngagementProfile(profile) {
 	case ProfileCTFLab:
-		return EngagementPolicy{Profile: ProfileCTFLab, ScopeExpansion: "auto", LateralMovement: "allow", ActiveExploitation: "allow", CredentialAccess: "allow", DataAccess: "full", Persistence: "temporary", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 12}
+		return EngagementPolicy{Profile: ProfileCTFLab, ScopeExpansion: "auto", LateralMovement: "allow", ActiveExploitation: "allow", CredentialAccess: "allow", DataAccess: "full", Persistence: "temporary", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 24}
 	case ProfileInternalRedTeam:
-		return EngagementPolicy{Profile: ProfileInternalRedTeam, ScopeExpansion: "require_approval", LateralMovement: "allow", ActiveExploitation: "allow", CredentialAccess: "allow", DataAccess: "sample", Persistence: "temporary", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 8}
+		return EngagementPolicy{Profile: ProfileInternalRedTeam, ScopeExpansion: "require_approval", LateralMovement: "allow", ActiveExploitation: "allow", CredentialAccess: "allow", DataAccess: "sample", Persistence: "temporary", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 32}
 	case ProfileHackerOne:
-		return EngagementPolicy{Profile: ProfileHackerOne, ScopeExpansion: "require_approval", LateralMovement: "forbid", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 4}
+		return EngagementPolicy{Profile: ProfileHackerOne, ScopeExpansion: "require_approval", LateralMovement: "forbid", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 12}
 	case ProfileProdSensitive:
-		return EngagementPolicy{Profile: ProfileProdSensitive, ScopeExpansion: "forbid", LateralMovement: "discover_only", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 2}
+		return EngagementPolicy{Profile: ProfileProdSensitive, ScopeExpansion: "forbid", LateralMovement: "discover_only", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 4}
 	default:
-		return EngagementPolicy{Profile: ProfileGeneric, ScopeExpansion: "require_approval", LateralMovement: "discover_only", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 6}
+		return EngagementPolicy{Profile: ProfileGeneric, ScopeExpansion: "require_approval", LateralMovement: "discover_only", ActiveExploitation: "verify_only", CredentialAccess: "minimal", DataAccess: "metadata_only", Persistence: "forbid", CleanupRequired: true, RouteCircuitBreaker: true, MaxTargetIntents: 16}
 	}
 }
 
@@ -156,6 +156,73 @@ func ResolveEngagementPolicy(profile string, overrides json.RawMessage) (Engagem
 		}
 	}
 	return p, nil
+}
+
+// MergePolicyOverrides merges patch keys into the stored overrides object so a
+// caller can change one field (e.g. max_target_intents) without resending the
+// whole JSON. Patch must be a JSON object (empty/null = no-op).
+func MergePolicyOverrides(existing, patch json.RawMessage) (json.RawMessage, error) {
+	if len(patch) == 0 || string(patch) == "null" {
+		if len(existing) == 0 {
+			return json.RawMessage(`{}`), nil
+		}
+		// 即使 no-op 也要拒掉损坏的存量，免得坏数据静默沉淀
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(existing, &probe); err != nil {
+			return nil, fmt.Errorf("已存 policy_overrides 不是 JSON object: %w", err)
+		}
+		return existing, nil
+	}
+	var cur, add map[string]json.RawMessage
+	if len(existing) > 0 {
+		if err := json.Unmarshal(existing, &cur); err != nil {
+			return nil, fmt.Errorf("已存 policy_overrides 不是 JSON object: %w", err)
+		}
+	}
+	if err := json.Unmarshal(patch, &add); err != nil {
+		return nil, fmt.Errorf("policy_overrides patch 必须是 JSON object: %w", err)
+	}
+	if cur == nil {
+		cur = map[string]json.RawMessage{}
+	}
+	for k, v := range add {
+		cur[k] = v
+	}
+	out, err := json.Marshal(cur)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
+}
+
+// UpdateTaskEngagement persists a new profile/overrides after validating the
+// pair resolves cleanly. profile "" keeps the stored profile; overrides nil
+// keeps stored overrides. Returns the resolved effective policy.
+func (d *DB) UpdateTaskEngagement(taskID int64, profile string, overrides json.RawMessage) (EngagementPolicy, error) {
+	curProfile, curOverrides, err := d.TaskEngagement(taskID)
+	if err != nil {
+		return EngagementPolicy{}, err
+	}
+	if strings.TrimSpace(profile) == "" {
+		profile = curProfile
+	}
+	profile = NormalizeEngagementProfile(profile)
+	if len(overrides) == 0 {
+		overrides = curOverrides
+	}
+	resolved, err := ResolveEngagementPolicy(profile, overrides)
+	if err != nil {
+		return EngagementPolicy{}, err
+	}
+	res, err := d.Exec(`UPDATE tasks SET engagement_profile=$2, policy_overrides=$3 WHERE id=$1 AND deleted_at IS NULL`,
+		taskID, profile, overrides)
+	if err != nil {
+		return EngagementPolicy{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return EngagementPolicy{}, fmt.Errorf("task %d 不存在或已删除", taskID)
+	}
+	return resolved, nil
 }
 
 // TaskEngagement returns the stored profile/overrides for a task. Legacy rows
