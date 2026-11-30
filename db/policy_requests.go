@@ -21,7 +21,9 @@ type PolicyChangeRequest struct {
 	DecidedAt    *time.Time      `json:"decided_at,omitempty"`
 }
 
-const policyRequestCols = `id,task_id,requester,reason,proposed,recommended,status,decided_value,COALESCE(decided_by,''),created_at,decided_at`
+// decided_value is NULL until decision; scanning NULL straight into
+// json.RawMessage blows up, so normalize it at the SELECT layer.
+const policyRequestCols = `id,task_id,requester,reason,proposed,recommended,status,COALESCE(decided_value,'null'::jsonb),COALESCE(decided_by,''),created_at,decided_at`
 
 func scanPolicyChangeRequest(row interface{ Scan(...any) error }) (*PolicyChangeRequest, error) {
 	var r PolicyChangeRequest
