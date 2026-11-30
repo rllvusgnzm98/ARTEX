@@ -838,6 +838,24 @@ func (t *ToolSet) policyChangeRequest() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
+		// 对话流里弹一张待审批卡，操作者不用盯列表也能看到提议
+		if t.emitSys != nil {
+			detail, _ := json.Marshal(map[string]any{
+				"request_id": rec.ID, "kind": "policy_change", "status": rec.Status,
+				"proposed":    json.RawMessage(rec.Proposed),
+				"recommended": json.RawMessage(rec.Recommended),
+				"reason":      rec.Reason,
+				"list_api":    fmt.Sprintf("/api/tasks/%d/policy-requests", t.taskID),
+				"decide_api":  fmt.Sprintf("/api/policy-requests/%d/decide", rec.ID),
+			})
+			t.emitSys(t.taskID, "system", fmt.Sprintf("AI 提议策略变更(请求 #%d): %s", rec.ID, func() string {
+				r := rec.Reason
+				if len(r) > 80 {
+					r = r[:80] + "…"
+				}
+				return r
+			}()), string(detail))
+		}
 		return jsonResult(map[string]any{
 			"request_id": rec.ID, "status": rec.Status,
 			"note": "已提交操作者审批；批准前策略不变，可继续派 offline/analysis 意图或等待",

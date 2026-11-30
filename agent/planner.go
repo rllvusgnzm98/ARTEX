@@ -26,24 +26,25 @@ type Planner struct {
 	findingRecorder    FindingRecorder
 	prov               llm.Provider
 	model              string
-	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window             int                                    // context window in tokens (for compaction)
-	windowFn           func() int                             // optional dynamic task-chain minimum
-	maxTurns           int                                    // max agent turns per run (0 = unlimited)
-	killWork           func(context.Context, int64) error     // engine callback to terminate a running work (nil = off)
-	steerWork          func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints  func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor          *Compactor                             // cold-node compaction (§7); nil = disabled
-	uaFn               func(taskID int64) string              // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
-	guardFn            func(taskID int64) harness.HookRunner  // 任务级 Guard hooks（用于规划者开局探测经由范围/拦截规则检查）
-	situationalExtraFn func(taskID int64) string              // 引擎侧横切态势注入（token 成本等），拼进每轮 user input；nil = 无
+	tx                 *transcript.Store                                  // raw LLM conversation persistence (nil = off)
+	window             int                                                // context window in tokens (for compaction)
+	windowFn           func() int                                         // optional dynamic task-chain minimum
+	maxTurns           int                                                // max agent turns per run (0 = unlimited)
+	killWork           func(context.Context, int64) error                 // engine callback to terminate a running work (nil = off)
+	steerWork          func(intentID int64, msg string) error             // engine callback to steer a running work mid-run (nil = off)
+	emitSys            func(taskID int64, worker, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
+	proxyAddr          string                                             // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                             // recording proxy's CA cert path (HTTPS verify)
+	webSearch          WebSearchOpts                                      // web_search tool backend selection (off by default)
+	workDir            string                                             // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints  func() bool                                        // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn     func() bool                                        // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                                        // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                                         // resolver: per-reply output cap (nil/0 = send no cap)
+	compactor          *Compactor                                         // cold-node compaction (§7); nil = disabled
+	uaFn               func(taskID int64) string                          // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
+	guardFn            func(taskID int64) harness.HookRunner              // 任务级 Guard hooks（用于规划者开局探测经由范围/拦截规则检查）
+	situationalExtraFn func(taskID int64) string                          // 引擎侧横切态势注入（token 成本等），拼进每轮 user input；nil = 无
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -182,6 +183,10 @@ func (p *Planner) SetKillWork(fn func(context.Context, int64) error) { p.killWor
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetEmitSys wires the activity-stream emitter for agent tools that surface
+// operator-facing cards (currently: policy_change_request).
+func (p *Planner) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { p.emitSys = fn }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -426,6 +431,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.emitSys = p.emitSys     // enable emit_sys card writer (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

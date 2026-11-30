@@ -23,24 +23,25 @@ type MainAgent struct {
 	findingRecorder    FindingRecorder
 	prov               llm.Provider
 	model              string
-	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window             int                                    // context window in tokens (for compaction)
-	windowFn           func() int                             // optional dynamic task-chain minimum
-	maxTurns           int                                    // max agent turns per run (0 = default bounded cap)
-	chatTimeout        time.Duration                          // per-chat-turn wall-clock cap (0 = defaultMainAgentChatTimeout)
-	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	steerWork          func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	killWork           func(context.Context, int64) error     // engine callback: terminate a running work (nil = off)
-	todoFn             func(expID int64) *actool.TodoStore    // shared whiteboard with Planner (nil = local ephemeral)
-	guardFn            func(taskID int64) harness.HookRunner  // per-task Guard/RoE hooks (shared with Planner/Worker)
-	constraintInjectFn func() bool                            // inject task operation constraints? (nil = yes)
-	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	uaFn               func(taskID int64) string              // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
+	tx                 *transcript.Store                                  // raw LLM conversation persistence (nil = off)
+	window             int                                                // context window in tokens (for compaction)
+	windowFn           func() int                                         // optional dynamic task-chain minimum
+	maxTurns           int                                                // max agent turns per run (0 = default bounded cap)
+	chatTimeout        time.Duration                                      // per-chat-turn wall-clock cap (0 = defaultMainAgentChatTimeout)
+	proxyAddr          string                                             // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                             // recording proxy's CA cert path (HTTPS verify)
+	webSearch          WebSearchOpts                                      // web_search tool backend selection (off by default)
+	workDir            string                                             // shared work dir (surfaced in prompt as artifact-output target)
+	steerWork          func(intentID int64, msg string) error             // engine callback: steer a running work (nil = off)
+	killWork           func(context.Context, int64) error                 // engine callback: terminate a running work (nil = off)
+	emitSys            func(taskID int64, worker, summary, detail string) // engine callback: write a system card into the task activity stream (nil = off)
+	todoFn             func(expID int64) *actool.TodoStore                // shared whiteboard with Planner (nil = local ephemeral)
+	guardFn            func(taskID int64) harness.HookRunner              // per-task Guard/RoE hooks (shared with Planner/Worker)
+	constraintInjectFn func() bool                                        // inject task operation constraints? (nil = yes)
+	nonStreamingFn     func() bool                                        // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                                        // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                                         // resolver: per-reply output cap (nil/0 = send no cap)
+	uaFn               func(taskID int64) string                          // 按任务稳定 UA → WebFetch 请求头；nil = 官方默认
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -110,6 +111,9 @@ func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.
 
 // SetKillWork wires the engine's per-work terminate callback so the command seat can stop a running worker.
 func (m *MainAgent) SetKillWork(fn func(context.Context, int64) error) { m.killWork = fn }
+
+// SetEmitSys wires the activity-stream emitter (same role as Planner.SetEmitSys).
+func (m *MainAgent) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { m.emitSys = fn }
 
 // SetTodoResolver binds MainAgent to Planner's persistent per-exploration TodoStore whiteboard.
 func (m *MainAgent) SetTodoResolver(fn func(expID int64) *actool.TodoStore) { m.todoFn = fn }
@@ -200,6 +204,7 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 	tsx.SetNotifyHint(notifyHint) // add_hint 新增提示 → 给 planner 记一条「人新增了 N 条战略提示：…」触发
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
 	tsx.killWork = m.killWork     // enable kill_work tool (nil = unavailable)
+	tsx.emitSys = m.emitSys       // enable emit_sys card writer (nil = unavailable)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), defaultToolsExcept()...)

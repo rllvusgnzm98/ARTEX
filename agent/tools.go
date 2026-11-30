@@ -123,6 +123,10 @@ type ToolSet struct {
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
 	notify func()
+	// emitSys, if set, appends one system-kind record to the task's activity stream
+	// (worker/summary/detail). Wired by the engine for planner/main so agent tools
+	// can surface operator-facing cards (policy-change requests). nil = silently off.
+	emitSys func(taskID int64, worker, summary, detail string)
 	// notifyFinding, if set, wakes the task's planner when this run reports a finding,
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
@@ -164,6 +168,9 @@ func (t *ToolSet) SetNotifyHint(fn func([]string)) { t.notifyHint = fn }
 // SetResumeTask wires the task-revive callback (see ToolSet.resumeTask). Set only by
 // the main-agent chat, so runtime-added goals can pull a finished task back to running.
 func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
+
+// SetEmitSys wires the activity-stream emitter (see ToolSet.emitSys).
+func (t *ToolSet) SetEmitSys(fn func(taskID int64, worker, summary, detail string)) { t.emitSys = fn }
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).

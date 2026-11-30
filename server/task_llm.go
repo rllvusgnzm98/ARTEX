@@ -747,6 +747,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	pl.SetKillWork(s.engine.killWorkAttributed)
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetEmitSys(s.emitSysActivity) // policy_change_request 等工具的对话流发卡回调
 	pl.SetGuardResolver(func(tid int64) harness.HookRunner {
 		if task, ok := s.m.Task(strconv.FormatInt(tid, 10)); ok && task != nil && task.Guard != nil {
 			return task.Guard.Hooks()
@@ -775,6 +776,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 	main.SetKillWork(s.engine.killWorkAttributed)
+	main.SetEmitSys(s.emitSysActivity) // 同 planner:agent 工具发卡进对话流
 	main.SetTodoResolver(pl.TodoFor)
 	main.SetGuardResolver(func(tid int64) harness.HookRunner {
 		if task, ok := s.m.Task(strconv.FormatInt(tid, 10)); ok && task != nil && task.Guard != nil {

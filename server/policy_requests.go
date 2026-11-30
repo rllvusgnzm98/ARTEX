@@ -190,3 +190,19 @@ func (s *Server) policyRequestCreate(w http.ResponseWriter, r *http.Request) {
 	s.notifyPolicyRequest(taskID, rec)
 	writeJSON(w, 201, rec)
 }
+
+// emitSysActivity 是 agent ToolSet.emitSys 的引擎侧实现：按 taskID 解出 Task，
+// 往该任务的对话活动流写一条 system 卡（用于 AI 工具发起的人审请求等）。
+func (s *Server) emitSysActivity(taskID int64, worker, summary, detail string) {
+	if s.m == nil || s.engine == nil || taskID <= 0 {
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		return
+	}
+	if worker == "" {
+		worker = "system"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: worker, Kind: "text", Summary: summary, Detail: detail})
+}
