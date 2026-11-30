@@ -16,7 +16,7 @@ description: 统一的前端 JS 与 API 攻击面侦察技能：覆盖首屏 JS 
 | **L3 SPA 运行时抓取与权限树还原** | `scripts/spa/`（`harvest_static.py`、`spider_mpa.py`、`runtime_harvest.js`、`extract_route_map.py`、`build_perm_tree.py`） | 静态+动态 API 契约、前端路由表、多角色权限矩阵 |
 | **L4 可选本地 Caido 流量 API 指纹** | 延迟工具 `caido_collect_api_traffic`、`http_fingerprint_probe_plan`（`scripts/caido/`；仅本机 Caido `127.0.0.1:8080` 运行时可用，不可用记 blocked，严禁臆造） | HTTP 响应头/banner/错误页指纹与主动探测计划 |
 
-> **工具调用提示**：`js_*`、`jshero_*`、`caido_*`、`http_fingerprint_probe_plan` 为按需延迟工具，可通过 `SearchExtraTools` / `ExecuteExtraTool` 调用，或在 `Bash` 中直接执行 `${SKILL_DIR}/scripts/...` 下的零依赖脚本。需要登录态或真实点击 SPA 触发懒加载 chunk 时，配合平台全局 `browser` MCP（`mcp__browser__*`）或 `playwright-cli` 技能完成首屏交互采集。
+> **工具调用提示**：`js_*`、`jshero_*`、`caido_*`、`http_fingerprint_probe_plan` 为按需延迟工具，可通过 `SearchExtraTools` / `ExecuteExtraTool` 调用，或在 `Bash` 中直接执行 `${SKILL_DIR}/scripts/` 下的零依赖脚本。需要登录态或真实点击 SPA 触发懒加载 chunk 时，配合平台全局 `browser` MCP（`mcp__browser__*`）或 `playwright-cli` 技能完成首屏交互采集。
 
 ## 标准工作流（顺序执行，每步落盘到任务目录 `runs/<domain>/<ts>/`）
 

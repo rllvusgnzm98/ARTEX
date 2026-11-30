@@ -84,11 +84,11 @@ func PivotHintsForIntent(payload json.RawMessage, max int) string {
 }
 
 var categorySkillHints = map[string]string{
-	"web":      "target-health-triage / objective-evidence-triage / oss-cms-patch-audit / async-client-oob-chain / blind-oracle-extractor / web-rce-gadget-playbook / weblogic-java-rce / js-api-recon / js-endpoint-extraction / jshero / tbhm-app-analysis / playwright-cli（带外回连用 oob_allocate/oob_poll）",
-	"audit":    "oss-cms-patch-audit / web-rce-gadget-playbook / js-api-recon / js-endpoint-extraction / jshero",
+	"web":      "target-health-triage / objective-evidence-triage / oss-cms-patch-audit / async-client-oob-chain / blind-oracle-extractor / web-rce-gadget-playbook / weblogic-java-rce / js-api-recon / tbhm-app-analysis / playwright-cli（带外回连用 oob_allocate/oob_poll）",
+	"audit":    "oss-cms-patch-audit / web-rce-gadget-playbook / js-api-recon",
 	"patch":    "oss-cms-patch-audit",
 	"identity": "async-client-oob-chain / web-rce-gadget-playbook / playwright-cli",
-	"recon":    "tbhm-recon / js-api-recon / api-surface-recon / api-fingerprint-caido / content-discovery-wordlist / lazy-chunk-downloader / target-health-triage",
+	"recon":    "tbhm-recon / js-api-recon / tbhm-app-analysis / target-health-triage",
 	"ad":       "windows-ad-postex / postex-lateral-evidence / ad-exchange-relay / cross-os-payload-encoding",
 	"pivot":    "multi-hop-pivoting / tunnel-recovery / postex-lateral-evidence / cross-os-payload-encoding",
 	"priv":     "web-rce-gadget-playbook / windows-ad-postex / opsec-safe-postex / cross-os-payload-encoding",

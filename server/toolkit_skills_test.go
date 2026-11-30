@@ -15,12 +15,8 @@ import (
 func TestToolkitSkillsDecoupled(t *testing.T) {
 	root := repoRoot(t)
 	skills := []string{
-		"js-endpoint-extraction",
-		"lazy-chunk-downloader",
-		"jshero",
-		"content-discovery-wordlist",
-		"api-surface-recon",
-		"api-fingerprint-caido",
+		"js-api-recon",
+		"tbhm-app-analysis",
 	}
 	forbidden := []string{
 		"codex",
@@ -48,7 +44,7 @@ func TestToolkitSkillsDecoupled(t *testing.T) {
 		}
 		checkToolkitSkillDir(t, name, dir, forbidden)
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "skills", "jshero", "scripts", "secrets_patterns.json"))
+	raw, err := os.ReadFile(filepath.Join(root, "skills", "js-api-recon", "scripts", "jshero", "secrets_patterns.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
