@@ -21,3 +21,8 @@ source: elementalsouls/Claude-BugHunter (CC-BY-4.0), distilled
 ## 闭环
 - 证据 → fact/finding 节点 → objective_evidence → goal coverage
 - 结束时写 artifact_register + handoff_update，别让证据散在 trace 里
+
+## OPSEC 命名纪律
+- 目标侧创建的任何对象（账户/服务/文件/目录/webshell 路径/计划任务）禁止出现 artex 字样或可关联本平台的命名
+- 命名融入目标环境风格：Windows=svc_/system 风格，Linux=.cache/.systemd 风格，web 路径=images/assets/static 常见目录
+- artifact_register 登记时检查一遍命名，发现违规命名优先改名或清理重建

@@ -278,7 +278,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, dataDirs ...stri
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
-	const bashUANote = "\n\nHTTP 客户端(curl/httpx 等)统一使用 $ARTEX_UA 作为 User-Agent(本任务稳定分配,任务内不要更换);禁止裸 Chrome UA+库 TLS 之外的组合伪装(UA/TLS 指纹失配正是反 AI 蜜罐的触发器)。"
+	const bashUANote = "\n\nHTTP 客户端(curl/httpx 等)统一使用 $ARTEX_UA 作为 User-Agent(本任务稳定分配,任务内不要更换);禁止裸 Chrome UA+库 TLS 之外的组合伪装(UA/TLS 指纹失配正是反 AI 蜜罐的触发器)。" +
+		"\n\n【OPSEC 命名纪律】在目标侧创建的任何对象——账户名、服务名、文件名、目录、webshell 路径、计划任务、注册表键——禁止出现 artex/ARTEX 或任何可关联本平台的名字。" +
+		"命名要融进目标环境已有的风格：Windows 用 svc_/winupdate/system 风格，Linux 用 .cache/.systemd 风格，web 路径用常见目录名(images/assets/static)。一次性临时对象优先用无意义随机串。"
 	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 		rows, err := pg.ListTools()
 		if err != nil {

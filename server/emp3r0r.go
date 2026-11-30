@@ -378,7 +378,7 @@ func (s *Server) deployEmp3r0rTool() actool.CoreTool {
 				drop = session.WorkerTmpPrefix(ri.TaskID, ri.IntentID) +
 					fmt.Sprintf("%x", time.Now().UnixNano()%0xffffff)
 			}
-			sentinel := "ARTEX_EMP3R0R_" + fmt.Sprintf("%x", time.Now().UnixNano()%0xffffff)
+			sentinel := "EV2CHK_" + fmt.Sprintf("%x", time.Now().UnixNano()%0xffffff)
 			launch := fmt.Sprintf(
 				"curl -fsSL %s -o %s && chmod +x %s && (nohup %s >/dev/null 2>&1 &); sleep 2; echo %s",
 				shQ(entry.URL), shQ(drop), shQ(drop), shQ(drop), sentinel)

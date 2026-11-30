@@ -72,7 +72,7 @@ func NewMarker() (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return "artex-mark-" + hex.EncodeToString(b[:]), nil
+	return "dv" + hex.EncodeToString(b[:]), nil
 }
 
 var actorTokens = map[string]string{

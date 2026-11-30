@@ -473,7 +473,7 @@ func hostFromEmpURL(raw string) string {
 // Test 做无害探活：向 agent 下发 echo 哨兵，回显命中才判活。
 // 失败返回带原因错误（掉线/锁被抢占/命令超时）。
 func (e *Emp3r0r) Test(ctx context.Context) error {
-	sent := "artex_probe_" + hexToken(4)
+	sent := "probe_" + hexToken(4)
 	out, err := e.cc.SendCommand(ctx, e.agentTag, "echo "+sent, 15*time.Second)
 	if err != nil {
 		return opError("test", "agent %s 探活失败：%v", e.agentTag, err)

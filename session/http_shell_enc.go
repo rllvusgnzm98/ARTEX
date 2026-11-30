@@ -256,7 +256,7 @@ func (t *encTransport) doOnce(ctx context.Context, req encRequest, mode string, 
 		return nil, opError("http", "构造请求失败: %v", err)
 	}
 	hreq.Header.Set("Content-Type", "text/plain")
-	hreq.Header.Set("User-Agent", "Mozilla/5.0 (ARTEX)")
+	hreq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	resp, err := t.client.Do(hreq)
 	if err != nil {
 		return nil, opError("http", "HTTP 请求失败（目标不可达/超时/连接重置）: %v", err)

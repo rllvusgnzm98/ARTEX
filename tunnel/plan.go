@@ -37,7 +37,7 @@ type Plan struct {
 	ServerArgs   []string `json:"server_args"` // chisel server 参数（不含 auth)
 	ServerPID    int      `json:"server_pid,omitempty"`
 	ServerLog    string   `json:"server_log"`
-	RemoteDir    string   `json:"remote_dir"` // 目标侧 /tmp/.artex-<rand>
+	RemoteDir    string   `json:"remote_dir"` // 目标侧 /tmp/.cache-<rand>
 	RemoteBin    string   `json:"remote_bin"`
 	RemoteLog    string   `json:"remote_log"`
 	RemotePID    int      `json:"remote_pid,omitempty"`
@@ -72,13 +72,18 @@ type PlanOpts struct {
 	CheckTarget func(host string, port int) error
 }
 
-// newAuth 生成 auth 凭据：user 固定 "artex",pass 为 crypto/rand 16 字节 hex。
+// newAuth 生成 auth 凭据：user/pass 均随机 hex（chisel client 命令行会带
+// user:pass，落在目标侧进程列表/日志里——用户名固定成产品名就是实名指纹）。
 func newAuth() (user, pass string, err error) {
 	b := make([]byte, 16)
 	if _, err = rand.Read(b); err != nil {
 		return "", "", fmt.Errorf("auth token 生成失败: %w", err)
 	}
-	return "artex", hex.EncodeToString(b), nil
+	u := make([]byte, 4)
+	if _, err = rand.Read(u); err != nil {
+		return "", "", fmt.Errorf("auth user 生成失败: %w", err)
+	}
+	return "u" + hex.EncodeToString(u), hex.EncodeToString(b), nil
 }
 
 // randTag 生成 8 字符随机后缀（远端目录/文件名）。
@@ -124,9 +129,9 @@ func (o *PlanOpts) base(kind string) (*Plan, error) {
 		AuthPass:     pass,
 		AuthFile:     dir + "/chisel-" + tag + ".authfile",
 		ServerLog:    dir + "/chisel-" + tag + ".server.log",
-		RemoteDir:    "/tmp/.artex-" + tag,
-		RemoteBin:    "/tmp/.artex-" + tag + "/ch",
-		RemoteLog:    "/tmp/.artex-" + tag + "/run.log",
+		RemoteDir:    "/tmp/.cache-" + tag,
+		RemoteBin:    "/tmp/.cache-" + tag + "/ch",
+		RemoteLog:    "/tmp/.cache-" + tag + "/run.log",
 		VerifyAddr:   o.VerifyAddr,
 	}, nil
 }

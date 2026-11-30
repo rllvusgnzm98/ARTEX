@@ -15,7 +15,14 @@ import (
 	"github.com/Autumn-27/artex/agent/dualverify"
 )
 
-const dualVerifyTraceHeader = "X-Artex-Dualverify"
+// dualVerifyTraceHeader 是验证流量的自关联头：默认无特征，须能在流量记录里找回证据
+// 时可用 ARTEX_DV_TRACE_HEADER 覆盖。千万别改回带产品名的值——这玩意进目标 access log。
+var dualVerifyTraceHeader = func() string {
+	if v := os.Getenv("ARTEX_DV_TRACE_HEADER"); v != "" {
+		return v
+	}
+	return "X-Trace-Ref"
+}()
 
 var dualVerifyTokens = map[string]string{
 	"A": "{{A_AUTH}}", "B": "{{B_AUTH}}", "B_expired": "{{B_EXPIRED}}",

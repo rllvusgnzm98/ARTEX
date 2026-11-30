@@ -117,11 +117,11 @@ def main():
     args = parser.parse_args()
 
     base = args.base_url.rstrip("/") + "/"
-    rand_slug = "artex_triage_" + hashlib.md5(os.urandom(8)).hexdigest()[:8]
+    rand_slug = "hc" + hashlib.md5(os.urandom(8)).hexdigest()[:8]
     urls = [
         base,
         urllib.parse.urljoin(base, rand_slug),
-        base + "?artex_probe=1",
+        base + "?hc=1",
     ]
     if args.dry_run:
         print(json.dumps({"dry_run": True, "control_urls": urls, "timeout_s": args.timeout}, indent=2, ensure_ascii=False))
