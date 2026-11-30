@@ -758,6 +758,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.coverageUpdate(), t.coverageList(), t.coverageSeed(),
 		t.hypothesisUpdate(), t.hypothesisList(),
 		t.handoffUpdate(),
+		// hackerone：worker 可查披露报告做上报查重与技术参考（scope 导入不给 worker）。
+		t.h1ReportSearch(),
 	}
 }
 
@@ -777,6 +779,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
 		// coverage governance：人可查看覆盖矩阵并按资产类别补播维度。
 		t.coverageList(), t.coverageSeed(),
+		// hackerone：官方 program scope 导入 + 披露报告查重。
+		t.h1ScopeImport(), t.h1ReportSearch(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。
 		t.setGoals(),
 		// set_constraints：人可在运行时给本任务补/改操作约束（allow/deny），约束 planner/worker 的探索边界。

@@ -169,7 +169,54 @@ func prioritySkillsForSummary(summary string) []string {
 	if hasAny("生产", "敏感", "opsec", "持久化", "清理", "cleanup", "蓝队") {
 		add("opsec-safe-postex")
 	}
+	// hunt-* map（skill_map 思路的确定性表）：漏洞类别/端点指纹关键词 → 对应
+	// hunt 技能。按声明顺序扫描，取全部命中；调用方截断到每意图上限。
+	for _, m := range huntSkillKeywordMap {
+		if hasAny(m.keywords...) {
+			add(m.skill)
+		}
+	}
 	return out
+}
+
+// huntSkillKeywordMap is the deterministic endpoint/param-class → hunt-*
+// binding table (the skill_map pattern from Claude-BugHunter adapted to our
+// keyword routing). Each entry: {skill, trigger keywords in intent summary}.
+var huntSkillKeywordMap = []struct {
+	skill    string
+	keywords []string
+}{
+	{"hunt-ssrf", []string{"ssrf", "url fetch", "webhook", "link preview", "metadata", "169.254", "url拉取", "服务端请求伪造"}},
+	{"hunt-idor", []string{"idor", "bola", "越权", "水平越权", "对象id", "user_id", "account_id"}},
+	{"hunt-xss", []string{"xss", "跨站脚本", "stored xss", "dom xss", "反射型"}},
+	{"hunt-sqli", []string{"sqli", "sql injection", "sql注入", "union select", "布尔盲注", "时间盲注"}},
+	{"hunt-xxe", []string{"xxe", "xml实体", "xml external entity"}},
+	{"hunt-ssti", []string{"ssti", "模板注入", "template injection", "{{7*7}}", "freemarker", "jinja2"}},
+	{"hunt-rce", []string{"rce", "远程代码执行", "remote code execution", "命令执行", "spel"}},
+	{"hunt-deserialization", []string{"deserialization", "反序列化", "ysoserial", "shiro", "pickle", "unserialize", "jndi"}},
+	{"hunt-jwt-crypto", []string{"jwt", "json web token", "alg:none", "kid注入"}},
+	{"hunt-oauth", []string{"oauth", "oidc", "redirect_uri", "sso回调"}},
+	{"hunt-saml", []string{"saml", "xsw", "断言", "sso"}},
+	{"hunt-http-smuggling", []string{"smuggling", "请求走私", "cl.te", "te.cl", "h2.cl", "desync"}},
+	{"hunt-file-upload", []string{"file upload", "文件上传", "webshell上传", "附件上传"}},
+	{"hunt-open-redirect", []string{"open redirect", "开放重定向", "url跳转", "重定向绕过"}},
+	{"hunt-cors", []string{"cors", "跨域资源共享", "access-control-allow-origin"}},
+	{"hunt-csrf", []string{"csrf", "跨站请求伪造"}},
+	{"hunt-race-condition", []string{"race condition", "竞态", "toctou", "并发请求"}},
+	{"hunt-host-header", []string{"host header", "host头", "x-forwarded-host", "密码重置投毒"}},
+	{"hunt-cache-poison", []string{"cache poison", "缓存投毒", "缓存欺骗", "web cache"}},
+	{"hunt-graphql", []string{"graphql", "introspection", "gql"}},
+	{"hunt-websocket", []string{"websocket", "ws://", "wss://", "cswsh"}},
+	{"hunt-auth-bypass", []string{"auth bypass", "认证绕过", "未授权访问", "越权访问"}},
+	{"hunt-mfa-bypass", []string{"mfa", "2fa", "双因子", "otp绕过"}},
+	{"hunt-ato", []string{"account takeover", "ato", "账户接管", "账号接管"}},
+	{"hunt-business-logic", []string{"business logic", "业务逻辑", "价格篡改", "数量篡改", "越权转账"}},
+	{"hunt-source-leak", []string{".git", "源码泄漏", "source leak", ".env", "actuator", "swagger", "备份文件"}},
+	{"hunt-subdomain", []string{"subdomain takeover", "子域接管", "cname悬空", "子域枚举"}},
+	{"hunt-dom", []string{"dom clobbering", "postmessage", "prototype pollution", "原型链污染"}},
+	{"hunt-nosqli", []string{"nosql", "mongo", "$ne", "$regex", "nosql注入"}},
+	{"triage-validation", []string{"上报", "report finding", "triage", "提交漏洞"}},
+	{"evidence-hygiene", []string{"证据", "evidence", "回调归因", "oob归因"}},
 }
 
 // RequiredSkillsForIntent returns high-confidence skills that must be loaded for

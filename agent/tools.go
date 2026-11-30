@@ -3069,6 +3069,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.coverageList(), t.coverageUpdate(), t.coverageSeed(),
 		t.hypothesisList(), t.hypothesisOpen(), t.hypothesisUpdate(),
 		t.objectiveEvidenceUpdate(), t.objectiveEvidenceList(), t.goalBlock(),
+		// hackerone：官方 program scope 导入 + 披露报告查重（公开端点，免 key）。
+		t.h1ScopeImport(), t.h1ReportSearch(),
 	}
 }
 
