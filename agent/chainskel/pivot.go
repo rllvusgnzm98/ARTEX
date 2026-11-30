@@ -169,6 +169,22 @@ func prioritySkillsForSummary(summary string) []string {
 	if hasAny("生产", "敏感", "opsec", "持久化", "清理", "cleanup", "蓝队") {
 		add("opsec-safe-postex")
 	}
+	// Gateway skills that teach the deferred js_*/caido_* custom tools. Without
+	// these routes the skill never auto-loads and the deferred tools stay
+	// undiscoverable — bare names in the block are not enough for the model to
+	// know when to reach for them.
+	if hasAny("js", "javascript", "前端", "spa", "webpack", "vite", "chunk", "source map", "sourcemap", "懒加载", "api端点", "api 端点", "接口提取", "端点提取") {
+		add("js-api-recon")
+	}
+	if hasAny("子域", "subdomain", "资产测绘", "外网资产", "外部资产", "asn", "dmarc", "组织测绘", "企业测绘", "域名收集") {
+		add("tbhm-recon")
+	}
+	if hasAny("应用分析", "热点测绘", "heat map", "heatmap", "内容发现", "目录扫描", "指纹审计", "架构分析", "patch audit") {
+		add("tbhm-app-analysis")
+	}
+	if hasAny("浏览器交互", "动态渲染", "spa渲染", "前端加密", "滑块", "captcha", "浏览器点击", "dom xss验证") {
+		add("playwright-cli")
+	}
 	// hunt-* map（skill_map 思路的确定性表）：漏洞类别/端点指纹关键词 → 对应
 	// hunt 技能。按声明顺序扫描，取全部命中；调用方截断到每意图上限。
 	for _, m := range huntSkillKeywordMap {

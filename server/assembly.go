@@ -24,7 +24,7 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string, map[string]string)) {
 	skills := &skillDirCache{}
 	chainskel.SkillCatalogResolver = func(agentKey string) (map[string]bool, map[string]string) {
 		a, err := pg.GetAgentByKey(agentKey)
@@ -107,6 +107,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
+		toolDescs := map[string]string{} // name → description for the deferred block
 		{
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
@@ -172,7 +173,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 						}
 					}
 				}
-				return actool.RenderDeferredToolsBlock(reveal)
+				return agent.RenderDeferredBlock(reveal, toolDescs)
 			}
 			// Attribution for the usage ledger: ToolAugment only gets (ctx, agentKey),
 			// so the run's task/session ids ride in on the ctx (agent.RunInfo). Read it
@@ -186,7 +187,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// tools flagged deferred contribute their names to the deferred wiring so
 		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
 		if hostTools != nil {
-			ht, deferredBinds := hostTools()
+			ht, deferredBinds, descs := hostTools()
 			extra = append(extra, ht...)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
@@ -199,6 +200,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					unlock.Add(name) // global deferred → callable from the start
 				}
 			}
+			for n, d := range descs {
+				toolDescs[n] = d
+			}
+		}
+		// MCP tool descriptions come straight off the tool objects.
+		for _, t := range extra {
+			if _, ok := toolDescs[t.Name()]; !ok {
+				toolDescs[t.Name()] = t.Description()
+			}
 		}
 
 		cleanup := func() {
@@ -209,6 +219,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		def := agent.DeferredInfo{
 			Deferred:    allNames,
 			GlobalNames: globalNames,
+			Descs:       toolDescs,
 			Unlock:      unlock,
 			UnlockSkill: unlockSkill,
 		}

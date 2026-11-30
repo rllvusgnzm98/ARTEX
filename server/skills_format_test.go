@@ -24,6 +24,7 @@ func TestSkillsFormat(t *testing.T) {
 	knownKeys := map[string]bool{
 		"name": true, "description": true, "license": true, "compatibility": true,
 		"whenToUse": true, "when_to_use": true, "mcps": true, "mcp": true,
+		"source": true,
 	}
 	mcpNames := seededMCPNames(t, root)
 	var dirs []string

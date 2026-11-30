@@ -254,7 +254,7 @@ func TestShellHintsStayOutOfDeferredBlock(t *testing.T) {
 	}
 
 	s := &Server{m: &Manager{pg: pg}}
-	tools, deferred := s.hostTools()
+	tools, deferred, _ := s.hostTools()
 	for _, tool := range tools {
 		for _, s := range agent.ShellHintSeeds() {
 			if tool.Name() == s.Key {

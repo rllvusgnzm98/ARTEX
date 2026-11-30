@@ -2,6 +2,9 @@ package agent
 
 import (
 	"encoding/json"
+	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -15,9 +18,41 @@ import (
 // §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
 // skill loads. Returns a single plain segment + boundary 0 when there is no global
 // block to add.
+// RenderDeferredBlock mirrors tool.RenderDeferredToolsBlock but annotates each
+// name with its description ("name — desc") when the host provided one. Bare
+// names give the model no signal about when a deferred tool applies, which in
+// practice meant they were never invoked.
+func RenderDeferredBlock(names []string, descs map[string]string) string {
+	if len(descs) == 0 {
+		return actool.RenderDeferredToolsBlock(names)
+	}
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	var b strings.Builder
+	b.WriteString("<available-deferred-tools>\n")
+	for _, n := range sorted {
+		b.WriteString(n)
+		if d := strings.TrimSpace(descs[n]); d != "" {
+			if utf8.RuneCountInString(d) > 160 {
+				d = string([]rune(d)[:160]) + "…"
+			}
+			b.WriteString(" — ")
+			b.WriteString(strings.ReplaceAll(d, "\n", " "))
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("</available-deferred-tools>\n")
+	b.WriteString("IMPORTANT: The tools listed above are deferred — they are NOT in your tool list. ")
+	b.WriteString("To use one you MUST first discover it via " + actool.SearchExtraToolsName +
+		" (returns its schema), then invoke it via " + actool.ExecuteExtraToolName + ".\n")
+	b.WriteString("Tool priority: use core tools for core tasks (e.g. bash/curl for HTTP); " +
+		"only use " + actool.ExecuteExtraToolName + " for a deferred tool when the task truly needs it.")
+	return b.String()
+}
+
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
-	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
+	block := RenderDeferredBlock(def.GlobalNames, def.Descs)
 	if block == "" {
 		return []string{sysText}, 0
 	}
