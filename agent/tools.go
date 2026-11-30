@@ -3073,6 +3073,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.h1ScopeImport(), t.h1ReportSearch(),
 		// engagement：运行时调整交战策略（profile/overrides 合并）。
 		t.engagementPolicyUpdate(),
+		t.policyChangeRequest(),
 	}
 }
 

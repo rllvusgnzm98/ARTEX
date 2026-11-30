@@ -74,6 +74,7 @@ import type {
   NotificationFilter,
   NotificationMeta,
   PendingScopeRow,
+  PolicyChangeRequest,
   PromptVar,
   PromptVersion,
   SessionFsEntry,
@@ -1425,6 +1426,14 @@ export const api = {
   decidePendingScope: (id: number, action: "approve" | "dismiss") =>
     post<PendingScopeRow>(`/pending-scope/${id}/decide`, { action }),
 
+  // 策略变更批准：AI 提议、人抉择（approve=proposed、custom=自带 overrides、reject=拒绝）。
+  policyRequests: (taskId: string, all = false) =>
+    get<{ items: PolicyChangeRequest[] }>(`/tasks/${encodeURIComponent(taskId)}/policy-requests${all ? "?all=1" : ""}`).then(
+      (r) => arr(r.items),
+    ),
+  decidePolicyRequest: (id: number, action: "approve" | "reject" | "custom", overrides?: Record<string, unknown>) =>
+    post<PolicyChangeRequest>(`/policy-requests/${id}/decide`, { action, overrides }),
+
   intranetTopology: (taskId?: string) =>
     get<IntranetTopology>(`/intranet/topology${taskQuery(taskId)}`).then((r) => ({
       nodes: arr(r.nodes),
@@ -1453,3 +1462,4 @@ export const api = {
       skipped: typeof r.skipped === "number" && r.skipped > 0 ? r.skipped : 0,
     })),
 };
+

@@ -1758,3 +1758,21 @@ CREATE TABLE IF NOT EXISTS ttp_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_ttp_entries_status ON ttp_entries(status);
 CREATE INDEX IF NOT EXISTS idx_ttp_entries_approved_cat ON ttp_entries(category) WHERE status='approved';
+
+-- policy_change_requests：AI 提议、人抉择的策略变更批准队列（max_target_intents、
+-- scope 外授权之外的 RoE 调整通用通道）。proposed 存合并后的 policy_overrides patch，
+-- recommended 是 AI 给出的建议值展示，decided_value 存实际生效的 patch。
+CREATE TABLE IF NOT EXISTS policy_change_requests (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL,
+    requester     TEXT NOT NULL DEFAULT 'planner',
+    reason        TEXT NOT NULL DEFAULT '',
+    proposed      JSONB NOT NULL DEFAULT '{}',
+    recommended   JSONB NOT NULL DEFAULT '{}',
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','custom')),
+    decided_value JSONB,
+    decided_by    TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_pcr_task_status ON policy_change_requests(task_id, status);

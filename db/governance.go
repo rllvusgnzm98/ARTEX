@@ -678,3 +678,20 @@ func (s *AssetStore) GovernanceContext(ctx context.Context, taskID int64) (map[s
 	}
 	return map[string]any{"routes": routeCounts, "coverage": coverageCounts, "hypotheses": hypCounts}, nil
 }
+
+// Policy-change request passthroughs for agent tools and the HTTP API.
+func (s *AssetStore) CreatePolicyChangeRequest(taskID int64, requester, reason string, proposed, recommended json.RawMessage) (*PolicyChangeRequest, error) {
+	return s.db.CreatePolicyChangeRequest(taskID, requester, reason, proposed, recommended)
+}
+
+func (s *AssetStore) GetPolicyChangeRequest(id int64) (*PolicyChangeRequest, error) {
+	return s.db.GetPolicyChangeRequest(id)
+}
+
+func (s *AssetStore) DecidePolicyChangeRequest(id int64, status, decidedBy string, decidedValue json.RawMessage) (*PolicyChangeRequest, error) {
+	return s.db.DecidePolicyChangeRequest(id, status, decidedBy, decidedValue)
+}
+
+func (s *AssetStore) ListPolicyChangeRequests(taskID int64, includeDecided bool) ([]*PolicyChangeRequest, error) {
+	return s.db.ListPolicyChangeRequests(taskID, includeDecided)
+}

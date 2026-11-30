@@ -1820,3 +1820,18 @@ export interface Collection {
   member_count: number;
   created_at: string;
 }
+
+// AI 提议的策略变更批准请求（policy_change_requests 表）。
+export interface PolicyChangeRequest {
+  id: number;
+  task_id: number;
+  requester: string;
+  reason: string;
+  proposed: Record<string, unknown>;
+  recommended: Record<string, unknown>;
+  status: "pending" | "approved" | "rejected" | "custom";
+  decided_value?: Record<string, unknown>;
+  decided_by?: string;
+  created_at: string;
+  decided_at?: string;
+}

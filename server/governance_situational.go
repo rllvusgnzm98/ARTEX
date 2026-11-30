@@ -42,6 +42,9 @@ func (s *Server) governanceSituational(taskID int64) string {
 		}
 		fmt.Fprintf(&b, " pending_scope=%d[%s]", len(pending), strings.Join(parts, ","))
 	}
+	if reqs, err := as.ListPolicyChangeRequests(taskID, false); err == nil && len(reqs) > 0 {
+		fmt.Fprintf(&b, " policy_requests_pending=%d(已提交操作者审批,重复提议无效)", len(reqs))
+	}
 	if routes, err := as.ListRouteHealth(taskID); err == nil && len(routes) > 0 {
 		counts := map[string]int{}
 		var dead []string

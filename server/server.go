@@ -786,6 +786,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/pending-scope", s.pendingScopeList)
 	mux.HandleFunc("POST /api/pending-scope/{id}/decide", s.pendingScopeDecide)
+	mux.HandleFunc("GET /api/tasks/{id}/policy-requests", s.policyRequestList)
+	mux.HandleFunc("POST /api/tasks/{id}/policy-requests", s.policyRequestCreate)
+	mux.HandleFunc("POST /api/policy-requests/{id}/decide", s.policyRequestDecide)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                      // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                       // 目标管理:人工新增目标(复活任务)
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)               // 目标管理:修改目标(复活任务)

@@ -807,3 +807,40 @@ func (t *ToolSet) engagementPolicyUpdate() actool.CoreTool {
 		})
 	})
 }
+
+// policyChangeRequest lets planner/main ask the operator for an RoE change
+// (max_target_intents 扩额、profile 调整、scope 外动作放行等)。AI 只提建议值和
+// 理由，操作者在对话卡片里接受/拒绝/自定义——批准前不生效，批准后按 decided
+// patch 合并进任务 policy_overrides。
+func (t *ToolSet) policyChangeRequest() actool.CoreTool {
+	return t.writeExpTool("policy_change_request", "向操作者发起策略变更批准：给出 proposed（policy_overrides patch）与 recommended（展示用建议值）和 reason。批准前不生效；遇到 budget/scope 硬顶时用它来申请扩额而不是死等。", obj(map[string]any{
+		"proposed":    map[string]any{"type": "object", "description": "policy_overrides patch，例如 {\"max_target_intents\": 24}"},
+		"recommended": map[string]any{"type": "object", "description": "对话卡片展示的建议值，通常与 proposed 同形"},
+		"reason":      str("为什么要这个变更（给操作者看）"),
+	}, "proposed", "reason"), func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		if err := t.needAssets("policy_change_request"); err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		var a struct {
+			Proposed    json.RawMessage `json:"proposed"`
+			Recommended json.RawMessage `json:"recommended"`
+			Reason      string          `json:"reason"`
+		}
+		_ = json.Unmarshal(in, &a)
+		if strings.TrimSpace(a.Reason) == "" {
+			return actool.Errorf("reason 必填"), nil
+		}
+		// proposed 必须先过白名单校验，非法键当场拒，不进队列
+		if _, err := db.ResolveEngagementPolicy("generic", a.Proposed); err != nil {
+			return actool.Errorf(fmt.Sprintf("proposed 非法: %v", err)), nil
+		}
+		rec, err := t.as.CreatePolicyChangeRequest(t.taskID, "agent", strings.TrimSpace(a.Reason), a.Proposed, a.Recommended)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		return jsonResult(map[string]any{
+			"request_id": rec.ID, "status": rec.Status,
+			"note": "已提交操作者审批；批准前策略不变，可继续派 offline/analysis 意图或等待",
+		})
+	})
+}
