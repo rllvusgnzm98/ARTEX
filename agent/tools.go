@@ -1647,6 +1647,20 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			// (SetResumeTask)；planner 的 ToolSet 为 nil，故 planner 自己调 add_intent 时此段
 			// no-op，不影响其正常产意图。意图节点已在上面建好(open)，复活时不会被误判抽干。
 			if createdAny && t.resumeTask != nil {
+				// 复活一个曾被判终态的任务时，先重开最近的 goal：否则 goalless 分支继续
+				// 短路 plannerLoop（不跑 planner、意图抽干即落 done），主 agent 投的新意图
+				// 跑完后结果无人消化——1323 复盘抓到的真 bug。仅在任务存在过 goal 的前提下
+				// 重开；纯 goalless 任务(从来没人给过目标)维持人工直投语义不干预。
+				if t.ts != nil {
+					if open, err := t.ts.HasOpenGoal(); err == nil && !open {
+						if gid, rerr := t.ts.ReopenLatestGoal(); rerr == nil && gid > 0 {
+							if t.emitSys != nil {
+								t.emitSys(t.taskID, "system",
+									fmt.Sprintf("主 agent 续打任务：重开 goal #%d 恢复规划循环", gid), "")
+							}
+						}
+					}
+				}
 				t.resumeTask()
 			}
 

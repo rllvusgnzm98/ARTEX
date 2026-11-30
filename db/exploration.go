@@ -2541,3 +2541,24 @@ func dedupePositive(ids []int64) []int64 {
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
+
+// ReopenLatestGoal flips the most recently decided terminal goal back to 'open'.
+// Used when a human revives a goalless task via the main agent: without an open
+// goal the planner loop short-circuits (goalless branch) and worker results never
+// get re-planned. Returns the reopened goal id; 0 when no goal exists at all.
+func (s *ExplorationStore) ReopenLatestGoal() (int64, error) {
+	var id int64
+	err := s.db.QueryRow(`UPDATE exploration_nodes SET state='open', completed_at=NULL
+WHERE id = (
+  SELECT id FROM exploration_nodes
+  WHERE exploration_id=$1 AND kind='goal' AND state <> 'open'
+  ORDER BY updated_at DESC LIMIT 1
+) RETURNING id`, s.expID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil // 从来没有过 goal → 维持纯 goalless 人工直投语义
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
