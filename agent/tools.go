@@ -1529,6 +1529,21 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 			return 0, fmt.Errorf("意图「%s」绑定的资产未获得目标执行授权(execution_mode=%s)：%s", it.Summary, execMode, b.String())
 		}
 	}
+	// 同一否定方向至多复核一次（准入检查）：把原本只写在 planner prompt 里的自律规则
+	// 落成确定性准入，和上面 dead-route / 授权 / 预算 的拒绝同构。方向 = 锚定资产集合 +
+	// 路由键（chain_tags，以及 route_key/route_layer 若有）的精确匹配，绝不做文本相似度。
+	// 仅对 target-facing 执行模式生效；offline/analysis/cleanup/recovery 不受限。当该方向
+	// 已有「带证据、confidence!=inferred」的 negative_result，且同方向已存在 >=2 条意图
+	// （原始方向 + 一次复核）时，拒绝再派，逼 planner 换方向而非反复撞同一否定结论。
+	if targetFacingIntentMode(execMode) && t.ts != nil {
+		prior, hasNeg, err := t.ts.DirectionNegativeRecheck(anchors, tags, it.RouteKey, it.RouteLayer)
+		if err != nil {
+			return 0, fmt.Errorf("否定方向复核校验失败，target-facing 意图已 fail closed：%w", err)
+		}
+		if hasNeg && prior >= 2 {
+			return 0, fmt.Errorf("意图「%s」所在方向已有带证据的 negative_result 且已复核过一次（同方向已存在 %d 条意图）：同一否定方向至多复核一次，请换攻击面/编码/利用路径另起方向，或改派 offline/analysis/cleanup/recovery intent 复核", it.Summary, prior)
+		}
+	}
 	payload := map[string]any{"summary": it.Summary, "execution_mode": execMode}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
