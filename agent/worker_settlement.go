@@ -379,6 +379,16 @@ func (w *Worker) recordDeterministicPartialProgress(ctx context.Context, tsx *To
 	}
 }
 
+// messagesSince returns the messages appended after the first start, so a resumed
+// run does not re-save tool steps restored from an earlier run. If history was
+// compacted below start, the whole (compacted) history is returned.
+func messagesSince(all []llm.Message, start int) []llm.Message {
+	if start <= 0 || start > len(all) {
+		return all
+	}
+	return all[start:]
+}
+
 // persistUnwrittenObservations is the boundary safety net for budget-type exits
 // that recoverSettlement does not cover (a plain max_turns / SDK wall-clock exit,
 // or a budget exit with no reserve left). When the run and any recovery wrote

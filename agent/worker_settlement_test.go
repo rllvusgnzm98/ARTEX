@@ -675,3 +675,38 @@ func TestPersistUnwrittenObservations(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistUnwrittenObservationsSkipsRestoredHistory(t *testing.T) {
+	restored := observedBashMessages("old-port-22-open")
+	run := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "obs-2", Name: "Bash", Input: json.RawMessage(`{"command":"echo probe2"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "obs-2", Content: []llm.ContentBlock{llm.TextBlock("new-port-8443-open")}}}},
+	}
+	all := append(append([]llm.Message{}, restored...), run...)
+	if got := messagesSince(all, len(restored)); len(got) != len(run) {
+		t.Fatalf("messagesSince kept %d messages, want %d", len(got), len(run))
+	}
+	if got := messagesSince(all[:1], len(restored)); len(got) != 1 {
+		t.Fatalf("compacted history: got %d messages, want 1", len(got))
+	}
+	_, store := retentionStore(t)
+	iid, err := store.AddIntent(map[string]any{"summary": "resumed boundary write-back"}, 0, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsx := NewToolSet(store, "boundary-worker")
+	tsx.SetOwnerNode(iid)
+	w := NewWorker(nil, "fake", t.TempDir(), nil, 0, 0)
+	w.persistUnwrittenObservations(t.Context(), tsx, messagesSince(all, len(restored)), harness.ReasonMaxTurns, nil)
+	ids, err := store.FactsYielded(iid)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("yielded=%v err=%v", ids, err)
+	}
+	n, err := store.GetNode(ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := string(n.Payload); !strings.Contains(p, "new-port-8443-open") || strings.Contains(p, "old-port-22-open") {
+		t.Fatalf("payload=%s", p)
+	}
+}
