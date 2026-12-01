@@ -149,3 +149,57 @@ func TestNegativeDirectionRecheckDifferentDirectionNotBlocked(t *testing.T) {
 		t.Fatalf("different chain_tags must not be blocked, got %v", err)
 	}
 }
+
+func addPriorIntentMode(t *testing.T, store *db.ExplorationStore, summary, mode string, anchors []int64, tags []string) int64 {
+	t.Helper()
+	payload := map[string]any{"summary": summary, "execution_mode": mode, "asset_ids": anchors, "chain_tags": tags}
+	id, err := store.AddIntentCtx(context.Background(), payload, 5, anchors, "planner")
+	if err != nil {
+		t.Fatalf("add prior intent: %v", err)
+	}
+	return id
+}
+
+func TestNegativeDirectionRecheckOfflineWorkDoesNotConsumeAllowance(t *testing.T) {
+	d, store := retentionStore(t)
+	ts := NewToolSet(store, "planner")
+	a := mkAsset(t, d, "offline-allowance.example.test")
+	prior := addPriorIntent(t, store, "prior probe", []int64{a}, []string{"web"}, "", "")
+	addNegativeFact(t, store, prior, []int64{a}, "observed", "HTTP 403 on all payload variants")
+	addPriorIntentMode(t, store, "offline review of evidence", "offline", []int64{a}, []string{"web"})
+	if _, err := ts.addOneIntentCtx(context.Background(), newIntent("first target recheck", []int64{a}, []string{"web"})); err != nil {
+		t.Fatalf("offline review must not consume the target-facing recheck, got %v", err)
+	}
+}
+
+func TestNegativeDirectionRecheckAssetDiscoveryKeepsHistory(t *testing.T) {
+	d, store := retentionStore(t)
+	ts := NewToolSet(store, "planner")
+	a := mkAsset(t, d, "discovery-a.example.test")
+	b := mkAsset(t, d, "discovery-b.example.test")
+	prior := addPriorIntent(t, store, "prior probe", []int64{a}, []string{"web"}, "", "")
+	addNegativeFact(t, store, prior, []int64{a}, "observed", "HTTP 403 on all payload variants")
+	// The worker anchors a newly discovered asset to the original intent.
+	if err := store.AnchorCtx(context.Background(), prior, b); err != nil {
+		t.Fatalf("anchor discovered asset: %v", err)
+	}
+	addPriorIntent(t, store, "recheck 1", []int64{a}, []string{"web"}, "", "")
+	_, err := ts.addOneIntentCtx(context.Background(), newIntent("recheck 2", []int64{a}, []string{"web"}))
+	if err == nil || !strings.Contains(err.Error(), "同一否定方向至多复核一次") {
+		t.Fatalf("asset discovery must not reset recheck history, got %v", err)
+	}
+}
+
+func TestNegativeDirectionRecheckPartialNegativeDoesNotBlockGroup(t *testing.T) {
+	d, store := retentionStore(t)
+	ts := NewToolSet(store, "planner")
+	a := mkAsset(t, d, "group-a.example.test")
+	b := mkAsset(t, d, "group-b.example.test")
+	group := []int64{a, b}
+	p1 := addPriorIntent(t, store, "group probe", group, []string{"web"}, "", "")
+	addNegativeFact(t, store, p1, []int64{a}, "observed", "only a was ruled out")
+	addPriorIntent(t, store, "group recheck", group, []string{"web"}, "", "")
+	if _, err := ts.addOneIntentCtx(context.Background(), newIntent("group probe 3", group, []string{"web"})); err != nil {
+		t.Fatalf("negative for one target must not block the whole group, got %v", err)
+	}
+}
