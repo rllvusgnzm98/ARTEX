@@ -617,3 +617,96 @@ func TestWorkerRunBudgetTriggersSettlementAndCountsTurnsWithSideCapture(t *testi
 		t.Fatalf("expected 1 partial_progress fact on text-only settlement, ids=%v err=%v", fids2, err2)
 	}
 }
+
+func observedBashMessages(output string) []llm.Message {
+	return []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "obs-1", Name: "Bash", Input: json.RawMessage(`{"command":"echo probe"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "obs-1", Content: []llm.ContentBlock{llm.TextBlock(output)}}}},
+	}
+}
+
+func TestPersistUnwrittenObservations(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		reason    harness.TerminalReason
+		err       error
+		preWrite  bool
+		wantFacts int
+	}{
+		{"max_turns", t.Context(), harness.ReasonMaxTurns, nil, false, 1},
+		{"sdk_timeout", t.Context(), harness.ReasonTimeout, nil, false, 1},
+		{"run_budget_no_reserve", t.Context(), harness.ReasonTimeout, &RunBudgetError{Deadline: time.Now()}, false, 1},
+		{"completed", t.Context(), harness.ReasonCompleted, nil, false, 0},
+		{"model_error", t.Context(), harness.ReasonModelError, errors.New("boom"), false, 0},
+		{"cancelled", cancelled, harness.ReasonMaxTurns, nil, false, 0},
+		{"already_written", t.Context(), harness.ReasonMaxTurns, nil, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store := retentionStore(t)
+			iid, err := store.AddIntent(map[string]any{"summary": "boundary write-back"}, 0, nil, "planner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tsx := NewToolSet(store, "boundary-worker")
+			tsx.SetOwnerNode(iid)
+			if tc.preWrite {
+				if _, err := tsx.recordOneFactCtx(t.Context(), factItem{Summary: "worker fact", Confidence: "observed"}, iid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := NewWorker(nil, "fake", t.TempDir(), nil, 0, 0)
+			w.persistUnwrittenObservations(tc.ctx, tsx, observedBashMessages("port-8443-open"), tc.reason, tc.err)
+			if got := tsx.Writes().Facts; got != tc.wantFacts {
+				t.Fatalf("facts=%d want %d", got, tc.wantFacts)
+			}
+			ids, err := store.FactsYielded(iid)
+			if err != nil || len(ids) != tc.wantFacts {
+				t.Fatalf("yielded=%v err=%v", ids, err)
+			}
+			if tc.wantFacts == 1 && !tc.preWrite {
+				n, err := store.GetNode(ids[0])
+				if err != nil || !strings.Contains(string(n.Payload), "partial_progress") || !strings.Contains(string(n.Payload), "port-8443-open") {
+					t.Fatalf("payload=%s err=%v", n.Payload, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPersistUnwrittenObservationsSkipsRestoredHistory(t *testing.T) {
+	restored := observedBashMessages("old-port-22-open")
+	run := []llm.Message{
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "obs-2", Name: "Bash", Input: json.RawMessage(`{"command":"echo probe2"}`)}}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "obs-2", Content: []llm.ContentBlock{llm.TextBlock("new-port-8443-open")}}}},
+	}
+	all := append(append([]llm.Message{}, restored...), run...)
+	if got := messagesSince(all, len(restored)); len(got) != len(run) {
+		t.Fatalf("messagesSince kept %d messages, want %d", len(got), len(run))
+	}
+	if got := messagesSince(all[:1], len(restored)); len(got) != 1 {
+		t.Fatalf("compacted history: got %d messages, want 1", len(got))
+	}
+	_, store := retentionStore(t)
+	iid, err := store.AddIntent(map[string]any{"summary": "resumed boundary write-back"}, 0, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsx := NewToolSet(store, "boundary-worker")
+	tsx.SetOwnerNode(iid)
+	w := NewWorker(nil, "fake", t.TempDir(), nil, 0, 0)
+	w.persistUnwrittenObservations(t.Context(), tsx, messagesSince(all, len(restored)), harness.ReasonMaxTurns, nil)
+	ids, err := store.FactsYielded(iid)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("yielded=%v err=%v", ids, err)
+	}
+	n, err := store.GetNode(ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := string(n.Payload); !strings.Contains(p, "new-port-8443-open") || strings.Contains(p, "old-port-22-open") {
+		t.Fatalf("payload=%s", p)
+	}
+}
