@@ -478,7 +478,12 @@ func TestSettlementTransientExhaustedWritesPartialProgressAndReturnsTransientErr
 	w.SetSettleTimeout(7 * time.Second)
 	w.SetNonStreaming(func() bool { return true })
 
-	_, writes, runErr := w.Execute(t.Context(), "fallback-worker", taskID, nil, store, intent, nil, nil, nil, nil)
+	var telemetry WorkerSettlementTelemetry
+	ctx := WithWorkerSettlementObserver(t.Context(), func(result WorkerSettlementTelemetry) { telemetry = result })
+	_, writes, runErr := w.Execute(ctx, "fallback-worker", taskID, nil, store, intent, nil, nil, nil, nil)
+	if want := (WorkerSettlementTelemetry{BudgetExit: "call_timeout", Recovery: "transient_failure", FallbackSaved: true}); telemetry != want {
+		t.Fatalf("settlement telemetry = %+v; want %+v", telemetry, want)
+	}
 	if !IsSettlementTransientError(runErr) {
 		t.Fatalf("expected SettlementTransientError, got err=%v", runErr)
 	}
@@ -567,7 +572,12 @@ func TestWorkerRunBudgetTriggersSettlementAndCountsTurnsWithSideCapture(t *testi
 	w.SetSettleTimeout(7 * time.Second)
 	w.SetNonStreaming(func() bool { return true })
 
-	reason, writes, runErr := w.Execute(t.Context(), "budget-worker", taskID, nil, store, intent, nil, nil, nil, nil)
+	var telemetry WorkerSettlementTelemetry
+	ctx := WithWorkerSettlementObserver(t.Context(), func(result WorkerSettlementTelemetry) { telemetry = result })
+	reason, writes, runErr := w.Execute(ctx, "budget-worker", taskID, nil, store, intent, nil, nil, nil, nil)
+	if want := (WorkerSettlementTelemetry{BudgetExit: "call_timeout", Recovery: "succeeded"}); telemetry != want {
+		t.Fatalf("settlement telemetry = %+v; want %+v", telemetry, want)
+	}
 	if !IsCallTimeout(runErr) {
 		t.Fatalf("expected CallTimeoutError, got err=%v", runErr)
 	}

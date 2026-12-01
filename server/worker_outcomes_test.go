@@ -226,13 +226,22 @@ func TestEnginePostBudgetRecordsOneTermination(t *testing.T) {
 				audit = a
 				terminations++
 				var terminal struct {
-					Class  string            `json:"outcome_class"`
-					Reason string            `json:"reason"`
-					RunID  string            `json:"run_id"`
-					Writes agent.WriteCounts `json:"evidence_counts"`
+					Class       string                            `json:"outcome_class"`
+					Reason      string                            `json:"reason"`
+					RunID       string                            `json:"run_id"`
+					Writes      agent.WriteCounts                 `json:"evidence_counts"`
+					BudgetExits []agent.WorkerSettlementTelemetry `json:"budget_exits"`
 				}
 				if err := json.Unmarshal(a.Metadata, &terminal); err != nil || terminal.Class != wantClass || terminal.Reason != wantReason || terminal.RunID == "" || terminal.Writes != wantWrites {
 					t.Fatalf("termination metadata = %s, error = %v", a.Metadata, err)
+				}
+				if mode == "max_turns" {
+					want := agent.WorkerSettlementTelemetry{BudgetExit: "max_turns", Recovery: "not_attempted", FallbackSaved: true}
+					if len(terminal.BudgetExits) != 1 || terminal.BudgetExits[0] != want {
+						t.Fatalf("budget exits = %+v; want [%+v]", terminal.BudgetExits, want)
+					}
+				} else if terminal.BudgetExits == nil || len(terminal.BudgetExits) != 0 {
+					t.Fatalf("expected empty budget exits, got %+v", terminal.BudgetExits)
 				}
 			}
 			if terminations != 1 || calls != wantCalls {
