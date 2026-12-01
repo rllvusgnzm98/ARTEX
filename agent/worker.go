@@ -959,6 +959,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	reason, err := captureWorkerSession(ctx, s, resumeWarning+input, emitWrap)
+	observed := s.Messages() // recoverSettlement closes s; keep the run's tool observations
 	// 撤退现场清单必须在 recoverSettlement 之前显式写：recoverSettlement 内部会调用
 	// previous.Close()，立即杀掉全部后台任务并删除其输出目录，此处是拷贝输出尾段的最后机会。
 	writeDeathManifestWithMeta(runDir, intent.ID, ledger, manifestAssetIDs, manifestHosts)
@@ -966,6 +967,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if recErr := w.recoverSettlement(ctx, s, opts, settle, err, tsx, emitWrap); recErr != nil && isTransientSettlementError(recErr) {
 		err = &SettlementTransientError{BudgetErr: err, RecoveryErr: recErr}
 	}
+	w.persistUnwrittenObservations(ctx, tsx, observed, reason, err)
 	return reason, tsx.finishEvidenceWrites(), err
 }
 

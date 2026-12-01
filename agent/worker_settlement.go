@@ -379,6 +379,37 @@ func (w *Worker) recordDeterministicPartialProgress(ctx context.Context, tsx *To
 	}
 }
 
+// persistUnwrittenObservations is the boundary safety net for budget-type exits
+// that recoverSettlement does not cover (a plain max_turns / SDK wall-clock exit,
+// or a budget exit with no reserve left). When the run and any recovery wrote
+// nothing back, it saves the observed tool steps as the same deterministic
+// partial_progress fact recoverSettlement uses. Cancellation and non-budget
+// exits are left alone.
+func (w *Worker) persistUnwrittenObservations(ctx context.Context, tsx *ToolSet, messages []llm.Message, reason harness.TerminalReason, runErr error) {
+	if tsx == nil || tsx.ts == nil || ctx.Err() != nil {
+		return
+	}
+	var why string
+	switch {
+	case isRunBudgetError(runErr):
+		why = "run_budget"
+	case IsCallTimeout(runErr):
+		why = "call_timeout"
+	case runErr != nil:
+		return
+	case reason == harness.ReasonMaxTurns:
+		why = "max_turns"
+	case reason == harness.ReasonTimeout:
+		why = "timeout"
+	default:
+		return
+	}
+	if tsx.Writes().Total() != 0 {
+		return
+	}
+	w.recordDeterministicPartialProgress(ctx, tsx, messages, why, nil)
+}
+
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {
 		return a

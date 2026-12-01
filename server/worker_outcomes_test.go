@@ -189,6 +189,11 @@ func TestEnginePostBudgetRecordsOneTermination(t *testing.T) {
 			}
 			wantClass, wantReason, wantCalls := "budget_exhausted", "max_turns", maxTurns+1
 			wantWrites := agent.WriteCounts{}
+			if mode == "max_turns" {
+				// The turn cap ends the run after the fixture Write with nothing written
+				// back; the boundary safety net saves one partial_progress fact.
+				wantWrites.Facts = 1
+			}
 			if mode == "cancelled" {
 				wantClass, wantReason, wantCalls = "cancelled", "context_cancelled", 2
 			}
