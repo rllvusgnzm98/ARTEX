@@ -34,6 +34,22 @@ type WorkerEntrySeed struct {
 	// prefetch is read-only. Tests assert this so a prefetch failure cannot be
 	// recorded as a target/goal failure.
 	Writes []string
+	// Hypotheses are the hypothesis-ledger entries owned by the claimed intent,
+	// carrying their falsifier and cheapest-next-test so the worker enters with
+	// the same test/falsifier context the planner already has. Read-only.
+	Hypotheses []EntryHypothesis
+}
+
+// EntryHypothesis is an intent-owned hypothesis-ledger entry surfaced at worker
+// entry: the statement, the result that would falsify it, and the cheapest next
+// test to run. These fields already exist in the ledger and are projected here
+// unchanged so a worker does not re-derive a test the planner already recorded.
+type EntryHypothesis struct {
+	ID               int64
+	Statement        string
+	Falsifier        string
+	CheapestNextTest string
+	Status           string
 }
 
 // EntryFact is a relevant confirmed fact or a task-wide key observation.
@@ -74,6 +90,8 @@ type EntryGraph struct {
 	Anchors        map[int64][]int64 // node id → asset ids
 	Assets         map[int64]string  // asset id → stable label
 	AssetTypes     map[int64]string  // asset id → asset type (ip/subdomain/service/...)
+	Hypotheses     []*db.Hypothesis  // task hypothesis ledger; projected per owning intent
+	OriginFactID   int64             // task root fact id; hypotheses anchored to it are task-level
 	CompressErr    error
 	PrefetchErr    error
 }
@@ -174,6 +192,35 @@ func BuildWorkerEntrySeed(g EntryGraph) WorkerEntrySeed {
 
 	if g.Intent == nil {
 		return seed
+	}
+
+	for _, h := range g.Hypotheses {
+		if h == nil || h.OwnerIntent == nil {
+			continue
+		}
+		// The planner opens hypotheses anchored to the task root (origin fact),
+		// not to a specific intent, so those are task-level and surface on every
+		// entry; a hypothesis owned by a different intent stays hidden.
+		owner := *h.OwnerIntent
+		if owner != g.Intent.ID && !(g.OriginFactID > 0 && owner == g.OriginFactID) {
+			continue
+		}
+		if h.Status == "disproved" {
+			continue
+		}
+		if strings.TrimSpace(h.Falsifier) == "" && strings.TrimSpace(h.CheapestNextTest) == "" {
+			continue
+		}
+		if len(seed.Hypotheses) >= entrySeedHypothesisCap {
+			break
+		}
+		seed.Hypotheses = append(seed.Hypotheses, EntryHypothesis{
+			ID:               h.ID,
+			Statement:        h.Statement,
+			Falsifier:        h.Falsifier,
+			CheapestNextTest: h.CheapestNextTest,
+			Status:           h.Status,
+		})
 	}
 
 	parentFacts := map[int64]bool{}
@@ -537,9 +584,9 @@ func BuildWorkerEntrySeed(g EntryGraph) WorkerEntrySeed {
 // Entry-seed render caps: a long-running task can accumulate many relevant
 // confirmed facts with long details; the rest stay one list_facts/node_detail call away.
 const (
-	entrySeedHubAnchorThreshold   = 10
-	entrySeedFactCap              = 25
-	entrySeedKeyFactCap           = 12
+	entrySeedHubAnchorThreshold = 10
+	entrySeedFactCap            = 25
+	entrySeedKeyFactCap         = 12
 	// 阶段三(上下文控制)：关键事实(否定结果/范围限制/清理状态/带证据)保留内联细节但裁剪；
 	// 本意图的直接上游父事实(derived_from)保留更多细节(最多 4 条 × 350 字)，避免 worker
 	// 进场后反复调 node_detail 回查上游参数/凭据/路径；其余普通事实只给摘要。
@@ -548,6 +595,7 @@ const (
 	entrySeedParentDetailCountCap = 4
 	entrySeedMaxRenderRunes       = 6000
 	entrySeedMaxHopsRenderRunes   = 900
+	entrySeedHypothesisCap        = 6
 )
 
 func clipRunes(s string, n int) string {
@@ -667,6 +715,24 @@ func RenderWorkerEntrySeed(seed WorkerEntrySeed) string {
 	header.WriteString("关键事实中的否定结果、范围限制、清理状态及 inferred 推断不代表目标已确认可达，也不构成扩大授权范围的许可。")
 	if seed.GraphIncomplete {
 		header.WriteString("若出现「" + GraphIncompleteMarker + "」，先用只读工具把能读到的补上，再行动。")
+	}
+
+	if len(seed.Hypotheses) > 0 {
+		header.WriteString("\n\n【进场预塞：本意图相关假设账本（证伪器/下一测）】\n")
+		header.WriteString("以下假设由本意图持有；证伪器是能推翻它的结果，下一测是当前已记录的最便宜验证动作。据此接着验证，不必重新臆测或另起炉灶。\n")
+		for _, h := range seed.Hypotheses {
+			status := h.Status
+			if status == "" {
+				status = "open"
+			}
+			fmt.Fprintf(&header, "- 假设 #%d（%s）：%s\n", h.ID, status, clipRunes(strings.TrimSpace(h.Statement), entrySeedKeyDetailCap))
+			if f := strings.TrimSpace(h.Falsifier); f != "" {
+				fmt.Fprintf(&header, "  证伪器：%s\n", clipRunes(f, entrySeedKeyDetailCap))
+			}
+			if n := strings.TrimSpace(h.CheapestNextTest); n != "" {
+				fmt.Fprintf(&header, "  下一测：%s\n", clipRunes(n, entrySeedKeyDetailCap))
+			}
+		}
 	}
 
 	if len(seed.ConfirmedFacts) == 0 {
@@ -903,6 +969,20 @@ func loadWorkerEntrySeedFrom(ts *db.ExplorationStore, snap *graphSnapshot, as *d
 				g.Assets[a.ID] = describeAsset(a)
 				g.AssetTypes[a.ID] = a.Type
 			}
+		}
+	}
+	if as != nil {
+		if taskID, err := ts.TaskID(); err != nil {
+			collect(err)
+		} else if taskID > 0 {
+			hyps, err := as.ListHypotheses(taskID)
+			collect(err)
+			g.Hypotheses = hyps
+		}
+		if originID, err := ts.OriginFactID(); err != nil {
+			collect(err)
+		} else {
+			g.OriginFactID = originID
 		}
 	}
 	g.PrefetchErr = prefetchErr
