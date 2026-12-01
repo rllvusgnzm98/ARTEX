@@ -83,12 +83,13 @@ type Group =
   | { type: "tool"; key: number; worker: string; use?: Activity; result?: Activity }
   | { type: "msg"; key: number; worker: string; steps: Activity[] }
   | { type: "intercept"; key: number; step: Activity }
-  | { type: "policyreq"; key: number; step: Activity }
+  | { type: "policyreq"; key: number; step: Activity; latestSeq: number }
   | { type: "scopereq"; key: number; step: Activity };
 
 function groupSteps(steps: Activity[], chat: boolean): Group[] {
   const out: Group[] = [];
   const byToolId = new Map<string, Extract<Group, { type: "tool" }>>();
+  const byPolicyId = new Map<string, Extract<Group, { type: "policyreq" }>>();
   for (const s of steps) {
     if (s.kind === "usage") continue; // live token-usage marker — not a rendered step
     if (s.kind === "round") {
@@ -100,7 +101,21 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
       continue;
     }
     if (s.kind === "policy_request") {
-      out.push({ type: "policyreq", key: s.seq, step: s });
+      // Decisions are audit events for the same request, not new cards. Keep the
+      // original proposal in place and refresh its status when a decision arrives.
+      const requestId = /#(\d+)/.exec(s.summary)?.[1];
+      const existing = requestId ? byPolicyId.get(requestId) : undefined;
+      if (existing) existing.latestSeq = Math.max(existing.latestSeq, s.seq);
+      else {
+        const group: Extract<Group, { type: "policyreq" }> = {
+          type: "policyreq",
+          key: s.seq,
+          step: s,
+          latestSeq: s.seq,
+        };
+        if (requestId) byPolicyId.set(requestId, group);
+        out.push(group);
+      }
       continue;
     }
     if (s.kind === "scope_request") {
@@ -731,7 +746,7 @@ function ExecView({
         ) : g.type === "intercept" ? (
           <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
         ) : g.type === "policyreq" ? (
-          <PolicyRequestCard key={"pr" + g.key} step={g.step} />
+          <PolicyRequestCard key={"pr" + g.key} step={g.step} latestSeq={g.latestSeq} />
         ) : g.type === "scopereq" ? (
           <ScopeRequestCard key={"sr" + g.key} step={g.step} />
         ) : (
@@ -791,7 +806,7 @@ export function Transcript({
 
 // PolicyRequestCard: inline approve/reject/custom for a policy_change_request.
 // Detail JSON carries request_id; status refetched so a refresh shows decisions.
-function PolicyRequestCard({ step }: { step: Activity }) {
+function PolicyRequestCard({ step, latestSeq }: { step: Activity; latestSeq: number }) {
   const requestId = React.useMemo(() => {
     const m = /#(\d+)/.exec(step.summary);
     return m ? parseInt(m[1], 10) : null;
@@ -801,11 +816,19 @@ function PolicyRequestCard({ step }: { step: Activity }) {
   const [customOpen, setCustomOpen] = React.useState(false);
   const [customText, setCustomText] = React.useState("");
 
-  const load = React.useCallback(() => {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A new audit event invalidates the request status.
+  React.useEffect(() => {
     if (!requestId) return;
-    api.policyRequestGet(requestId).then(setRow).catch(() => {});
-  }, [requestId]);
-  React.useEffect(load, [load]);
+    let live = true;
+    api.policyRequestGet(requestId)
+      .then((value) => {
+        if (live) setRow(value);
+      })
+      .catch(() => { /* Keep the last known state if the refresh fails. */ });
+    return () => {
+      live = false;
+    };
+  }, [requestId, latestSeq]);
 
   async function decide(action: "approve" | "reject" | "custom") {
     if (!requestId || busy || step.inherited) return;
@@ -821,9 +844,8 @@ function PolicyRequestCard({ step }: { step: Activity }) {
     }
     setBusy(true);
     try {
-      await api.decidePolicyRequest(requestId, action, overrides);
+      setRow(await api.decidePolicyRequest(requestId, action, overrides));
       toast.success(action === "reject" ? "已拒绝该策略变更" : "已批准并生效");
-      load();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
