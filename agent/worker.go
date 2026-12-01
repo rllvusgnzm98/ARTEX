@@ -960,6 +960,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 	priorMessages := len(s.Messages())
 	reason, err := captureWorkerSession(ctx, s, resumeWarning+input, emitWrap)
+	telemetry := WorkerSettlementTelemetry{BudgetExit: workerBudgetExit(reason, err), Recovery: "not_attempted"}
+	if observe, _ := ctx.Value(workerSettlementObserverKey{}).(func(WorkerSettlementTelemetry)); observe != nil && telemetry.BudgetExit != "" {
+		ctx = context.WithValue(ctx, workerSettlementTelemetryKey{}, &telemetry)
+		defer func() { observe(telemetry) }()
+	}
 	observed := messagesSince(s.Messages(), priorMessages) // recoverSettlement closes s; keep this run's tool observations
 	// 撤退现场清单必须在 recoverSettlement 之前显式写：recoverSettlement 内部会调用
 	// previous.Close()，立即杀掉全部后台任务并删除其输出目录，此处是拷贝输出尾段的最后机会。

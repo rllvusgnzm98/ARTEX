@@ -1576,6 +1576,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
+	budgetExits := []agent.WorkerSettlementTelemetry{}
+	workCtx = agent.WithWorkerSettlementObserver(workCtx, func(exit agent.WorkerSettlementTelemetry) {
+		budgetExits = append(budgetExits, exit)
+	})
 	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
 	// 重跑一轮不该把额度清零重来。
 	hooks := steerHooks{
@@ -1669,15 +1673,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			e.m.pg.Health().RecordWriteFailure(t.Store.ID(), fmt.Sprintf("evidence_write: %d failures", wrote.Failures))
 		}
 		detail := struct {
-			TaskID   string            `json:"task_id"`
-			IntentID int64             `json:"intent_id"`
-			RunID    string            `json:"run_id"`
-			Class    string            `json:"outcome_class"`
-			Reason   string            `json:"reason"`
-			Writes   agent.WriteCounts `json:"evidence_counts"`
+			TaskID      string                            `json:"task_id"`
+			IntentID    int64                             `json:"intent_id"`
+			RunID       string                            `json:"run_id"`
+			Class       string                            `json:"outcome_class"`
+			Reason      string                            `json:"reason"`
+			Writes      agent.WriteCounts                 `json:"evidence_counts"`
+			BudgetExits []agent.WorkerSettlementTelemetry `json:"budget_exits"`
 		}{
 			TaskID: t.ID, IntentID: intent.ID, RunID: runID,
-			Class: outcome, Reason: outcomeReason, Writes: wrote,
+			Class: outcome, Reason: outcomeReason, Writes: wrote, BudgetExits: budgetExits,
 		}
 		data, _ := json.Marshal(detail)
 		taskEmit(db.Activity{Kind: "termination", Summary: outcome, Metadata: data, IsError: outcome == "persistence_failed"})

@@ -121,6 +121,38 @@ func isTransientSettlementError(err error) bool {
 	return false
 }
 
+type WorkerSettlementTelemetry struct {
+	BudgetExit    string `json:"budget_exit,omitempty"`
+	Recovery      string `json:"recovery"`
+	FallbackSaved bool   `json:"partial_progress_saved"`
+}
+
+type workerSettlementTelemetryKey struct{}
+type workerSettlementObserverKey struct{}
+
+// WithWorkerSettlementObserver reports each budget exit after settlement, including retries.
+func WithWorkerSettlementObserver(ctx context.Context, observe func(WorkerSettlementTelemetry)) context.Context {
+	return context.WithValue(ctx, workerSettlementObserverKey{}, observe)
+}
+
+func settlementTelemetry(ctx context.Context) *WorkerSettlementTelemetry {
+	telemetry, _ := ctx.Value(workerSettlementTelemetryKey{}).(*WorkerSettlementTelemetry)
+	return telemetry
+}
+
+func workerBudgetExit(reason harness.TerminalReason, err error) string {
+	switch {
+	case isRunBudgetError(err):
+		return "run_budget"
+	case IsCallTimeout(err):
+		return "call_timeout"
+	case reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout:
+		return string(reason)
+	default:
+		return ""
+	}
+}
+
 func (w *Worker) recoverSettlement(ctx context.Context, previous *agentcore.Session, opts agentcore.Options, settle *harness.Settlement, runErr error, tsx *ToolSet, emit func(db.Activity)) error {
 	b, ok := ctx.Value(runBudgetKey{}).(runBudget)
 	if !ok || b.reserve <= 0 || ctx.Err() != nil || (!isRunBudgetError(runErr) && !IsCallTimeout(runErr)) {
@@ -146,6 +178,16 @@ func (w *Worker) recoverSettlement(ctx context.Context, previous *agentcore.Sess
 		snapshotMsgs = previous.Messages()
 	}
 	defer func() {
+		if telemetry := settlementTelemetry(ctx); telemetry != nil {
+			switch {
+			case recoveryErr == nil:
+				telemetry.Recovery = "succeeded"
+			case isTransientSettlementError(recoveryErr):
+				telemetry.Recovery = "transient_failure"
+			default:
+				telemetry.Recovery = "failed"
+			}
+		}
 		after := tsx.Writes()
 		writes := WriteCounts{Facts: after.Facts - before.Facts, Assets: after.Assets - before.Assets, Findings: after.Findings - before.Findings}
 		errMsg := "none"
@@ -376,6 +418,8 @@ func (w *Worker) recordDeterministicPartialProgress(ctx context.Context, tsx *To
 		Confidence: "observed",
 	}, tsx.ownerNode); err != nil {
 		log.Printf("[worker settlement] deterministic partial_progress fallback write failed: %v", err)
+	} else if telemetry := settlementTelemetry(ctx); telemetry != nil {
+		telemetry.FallbackSaved = true
 	}
 }
 
@@ -399,19 +443,8 @@ func (w *Worker) persistUnwrittenObservations(ctx context.Context, tsx *ToolSet,
 	if tsx == nil || tsx.ts == nil || ctx.Err() != nil {
 		return
 	}
-	var why string
-	switch {
-	case isRunBudgetError(runErr):
-		why = "run_budget"
-	case IsCallTimeout(runErr):
-		why = "call_timeout"
-	case runErr != nil:
-		return
-	case reason == harness.ReasonMaxTurns:
-		why = "max_turns"
-	case reason == harness.ReasonTimeout:
-		why = "timeout"
-	default:
+	why := workerBudgetExit(reason, runErr)
+	if why == "" || (runErr != nil && why != "run_budget" && why != "call_timeout") {
 		return
 	}
 	if tsx.Writes().Total() != 0 {

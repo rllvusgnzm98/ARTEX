@@ -7,9 +7,12 @@ import (
 )
 
 type taskStatsResponse struct {
-	IntentCounts map[string]int       `json:"intent_counts"`
-	PlanRounds   db.PlanRoundsSummary `json:"plan_rounds"`
-	LLMUsage     db.TaskLLMStats      `json:"llm_usage"`
+	IntentCounts       map[string]int            `json:"intent_counts"`
+	PlanRounds         db.PlanRoundsSummary      `json:"plan_rounds"`
+	LLMUsage           db.TaskLLMStats           `json:"llm_usage"`
+	WorkerTerminations db.WorkerTerminationStats `json:"worker_terminations"`
+	RunBudget          db.RunBudgetStats         `json:"run_budget"`
+	DirectionRepeats   db.DirectionRepeatStats   `json:"direction_repeats"`
 }
 
 func (s *Server) taskStats(w http.ResponseWriter, r *http.Request) {
@@ -37,5 +40,18 @@ func (s *Server) taskStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, taskStatsResponse{IntentCounts: counts, PlanRounds: rounds, LLMUsage: usage})
+	terminations, budget, err := task.Store.WorkerOutcomeStats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	repeats, err := task.Store.IntentDirectionRepeats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, taskStatsResponse{
+		IntentCounts: counts, PlanRounds: rounds, LLMUsage: usage,
+		WorkerTerminations: terminations, RunBudget: budget, DirectionRepeats: repeats,
+	})
 }

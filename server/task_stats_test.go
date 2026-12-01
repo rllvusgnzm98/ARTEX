@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -69,20 +70,47 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		return result
 	}
 	empty := decodeStats(task.ID)
+	if empty.WorkerTerminations.Total != 0 || empty.WorkerTerminations.ByClass == nil ||
+		empty.RunBudget.Total != 0 || empty.RunBudget.ByExit == nil || empty.RunBudget.ByRecovery == nil ||
+		empty.DirectionRepeats != (db.DirectionRepeatStats{}) {
+		t.Fatalf("unstable empty baseline: %+v", empty)
+	}
 	if empty.IntentCounts == nil || len(empty.IntentCounts) != 0 || empty.PlanRounds.Count != 0 ||
 		empty.PlanRounds.DurationMSSum != 0 || empty.PlanRounds.DurationMSAvg != 0 || empty.PlanRounds.LLMCalls != 0 ||
 		len(empty.PlanRounds.Outcomes) != 3 || empty.LLMUsage.ByWorker == nil || len(empty.LLMUsage.ByWorker) != 0 ||
 		empty.LLMUsage.WorkerCallsWithIntentID != 0 || empty.LLMUsage.WorkerCallsWithoutIntentID != 0 {
 		t.Fatalf("unstable empty response: %+v", empty)
 	}
-	for _, state := range []string{"open", "open", "stopped", "done"} {
-		if _, err := task.Store.AddNode("intent", map[string]any{"summary": "stats fixture"}, 1, state, "planner", nil); err != nil {
+	addIntent := func(store *db.ExplorationStore, summary, state string) int64 {
+		t.Helper()
+		id, err := store.AddNode("intent", map[string]any{"summary": summary}, 1, state, "planner", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	addIntent(other.Store, "stats fixture", "open")
+	first := addIntent(task.Store, " Stats\tFixture ", "open")
+	addIntent(task.Store, "stats fixture", "open")
+	if _, err := task.Store.AddFactCtx(t.Context(), map[string]any{"category": "negative_result"}, "worker", nil, first); err != nil {
+		t.Fatal(err)
+	}
+	addIntent(task.Store, "STATS fixture", "stopped")
+	addIntent(task.Store, "stats\nfixture", "done")
+	appendActivity := func(store *db.ExplorationStore, kind, metadata string) {
+		t.Helper()
+		if _, err := store.AppendActivity(db.Activity{Kind: kind, Metadata: json.RawMessage(metadata)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := other.Store.AddNode("intent", map[string]any{"summary": "excluded"}, 1, "open", "planner", nil); err != nil {
-		t.Fatal(err)
-	}
+	appendActivity(task.Store, "termination", `{"outcome_class":"executed","reason":"completed","budget_exits":[]}`)
+	appendActivity(task.Store, "termination", `{"outcome_class":"persistence_failed","reason":"evidence_write","budget_exits":[
+		{"budget_exit":"call_timeout","recovery":"succeeded","partial_progress_saved":true},
+		{"budget_exit":"run_budget","recovery":"transient_failure","partial_progress_saved":false}]}`)
+	appendActivity(task.Store, "termination", `{"outcome_class":"budget_exhausted","reason":"timeout"}`)
+	appendActivity(task.Store, "termination", `{"outcome_class":"settlement_transient","reason":"settlement_llm_outage"}`)
+	appendActivity(task.Store, "tool_result", `{"outcome_class":"ignored","reason":"max_turns"}`)
+	appendActivity(other.Store, "termination", `{"outcome_class":"budget_exhausted","reason":"max_turns"}`)
 	for i, outcome := range []string{"ok", "error", "met"} {
 		if err := m.pg.InsertPlanRound(t.Context(), db.PlanRound{TaskID: task.ID, Round: int64(i + 1), StartedAt: time.Now(),
 			DurationMS: int64((i + 1) * 100), LLMCalls: int64(i + 2), Outcome: outcome}); err != nil {
@@ -113,6 +141,18 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		}
 	}
 	got := decodeStats(task.ID)
+	wantTerminations := db.WorkerTerminationStats{Total: 4, ByClass: map[string]map[string]int{
+		"executed": {"completed": 1}, "persistence_failed": {"evidence_write": 1},
+		"budget_exhausted": {"timeout": 1}, "settlement_transient": {"settlement_llm_outage": 1},
+	}}
+	wantBudget := db.RunBudgetStats{Total: 4, FallbackSaved: 1,
+		ByExit:     map[string]int{"call_timeout": 1, "run_budget": 1, "timeout": 1, "unknown": 1},
+		ByRecovery: map[string]int{"succeeded": 1, "transient_failure": 2, "unknown": 1},
+	}
+	if !reflect.DeepEqual(got.WorkerTerminations, wantTerminations) || !reflect.DeepEqual(got.RunBudget, wantBudget) ||
+		got.DirectionRepeats != (db.DirectionRepeatStats{Total: 3, AfterNegative: 2, NoPriorNegative: 1}) {
+		t.Fatalf("worker terminations=%+v run budget=%+v direction repeats=%+v", got.WorkerTerminations, got.RunBudget, got.DirectionRepeats)
+	}
 	if len(got.IntentCounts) != 3 || got.IntentCounts["open"] != 2 || got.IntentCounts["stopped"] != 1 || got.IntentCounts["done"] != 1 {
 		t.Fatalf("intent counts=%v", got.IntentCounts)
 	}
