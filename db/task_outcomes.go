@@ -74,14 +74,17 @@ type DirectionRepeatStats struct {
 }
 
 // IntentDirectionRepeats matches local intents by case/whitespace-normalized
-// summary and exact anchor set. A repeat is negative only if an earlier matching
+// summary and the dispatch asset IDs in the payload, not mutable graph anchors.
+// A repeat is negative only if an earlier matching
 // intent yielded a confirmed negative_result fact before it, ordered by node ID.
 func (s *ExplorationStore) IntentDirectionRepeats(ctx context.Context) (DirectionRepeatStats, error) {
 	var stats DirectionRepeatStats
 	err := s.db.QueryRowContext(ctx, `
 WITH directions AS (
 	SELECT n.id, lower(btrim(regexp_replace(n.payload->>'summary', '[[:space:]]+', ' ', 'g'))) AS summary,
-	       ARRAY(SELECT a.asset_id FROM exploration_anchors a WHERE a.node_id=n.id ORDER BY a.asset_id) AS anchors,
+	       ARRAY(SELECT DISTINCT asset_id FROM jsonb_array_elements(
+	           CASE WHEN jsonb_typeof(n.payload->'asset_ids') = 'array' THEN n.payload->'asset_ids' ELSE '[]'::jsonb END
+	       ) AS target(asset_id) WHERE jsonb_typeof(asset_id) = 'number' ORDER BY asset_id) AS targets,
 	       (SELECT min(f.id) FROM exploration_edges e
 	        JOIN exploration_nodes f ON f.id=e.dst_id AND f.exploration_id=e.exploration_id
 	        WHERE e.exploration_id=n.exploration_id AND e.src_id=n.id AND e.rel='yields'
@@ -90,7 +93,7 @@ WITH directions AS (
 ), repeats AS (
 	SELECT id, count(*) OVER prior AS prior_count, min(negative_id) OVER prior AS prior_negative
 	FROM directions WHERE summary <> ''
-	WINDOW prior AS (PARTITION BY summary, anchors ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+	WINDOW prior AS (PARTITION BY summary, targets ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
 )
 SELECT count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
 FROM repeats`, s.expID).Scan(&stats.Total, &stats.AfterNegative)

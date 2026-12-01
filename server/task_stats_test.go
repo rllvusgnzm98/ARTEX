@@ -81,22 +81,37 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		empty.LLMUsage.WorkerCallsWithIntentID != 0 || empty.LLMUsage.WorkerCallsWithoutIntentID != 0 {
 		t.Fatalf("unstable empty response: %+v", empty)
 	}
-	addIntent := func(store *db.ExplorationStore, summary, state string) int64 {
+	addAsset := func(suffix string) int64 {
 		t.Helper()
-		id, err := store.AddNode("intent", map[string]any{"summary": summary}, 1, state, "planner", nil)
+		var id int64
+		name := "task-stats-" + task.ID + "-" + suffix
+		if err := m.pg.QueryRow(`INSERT INTO assets(type,app_name,bundle_id) VALUES('app',$1,$1) RETURNING id`, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM assets WHERE id=$1`, id) })
+		return id
+	}
+	target, secondTarget, discovered := addAsset("target"), addAsset("second-target"), addAsset("discovered")
+	addIntent := func(store *db.ExplorationStore, summary, state string, targets ...int64) int64 {
+		t.Helper()
+		payload := map[string]any{"summary": summary, "asset_ids": targets}
+		id, err := store.AddNode("intent", payload, 1, state, "planner", targets)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
-	addIntent(other.Store, "stats fixture", "open")
-	first := addIntent(task.Store, " Stats\tFixture ", "open")
-	addIntent(task.Store, "stats fixture", "open")
+	addIntent(other.Store, "stats fixture", "open", target, secondTarget)
+	first := addIntent(task.Store, " Stats\tFixture ", "open", target, secondTarget)
+	addIntent(task.Store, "stats fixture", "open", secondTarget, target)
 	if _, err := task.Store.AddFactCtx(t.Context(), map[string]any{"category": "negative_result"}, "worker", nil, first); err != nil {
 		t.Fatal(err)
 	}
-	addIntent(task.Store, "STATS fixture", "stopped")
-	addIntent(task.Store, "stats\nfixture", "done")
+	addIntent(task.Store, "STATS fixture", "stopped", target, secondTarget)
+	addIntent(task.Store, "stats\nfixture", "done", target, secondTarget)
+	if err := task.Store.Anchor(first, discovered); err != nil {
+		t.Fatal(err)
+	}
 	appendActivity := func(store *db.ExplorationStore, kind, metadata string) {
 		t.Helper()
 		if _, err := store.AppendActivity(db.Activity{Kind: kind, Metadata: json.RawMessage(metadata)}); err != nil {
