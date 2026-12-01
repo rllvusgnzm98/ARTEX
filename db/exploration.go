@@ -1272,6 +1272,169 @@ func (s *ExplorationStore) FactsYielded(intentID int64) ([]int64, error) {
 	return ids, rows.Err()
 }
 
+// DirectionNegativeRecheck enforces the "recheck a ruled-out direction at most
+// once" rule as a deterministic admission signal, instead of leaving it to the
+// planner prompt. It is an EXACT-match check (no text similarity):
+//
+// A "direction" is identified by the new intent's DECLARED anchor asset set
+// (its payload asset_ids, not the live exploration_anchors) PLUS its routing key
+// — chain_tags (already normalized at creation, compared order-sensitively) and,
+// when set, route_key + route_layer. Declared asset_ids are used on purpose: an
+// intent can gain extra anchors later (e.g. a worker anchors a newly discovered
+// asset to it), and matching on the live anchor set would silently change a
+// direction's identity and reset its recheck history. Two intents are the same
+// direction iff the declared asset sets are equal (order-insensitive) and the
+// routing key matches exactly. A direction is only defined when it is anchored
+// to at least one asset; an anchorless intent has no target direction, so this
+// returns (0, false) and never blocks it.
+//
+// It returns how many existing non-deleted TARGET-FACING intents already pursued
+// that exact direction (priorIntents) — non-target-facing work
+// (offline/analysis/cleanup/recovery) on the direction is NOT a recheck attempt
+// and does not consume the allowance — and whether that direction already carries
+// a QUALIFYING negative_result fact: a negative_result with non-empty evidence
+// (evidence or evidence_ids), confidence != "inferred", AND whose own asset
+// anchors equal this direction's asset set (a negative about a subset of a
+// multi-target intent does not rule out the whole group). The caller rejects a
+// new target-facing intent when qualifyingNegative is true and priorIntents >= 2
+// (the original direction attempt plus one recheck already exist).
+func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags []string, routeKey, routeLayer string) (priorIntents int, qualifyingNegative bool, err error) {
+	if len(anchors) == 0 {
+		return 0, false, nil
+	}
+	wantAnchors := int64SetKey(anchors)
+	wantTags := strings.Join(chainTags, "\x1f")
+	wantRouteKey := strings.TrimSpace(routeKey)
+	wantRouteLayer := strings.ToLower(strings.TrimSpace(routeLayer))
+
+	intents, err := s.ListByKind(KindIntent, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	matched := make([]int64, 0, len(intents))
+	for _, n := range intents {
+		if n.State == "deleted" {
+			continue
+		}
+		var p struct {
+			AssetIDs      []int64  `json:"asset_ids"`
+			ChainTags     []string `json:"chain_tags"`
+			RouteKey      string   `json:"route_key"`
+			RouteLayer    string   `json:"route_layer"`
+			ExecutionMode string   `json:"execution_mode"`
+		}
+		_ = json.Unmarshal(n.Payload, &p)
+		if int64SetKey(p.AssetIDs) != wantAnchors {
+			continue
+		}
+		if strings.Join(p.ChainTags, "\x1f") != wantTags {
+			continue
+		}
+		if strings.TrimSpace(p.RouteKey) != wantRouteKey {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(p.RouteLayer)) != wantRouteLayer {
+			continue
+		}
+		matched = append(matched, n.ID)
+		if targetFacingExecMode(p.ExecutionMode) {
+			priorIntents++
+		}
+	}
+	if len(matched) == 0 {
+		return 0, false, nil
+	}
+	for _, iid := range matched {
+		factIDs, ferr := s.FactsYielded(iid)
+		if ferr != nil {
+			return priorIntents, false, ferr
+		}
+		if len(factIDs) == 0 {
+			continue
+		}
+		facts, nerr := s.NodesByIDs(factIDs)
+		if nerr != nil {
+			return priorIntents, false, nerr
+		}
+		negIDs := make([]int64, 0, len(facts))
+		for _, f := range facts {
+			if f.State == "confirmed" && qualifyingNegativeFact(f.Payload) {
+				negIDs = append(negIDs, f.ID)
+			}
+		}
+		if len(negIDs) == 0 {
+			continue
+		}
+		factAssets, aerr := s.NodeAssets(negIDs)
+		if aerr != nil {
+			return priorIntents, false, aerr
+		}
+		for _, fid := range negIDs {
+			if int64SetKey(factAssets[fid]) == wantAnchors {
+				return priorIntents, true, nil
+			}
+		}
+	}
+	return priorIntents, false, nil
+}
+
+// targetFacingExecMode mirrors the agent package's target-facing mode set
+// (target/recon/validate/exploit/post_exploitation). An empty mode is treated as
+// target-facing because that is the planner's default for a new intent.
+func targetFacingExecMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "target", "recon", "validate", "exploit", "post_exploitation":
+		return true
+	default:
+		return false
+	}
+}
+
+// qualifyingNegativeFact reports whether a fact payload is a negative_result that
+// clears the planner's own bar for a real negative: non-empty evidence (evidence
+// text or evidence_ids) and confidence != "inferred". evidence_ids is decoded as
+// raw elements so a numeric or string id list both count.
+func qualifyingNegativeFact(raw json.RawMessage) bool {
+	var p struct {
+		Category    string            `json:"category"`
+		Confidence  string            `json:"confidence"`
+		Evidence    string            `json:"evidence"`
+		EvidenceIDs []json.RawMessage `json:"evidence_ids"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return false
+	}
+	if p.Category != "negative_result" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(p.Confidence), "inferred") {
+		return false
+	}
+	return strings.TrimSpace(p.Evidence) != "" || len(p.EvidenceIDs) > 0
+}
+
+// int64SetKey renders a stable, order-insensitive, de-duplicated key for an id
+// set so two anchor sets compare equal regardless of insertion order.
+func int64SetKey(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	seen := make(map[int64]bool, len(ids))
+	u := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			u = append(u, id)
+		}
+	}
+	sort.Slice(u, func(i, j int) bool { return u[i] < u[j] })
+	parts := make([]string, len(u))
+	for i, id := range u {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
 // IntentYieldCount counts productive outputs produced by an intent: yielded
 // facts and findings (via RelYields) plus newly discovered assets anchored to
 // the intent that were not already in its input asset_ids.
