@@ -5,10 +5,11 @@ import (
 	"testing"
 )
 
-// TestWorkerEntrySeedSurfacesOwnedHypothesis checks that a hypothesis owned by
-// the claimed intent reaches the entry seed with its falsifier and cheapest
-// next test, and that both render into the worker launch prompt.
-func TestWorkerEntrySeedSurfacesOwnedHypothesis(t *testing.T) {
+// TestWorkerEntrySeedSurfacesTaskHypothesis checks that a hypothesis the planner
+// opened (anchored to the task origin fact, the real production path) and one
+// anchored to the entered intent both reach the entry seed with their falsifier
+// and cheapest next test, and that both render into the worker launch prompt.
+func TestWorkerEntrySeedSurfacesTaskHypothesis(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { d.Close() })
 	task, err := d.CreateTask("hypothesis preseed fixture", "surface falsifier/next-test", nil, 0, 0)
@@ -20,6 +21,11 @@ func TestWorkerEntrySeedSurfacesOwnedHypothesis(t *testing.T) {
 	assets := d.Assets()
 	es := d.Exploration(task.ExplorationID)
 
+	originID, err := es.OriginFactID()
+	if err != nil || originID <= 0 {
+		t.Fatalf("OriginFactID: id=%d err=%v", originID, err)
+	}
+
 	intentID, err := es.AddIntent(map[string]any{"summary": "验证登录接口是否可绕过"}, 5, nil, "planner")
 	if err != nil {
 		t.Fatalf("AddIntent: %v", err)
@@ -29,36 +35,49 @@ func TestWorkerEntrySeedSurfacesOwnedHypothesis(t *testing.T) {
 		t.Fatalf("GetNode intent: %v", err)
 	}
 
-	const falsifier = "正确凭据下也返回 401 则证伪"
-	const nextTest = "用已知测试账号发一次登录请求看响应码"
-	if _, err := assets.CreateHypothesis(task.ID, "登录接口可被凭据爆破绕过", falsifier, nextTest, "拿到一个有效会话", 0, &intentID); err != nil {
-		t.Fatalf("CreateHypothesis: %v", err)
+	// Planner-opened hypothesis: owner is the task origin fact, not the intent.
+	const taskFalsifier = "正确凭据下也返回 401 则证伪"
+	const taskNextTest = "用已知测试账号发一次登录请求看响应码"
+	if _, err := assets.CreateHypothesis(task.ID, "登录接口可被凭据爆破绕过", taskFalsifier, taskNextTest, "拿到一个有效会话", 0, &originID); err != nil {
+		t.Fatalf("CreateHypothesis (task-level): %v", err)
+	}
+	// Intent-owned hypothesis also surfaces on that intent's entry.
+	const intentFalsifier = "本意图专属证伪器"
+	const intentNextTest = "本意图专属下一测"
+	if _, err := assets.CreateHypothesis(task.ID, "本意图专属假设", intentFalsifier, intentNextTest, "yield", 0, &intentID); err != nil {
+		t.Fatalf("CreateHypothesis (intent-owned): %v", err)
 	}
 
 	seed := LoadWorkerEntrySeed(es, assets, intent)
 	if len(seed.Writes) != 0 {
 		t.Fatalf("进场预塞必须只读, writes=%v", seed.Writes)
 	}
-	found := false
+	gotTask, gotIntent := false, false
 	for _, h := range seed.Hypotheses {
-		if h.Falsifier == falsifier && h.CheapestNextTest == nextTest {
-			found = true
+		if h.Falsifier == taskFalsifier && h.CheapestNextTest == taskNextTest {
+			gotTask = true
+		}
+		if h.Falsifier == intentFalsifier && h.CheapestNextTest == intentNextTest {
+			gotIntent = true
 		}
 	}
-	if !found {
+	if !gotTask {
+		t.Fatalf("planner 开的任务级假设应进入 seed.Hypotheses, 得到 %+v", seed.Hypotheses)
+	}
+	if !gotIntent {
 		t.Fatalf("本意图持有的假设应进入 seed.Hypotheses, 得到 %+v", seed.Hypotheses)
 	}
 	prompt := RenderWorkerEntrySeed(seed)
-	if !strings.Contains(prompt, falsifier) {
-		t.Fatalf("RenderWorkerEntrySeed 应包含证伪器:\n%s", prompt)
-	}
-	if !strings.Contains(prompt, nextTest) {
-		t.Fatalf("RenderWorkerEntrySeed 应包含下一测:\n%s", prompt)
+	for _, want := range []string{taskFalsifier, taskNextTest, intentFalsifier, intentNextTest} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("RenderWorkerEntrySeed 应包含 %q:\n%s", want, prompt)
+		}
 	}
 }
 
 // TestWorkerEntrySeedSkipsHypothesisOwnedByOtherIntent checks that a hypothesis
-// owned by a different intent is not surfaced when entering this one.
+// owned by a different intent (not the entered one, not the task root) is not
+// surfaced when entering this intent.
 func TestWorkerEntrySeedSkipsHypothesisOwnedByOtherIntent(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { d.Close() })

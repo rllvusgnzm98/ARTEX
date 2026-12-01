@@ -91,6 +91,7 @@ type EntryGraph struct {
 	Assets         map[int64]string  // asset id → stable label
 	AssetTypes     map[int64]string  // asset id → asset type (ip/subdomain/service/...)
 	Hypotheses     []*db.Hypothesis  // task hypothesis ledger; projected per owning intent
+	OriginFactID   int64             // task root fact id; hypotheses anchored to it are task-level
 	CompressErr    error
 	PrefetchErr    error
 }
@@ -194,7 +195,14 @@ func BuildWorkerEntrySeed(g EntryGraph) WorkerEntrySeed {
 	}
 
 	for _, h := range g.Hypotheses {
-		if h == nil || h.OwnerIntent == nil || *h.OwnerIntent != g.Intent.ID {
+		if h == nil || h.OwnerIntent == nil {
+			continue
+		}
+		// The planner opens hypotheses anchored to the task root (origin fact),
+		// not to a specific intent, so those are task-level and surface on every
+		// entry; a hypothesis owned by a different intent stays hidden.
+		owner := *h.OwnerIntent
+		if owner != g.Intent.ID && !(g.OriginFactID > 0 && owner == g.OriginFactID) {
 			continue
 		}
 		if h.Status == "disproved" {
@@ -970,6 +978,11 @@ func loadWorkerEntrySeedFrom(ts *db.ExplorationStore, snap *graphSnapshot, as *d
 			hyps, err := as.ListHypotheses(taskID)
 			collect(err)
 			g.Hypotheses = hyps
+		}
+		if originID, err := ts.OriginFactID(); err != nil {
+			collect(err)
+		} else {
+			g.OriginFactID = originID
 		}
 	}
 	g.PrefetchErr = prefetchErr
