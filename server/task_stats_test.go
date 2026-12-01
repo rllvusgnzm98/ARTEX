@@ -121,7 +121,8 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	appendActivity(task.Store, "termination", `{"outcome_class":"executed","reason":"completed","budget_exits":[]}`)
 	appendActivity(task.Store, "termination", `{"outcome_class":"persistence_failed","reason":"evidence_write","budget_exits":[
 		{"budget_exit":"call_timeout","recovery":"succeeded","partial_progress_saved":true},
-		{"budget_exit":"run_budget","recovery":"transient_failure","partial_progress_saved":false}]}`)
+		{"budget_exit":"run_budget","recovery":"transient_failure","partial_progress_saved":false},
+		{"budget_exit":"timeout","recovery":"not_attempted","partial_progress_saved":false}]}`)
 	appendActivity(task.Store, "termination", `{"outcome_class":"budget_exhausted","reason":"timeout"}`)
 	appendActivity(task.Store, "termination", `{"outcome_class":"settlement_transient","reason":"settlement_llm_outage"}`)
 	appendActivity(task.Store, "tool_result", `{"outcome_class":"ignored","reason":"max_turns"}`)
@@ -160,9 +161,9 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		"executed": {"completed": 1}, "persistence_failed": {"evidence_write": 1},
 		"budget_exhausted": {"timeout": 1}, "settlement_transient": {"settlement_llm_outage": 1},
 	}}
-	wantBudget := db.RunBudgetStats{Total: 4, FallbackSaved: 1,
-		ByExit:     map[string]int{"call_timeout": 1, "run_budget": 1, "timeout": 1, "unknown": 1},
-		ByRecovery: map[string]int{"succeeded": 1, "transient_failure": 2, "unknown": 1},
+	wantBudget := db.RunBudgetStats{Total: 5, FallbackSaved: 1,
+		ByExit:     map[string]int{"call_timeout": 1, "run_budget": 1, "timeout": 1, "unknown": 2},
+		ByRecovery: map[string]int{"succeeded": 1, "transient_failure": 2, "not_attempted": 1, "unknown": 1},
 	}
 	if !reflect.DeepEqual(got.WorkerTerminations, wantTerminations) || !reflect.DeepEqual(got.RunBudget, wantBudget) ||
 		got.DirectionRepeats != (db.DirectionRepeatStats{Total: 3, AfterNegative: 2, NoPriorNegative: 1}) {

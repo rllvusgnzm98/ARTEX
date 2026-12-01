@@ -30,7 +30,7 @@ WITH terminations AS (
 		CASE WHEN jsonb_typeof(metadata->'budget_exits') = 'array' THEN metadata->'budget_exits' ELSE '[]'::jsonb END
 	) AS exit
 	UNION ALL
-	SELECT CASE WHEN reason IN ('run_budget','call_timeout','max_turns','timeout') THEN reason ELSE 'unknown' END,
+	SELECT CASE WHEN reason IN ('run_budget','call_timeout','max_turns') THEN reason ELSE 'unknown' END,
 	       CASE WHEN class='settlement_transient' THEN 'transient_failure' ELSE 'unknown' END, false
 	FROM terminations
 	WHERE NOT (metadata ? 'budget_exits') AND
