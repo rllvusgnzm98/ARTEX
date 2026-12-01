@@ -62,11 +62,16 @@ func watcherJSON(v json.RawMessage, empty string) json.RawMessage {
 
 func scanTaskWatcher(sc interface{ Scan(...any) error }) (*TaskWatcher, error) {
 	var w TaskWatcher
+	// trigger_payload is nullable; json.RawMessage cannot be scanned from NULL.
+	var triggerPayload []byte
 	if err := sc.Scan(&w.ID, &w.TaskID, &w.WatcherKey, &w.Name, &w.Targets, &w.ProbeSpec,
 		&w.IntervalSeconds, &w.TTLSeconds, &w.NextRunAt, &w.LastRunAt, &w.Status,
-		&w.TriggerAction, &w.LastResult, &w.TriggerIntent, &w.TriggerPayload,
+		&w.TriggerAction, &w.LastResult, &w.TriggerIntent, &triggerPayload,
 		&w.TriggeredAt, &w.OwnerIntent, &w.CreatedAt, &w.UpdatedAt); err != nil {
 		return nil, err
+	}
+	if len(triggerPayload) > 0 {
+		w.TriggerPayload = json.RawMessage(triggerPayload)
 	}
 	return &w, nil
 }
