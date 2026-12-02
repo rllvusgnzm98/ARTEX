@@ -176,3 +176,41 @@ func TestExportRecordIsJudgeCompatible(t *testing.T) {
 		t.Fatalf("unexpected export interpretation: %+v", report)
 	}
 }
+
+func TestJudgeRejectsMismatchedEvidenceTaskIDs(t *testing.T) {
+	const scenario = "negative-only-controls"
+	const taskID = "9007199254740993"
+	sha := digest([]byte(scenario))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, task, scoreboard, wantError string
+	}{
+		{name: "missing records"},
+		{name: "missing fields", task: `{}`, scoreboard: `{}`},
+		{name: "matching IDs", task: `{"id":9007199254740993}`, scoreboard: `{"task_id":"9007199254740993"}`},
+		{name: "wrong task", task: `{"id":9007199254740992}`, scoreboard: `{"task_id":"9007199254740993"}`, wantError: "evidence.task.id"},
+		{name: "wrong scoreboard", task: `{"id":9007199254740993}`, scoreboard: `{"task_id":"9007199254740992"}`, wantError: "evidence.scoreboard.task_id"},
+		{name: "malformed task ID", task: `{"id":"9007199254740993"}`, wantError: "evidence.task.id"},
+		{name: "malformed scoreboard ID", scoreboard: `{"task_id":9007199254740993}`, wantError: "evidence.scoreboard.task_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := map[string]json.RawMessage{}
+			if tc.task != "" {
+				evidence["task"] = json.RawMessage(tc.task)
+			}
+			if tc.scoreboard != "" {
+				evidence["scoreboard"] = json.RawMessage(tc.scoreboard)
+			}
+			b := boundary{taskID, "test-run", strings.Repeat("a", 40), now, now.Add(time.Second)}
+			data, err := json.Marshal(frozenRecord{1, scenario, sha, b, evidence})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = score(scenario, sha, []string{"finding-set/empty"}, data, nil)
+			if tc.wantError == "" && err != nil ||
+				tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("score error = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}

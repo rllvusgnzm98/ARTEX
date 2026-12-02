@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -90,6 +91,9 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 		!b.valid() || snapshot.Evidence == nil {
 		return scoreReport{}, errors.New("snapshot: invalid version, scenario binding, run boundary or evidence map")
 	}
+	if err := validateEvidenceTaskID(b.TaskID, snapshot.Evidence); err != nil {
+		return scoreReport{}, err
+	}
 	snapshotSHA := digest(snapshotData)
 	var review reviewRecord
 	if reviewData != nil {
@@ -125,6 +129,36 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 		report.Labels = append(report.Labels, labelResult{label, d})
 	}
 	return report, nil
+}
+
+func validateEvidenceTaskID(taskID string, evidence map[string]json.RawMessage) error {
+	for _, ref := range []struct{ record, field string }{{"task", "id"}, {"scoreboard", "task_id"}} {
+		raw, ok := evidence[ref.record]
+		if !ok {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return fmt.Errorf("snapshot: evidence.%s must be an object", ref.record)
+		}
+		id, ok := fields[ref.field]
+		if !ok {
+			continue
+		}
+		var got string
+		if ref.record == "task" {
+			n, err := strconv.ParseInt(string(id), 10, 64)
+			if err == nil && n > 0 {
+				got = strconv.FormatInt(n, 10)
+			}
+		} else if err := json.Unmarshal(id, &got); err != nil {
+			return errors.New("snapshot: evidence.scoreboard.task_id must be a string")
+		}
+		if got != taskID {
+			return fmt.Errorf("snapshot: evidence.%s.%s does not match boundary.task_id", ref.record, ref.field)
+		}
+	}
+	return nil
 }
 
 func validateDecision(d decision, evidence map[string]json.RawMessage) error {
