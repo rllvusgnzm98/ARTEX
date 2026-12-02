@@ -375,7 +375,11 @@ type LaneCost struct {
 // (worker_instance), most expensive first. 用 worker_instance 而非 worker 是因为
 // 后者只有角色(worker/planner)，区分不了并行 worker 各自的 lane。
 func (d *DB) CostByLane(taskID string) ([]LaneCost, error) {
-	rows, err := d.Query(`
+	return costByLane(context.Background(), d, taskID)
+}
+
+func costByLane(ctx context.Context, q statsQuerier, taskID string) ([]LaneCost, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT COALESCE(NULLIF(worker_instance,''), NULLIF(worker,''), '(unknown)') AS lane,
        COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
@@ -416,7 +420,11 @@ type IntentCost struct {
 // (llm_usage.intent_id，由 session_id/attribution 解析写入)，按最近调用时间倒序。
 // 行数按 intent 数计算，无任务级 LIMIT——调用方自行截窗口。
 func (d *DB) CostByIntent(taskID string) ([]IntentCost, error) {
-	rows, err := d.Query(`
+	return costByIntent(context.Background(), d, taskID)
+}
+
+func costByIntent(ctx context.Context, q statsQuerier, taskID string) ([]IntentCost, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT intent_id, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),

@@ -1,0 +1,139 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+const findingsBasis = "Non-dismissed findings are a bookkeeping proxy, not verified correctness."
+
+type scorecard struct {
+	SchemaVersion int         `json:"schema_version"`
+	FindingsBasis string      `json:"findings_basis"`
+	Tasks         []taskScore `json:"tasks"`
+}
+
+type taskScore struct {
+	db.TaskScoreboardStats
+	FindingsPerMeteredToken     ratio `json:"findings_per_metered_token"`
+	StructuredRepeatRate        ratio `json:"structured_repeat_rate"`
+	AfterNegativeRepeatShare    ratio `json:"after_negative_repeat_share"`
+	BudgetTimeoutShare          ratio `json:"budget_timeout_share"`
+	UnknownBudgetExitShare      ratio `json:"unknown_budget_exit_share"`
+	IntentTokenAttributionShare ratio `json:"intent_token_attribution_share"`
+	IntentCallAttributionShare  ratio `json:"intent_call_attribution_share"`
+}
+
+type ratio struct {
+	Numerator   int64    `json:"numerator"`
+	Denominator int64    `json:"denominator"`
+	Value       *float64 `json:"value"`
+}
+
+func newRatio(numerator, denominator int64) ratio {
+	r := ratio{Numerator: numerator, Denominator: denominator}
+	if denominator != 0 {
+		value := float64(numerator) / float64(denominator)
+		r.Value = &value
+	}
+	return r
+}
+
+func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
+	card := scorecard{SchemaVersion: 1, FindingsBasis: findingsBasis, Tasks: make([]taskScore, 0, len(stats))}
+	for _, task := range stats {
+		var findings, intents, tokens, calls, attributedTokens, attributedCalls int64
+		for state, count := range task.FindingCounts {
+			if state != "dismissed" {
+				findings += int64(count)
+			}
+		}
+		for _, count := range task.IntentCounts {
+			intents += int64(count)
+		}
+		for _, lane := range task.CostByLane {
+			tokens += int64(lane.TotalTokens())
+			calls += int64(lane.Calls)
+		}
+		task.CostByIntent = slices.Clone(task.CostByIntent)
+		slices.SortFunc(task.CostByIntent, func(a, b db.IntentCost) int {
+			if order := b.LastCallAt.Compare(a.LastCallAt); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.IntentID, b.IntentID)
+		})
+		for _, intent := range task.CostByIntent {
+			attributedTokens += int64(intent.TotalTokens())
+			attributedCalls += int64(intent.Calls)
+		}
+		exits := task.RunBudget.ByExit
+		timeouts := int64(exits["run_budget"]) + int64(exits["call_timeout"]) + int64(exits["timeout"])
+		repeats := task.DirectionRepeatsStructured
+		card.Tasks = append(card.Tasks, taskScore{
+			TaskScoreboardStats:         task,
+			FindingsPerMeteredToken:     newRatio(findings, tokens),
+			StructuredRepeatRate:        newRatio(int64(repeats.Total), intents),
+			AfterNegativeRepeatShare:    newRatio(int64(repeats.AfterNegative), int64(repeats.Total)),
+			BudgetTimeoutShare:          newRatio(timeouts, int64(task.RunBudget.Total)),
+			UnknownBudgetExitShare:      newRatio(int64(exits["unknown"]), int64(task.RunBudget.Total)),
+			IntentTokenAttributionShare: newRatio(attributedTokens, tokens),
+			IntentCallAttributionShare:  newRatio(attributedCalls, calls),
+		})
+	}
+	return card
+}
+
+func renderScorecard(card scorecard, format string) ([]byte, error) {
+	switch format {
+	case "json":
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetIndent("", "  ")
+		err := enc.Encode(card)
+		return b.Bytes(), err
+	case "md":
+		return renderMarkdown(card)
+	default:
+		return nil, fmt.Errorf("unsupported output format %q", format)
+	}
+}
+
+func renderMarkdown(card scorecard) ([]byte, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# ARTEX scoreboard (schema v%d)\n\n%s\n\n", card.SchemaVersion, card.FindingsBasis)
+	b.WriteString("Metered tokens are input + output + cache read + cache write, not currency. Structured repeats are divided by all recorded intents. Budget timeouts include run-budget, call, and recorded generic timeouts; unknown exits remain in the denominator.\n")
+	for _, task := range card.Tasks {
+		fmt.Fprintf(&b, "\n## Task %s\n\n| Metric | Numerator | Denominator | Value |\n| --- | ---: | ---: | ---: |\n", task.TaskID)
+		for _, row := range []struct {
+			label string
+			ratio ratio
+		}{
+			{"Non-dismissed findings per metered token", task.FindingsPerMeteredToken},
+			{"Structured repeat rate", task.StructuredRepeatRate},
+			{"After-negative repeat share", task.AfterNegativeRepeatShare},
+			{"Budget timeout share", task.BudgetTimeoutShare},
+			{"Unknown budget exit share", task.UnknownBudgetExitShare},
+			{"Intent token attribution share", task.IntentTokenAttributionShare},
+			{"Intent call attribution share", task.IntentCallAttributionShare},
+		} {
+			value := "n/a"
+			if row.ratio.Value != nil {
+				value = strconv.FormatFloat(*row.ratio.Value, 'g', 6, 64)
+			}
+			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", row.label, row.ratio.Numerator, row.ratio.Denominator, value)
+		}
+		raw, err := json.MarshalIndent(task.TaskScoreboardStats, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&b, "\n### Raw counts and usage\n\n%sjson\n%s\n%s\n", "```", raw, "```")
+	}
+	return []byte(b.String()), nil
+}

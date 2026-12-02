@@ -15,9 +15,13 @@ type RunBudgetStats struct {
 }
 
 func (s *ExplorationStore) WorkerOutcomeStats(ctx context.Context) (WorkerTerminationStats, RunBudgetStats, error) {
+	return workerOutcomeStats(ctx, s.db, s.expID)
+}
+
+func workerOutcomeStats(ctx context.Context, q statsQuerier, expID int64) (WorkerTerminationStats, RunBudgetStats, error) {
 	terminations := WorkerTerminationStats{ByClass: make(map[string]map[string]int)}
 	budget := RunBudgetStats{ByExit: make(map[string]int), ByRecovery: make(map[string]int)}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 WITH terminations AS (
 	SELECT COALESCE(NULLIF(metadata->>'outcome_class',''),'unknown') AS class,
 	       COALESCE(NULLIF(metadata->>'reason',''),'unknown') AS reason, metadata
@@ -40,7 +44,7 @@ SELECT 'termination', class, reason, count(*), 0 FROM terminations GROUP BY clas
 UNION ALL
 SELECT 'budget', COALESCE(NULLIF(reason,''),'unknown'), COALESCE(NULLIF(recovery,''),'unknown'),
        count(*), count(*) FILTER (WHERE saved)
-FROM budget_exits GROUP BY 2, 3`, s.expID)
+FROM budget_exits GROUP BY 2, 3`, expID)
 	if err != nil {
 		return terminations, budget, err
 	}
@@ -78,8 +82,12 @@ type DirectionRepeatStats struct {
 // A repeat is negative only if an earlier matching
 // intent yielded a confirmed negative_result fact before it, ordered by node ID.
 func (s *ExplorationStore) IntentDirectionRepeats(ctx context.Context) (DirectionRepeatStats, error) {
+	return intentDirectionRepeats(ctx, s.db, s.expID)
+}
+
+func intentDirectionRepeats(ctx context.Context, q statsQuerier, expID int64) (DirectionRepeatStats, error) {
 	var stats DirectionRepeatStats
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 WITH directions AS (
 	SELECT n.id, lower(btrim(regexp_replace(n.payload->>'summary', '[[:space:]]+', ' ', 'g'))) AS summary,
 	       ARRAY(SELECT DISTINCT asset_id FROM jsonb_array_elements(
@@ -96,7 +104,7 @@ WITH directions AS (
 	WINDOW prior AS (PARTITION BY summary, targets ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
 )
 SELECT count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
-FROM repeats`, s.expID).Scan(&stats.Total, &stats.AfterNegative)
+FROM repeats`, expID).Scan(&stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }
@@ -104,9 +112,13 @@ FROM repeats`, s.expID).Scan(&stats.Total, &stats.AfterNegative)
 // IntentDirectionRepeatsStructured uses the dispatch direction key rather than
 // the summary. It counts historical repeats, not admission decisions.
 func (s *ExplorationStore) IntentDirectionRepeatsStructured(ctx context.Context) (DirectionRepeatStats, error) {
+	return intentDirectionRepeatsStructured(ctx, s.db, s.expID)
+}
+
+func intentDirectionRepeatsStructured(ctx context.Context, q statsQuerier, expID int64) (DirectionRepeatStats, error) {
 	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 	var stats DirectionRepeatStats
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 WITH directions AS (
 	SELECT n.id,
 	       ARRAY(SELECT DISTINCT asset_id FROM jsonb_array_elements(
@@ -126,7 +138,7 @@ WITH directions AS (
 	WINDOW prior AS (PARTITION BY targets, chain_tags, route_key, route_layer ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
 )
 SELECT count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
-FROM repeats`, s.expID, whitespace).Scan(&stats.Total, &stats.AfterNegative)
+FROM repeats`, expID, whitespace).Scan(&stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }
