@@ -96,6 +96,12 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'id', id, 'kind', kind, 'company_id', company_id, 'collection_id', collection_id,
     'domain', domain, 'net', net::text, 'value', value, 'source', source) ORDER BY id), '[]'::jsonb)
 FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{"asset_collection_members", `
+SELECT COALESCE(jsonb_agg(jsonb_build_object('collection_id', m.collection_id, 'asset_id', m.asset_id)
+    ORDER BY m.collection_id, m.asset_id), '[]'::jsonb)
+FROM asset_collection_members m
+WHERE EXISTS (SELECT 1 FROM task_scope s
+    WHERE s.task_id=$1 AND s.kind='collection' AND s.collection_id=m.collection_id)`, []any{taskID}},
 		{"objective_evidence", `
 SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'id', id, 'goal_node_id', goal_node_id, 'evidence_node_id', evidence_node_id,

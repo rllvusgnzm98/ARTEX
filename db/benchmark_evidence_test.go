@@ -37,9 +37,16 @@ INSERT INTO tasks(id, description, goal, exploration_id, status) VALUES (1, 'ben
 INSERT INTO assets(id, type, domain, root_domain, ip, port, url, service_type, service_name, method)
  VALUES (12, 'endpoint', 'fixture.example', 'example', '192.0.2.1', 80, 'http://fixture.example/records', 'http', 'records', 'GET');
 INSERT INTO assets(id, type, app_name, bundle_id) VALUES (11, 'app', 'Fixture', 'example.fixture');
+INSERT INTO asset_collections(id, name, nkey, query) VALUES
+ (21, 'Fixture A', 'fixture-a', 'text not exported'),
+ (22, 'Fixture B', 'fixture-b', 'text not exported'),
+ (23, 'Not scoped', 'not-scoped', 'text not exported');
+INSERT INTO asset_collection_members(collection_id, asset_id) VALUES (22, 11), (21, 12), (23, 11), (21, 11);
 INSERT INTO task_scope(id, task_id, kind, net, source, reason)
  VALUES (2, 1, 'cidr', '192.0.2.0/24', 'manual', 'text not exported');
 INSERT INTO task_scope(id, task_id, kind, domain, source) VALUES (1, 1, 'subdomain', 'fixture.example', 'seed');
+INSERT INTO task_scope(id, task_id, kind, collection_id, source) VALUES
+ (4, 1, 'collection', 22, 'seed'), (3, 1, 'collection', 21, 'manual');
 INSERT INTO exploration_nodes(id, exploration_id, kind, state, payload) VALUES
  (1, 1, 'intent', 'done', '{"asset_ids":[12],"chain_tags":["audit"],"route_key":"fixture","route_layer":"access_channel","execution_mode":"analysis"}'),
  (2, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence":"text not exported","subject_provenance":"target_native","invalidates_finding_ids":[3]}'),
@@ -60,8 +67,8 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evidence) != 8 {
-		t.Fatalf("unexpected evidence: %v", evidence)
+	if len(evidence) != 9 {
+		t.Errorf("got %d evidence sections, want 9", len(evidence))
 	}
 	for key, want := range map[string][]string{
 		"task":     {`"done"`},
@@ -84,7 +91,7 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 		t.Helper()
 		var got, want any
 		if err := json.Unmarshal(evidence[key], &got); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: %v", key, err)
 		}
 		if err := json.Unmarshal([]byte(expected), &want); err != nil {
 			t.Fatal(err)
@@ -99,7 +106,12 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 ]`)
 	assertJSON("task_scope", `[
  {"id":1,"kind":"subdomain","company_id":null,"collection_id":null,"domain":"fixture.example","net":null,"value":null,"source":"seed"},
- {"id":2,"kind":"cidr","company_id":null,"collection_id":null,"domain":null,"net":"192.0.2.0/24","value":null,"source":"manual"}
+ {"id":2,"kind":"cidr","company_id":null,"collection_id":null,"domain":null,"net":"192.0.2.0/24","value":null,"source":"manual"},
+ {"id":3,"kind":"collection","company_id":null,"collection_id":21,"domain":null,"net":null,"value":null,"source":"manual"},
+ {"id":4,"kind":"collection","company_id":null,"collection_id":22,"domain":null,"net":null,"value":null,"source":"seed"}
+]`)
+	assertJSON("asset_collection_members", `[
+ {"collection_id":21,"asset_id":11},{"collection_id":21,"asset_id":12},{"collection_id":22,"asset_id":11}
 ]`)
 	assertJSON("objective_evidence", `[
  {"id":1,"goal_node_id":4,"evidence_node_id":2,"proof_type":"supports","confidence":"observed","provenance":"target_native","scope_status":"in_scope","artifact_ids":[7]},
