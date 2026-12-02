@@ -75,6 +75,10 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		empty.DirectionRepeats != (db.DirectionRepeatStats{}) {
 		t.Fatalf("unstable empty baseline: %+v", empty)
 	}
+	if empty.FindingCounts == nil || len(empty.FindingCounts) != 0 ||
+		empty.GoalCounts == nil || len(empty.GoalCounts) != 0 || empty.DirectionRepeatsStructured != (db.DirectionRepeatStats{}) {
+		t.Fatalf("unstable empty scoreboard stats: %+v", empty)
+	}
 	if empty.IntentCounts == nil || len(empty.IntentCounts) != 0 || empty.PlanRounds.Count != 0 ||
 		empty.PlanRounds.DurationMSSum != 0 || empty.PlanRounds.DurationMSAvg != 0 || empty.PlanRounds.LLMCalls != 0 ||
 		len(empty.PlanRounds.Outcomes) != 3 || empty.LLMUsage.ByWorker == nil || len(empty.LLMUsage.ByWorker) != 0 ||
@@ -111,6 +115,21 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	addIntent(task.Store, "stats\nfixture", "done", target, secondTarget)
 	if err := task.Store.Anchor(first, discovered); err != nil {
 		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		store       *db.ExplorationStore
+		kind, state string
+	}{
+		{task.Store, db.KindFinding, "confirmed"},
+		{task.Store, db.KindFinding, "dismissed"},
+		{other.Store, db.KindFinding, "confirmed"},
+		{task.Store, db.KindGoal, "open"},
+		{task.Store, db.KindGoal, "met"},
+		{other.Store, db.KindGoal, "abandoned"},
+	} {
+		if _, err := item.store.AddNode(item.kind, nil, 0, item.state, "test", nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	appendActivity := func(store *db.ExplorationStore, kind, metadata string) {
 		t.Helper()
@@ -172,6 +191,12 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	if len(got.IntentCounts) != 3 || got.IntentCounts["open"] != 2 || got.IntentCounts["stopped"] != 1 || got.IntentCounts["done"] != 1 {
 		t.Fatalf("intent counts=%v", got.IntentCounts)
 	}
+	if !reflect.DeepEqual(got.FindingCounts, map[string]int{"confirmed": 1, "dismissed": 1}) ||
+		!reflect.DeepEqual(got.GoalCounts, map[string]int{"open": 1, "met": 1}) ||
+		got.DirectionRepeatsStructured != got.DirectionRepeats {
+		t.Fatalf("finding counts=%v goal counts=%v structured direction repeats=%+v",
+			got.FindingCounts, got.GoalCounts, got.DirectionRepeatsStructured)
+	}
 	rounds := got.PlanRounds
 	if rounds.Count != 3 || rounds.DurationMSSum != 600 || rounds.DurationMSAvg != 200 || rounds.LLMCalls != 9 ||
 		rounds.Outcomes["ok"] != 1 || rounds.Outcomes["error"] != 1 || rounds.Outcomes["met"] != 1 {
@@ -188,6 +213,12 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	}
 	if planner := usage.ByWorker[1]; planner.Worker != "planner" || planner.Calls != 1 || planner.Errors != 0 || planner.InputTokens != 7 || planner.LatencyP50MS != 100 || planner.LatencyP95MS != 100 {
 		t.Fatalf("planner summary=%+v", planner)
+	}
+	addIntent(task.Store, "same direction, different wording", "done", target, secondTarget)
+	reworded := decodeStats(task.ID)
+	if reworded.DirectionRepeats != got.DirectionRepeats ||
+		reworded.DirectionRepeatsStructured != (db.DirectionRepeatStats{Total: 4, AfterNegative: 3, NoPriorNegative: 1}) {
+		t.Fatalf("reworded intent: legacy repeats=%+v structured repeats=%+v", reworded.DirectionRepeats, reworded.DirectionRepeatsStructured)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

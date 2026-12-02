@@ -100,3 +100,33 @@ FROM repeats`, s.expID).Scan(&stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }
+
+// IntentDirectionRepeatsStructured uses the dispatch direction key rather than
+// the summary. It counts historical repeats, not admission decisions.
+func (s *ExplorationStore) IntentDirectionRepeatsStructured(ctx context.Context) (DirectionRepeatStats, error) {
+	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+	var stats DirectionRepeatStats
+	err := s.db.QueryRowContext(ctx, `
+WITH directions AS (
+	SELECT n.id,
+	       ARRAY(SELECT DISTINCT asset_id FROM jsonb_array_elements(
+	           CASE WHEN jsonb_typeof(n.payload->'asset_ids') = 'array' THEN n.payload->'asset_ids' ELSE '[]'::jsonb END
+	       ) AS target(asset_id) WHERE jsonb_typeof(asset_id) = 'number' ORDER BY asset_id) AS targets,
+	       CASE WHEN jsonb_typeof(n.payload->'chain_tags') = 'array' THEN n.payload->'chain_tags' ELSE '[]'::jsonb END AS chain_tags,
+	       btrim(COALESCE(n.payload->>'route_key', ''), $2) AS route_key,
+	       lower(btrim(COALESCE(n.payload->>'route_layer', ''), $2)) AS route_layer,
+	       (SELECT min(f.id) FROM exploration_edges e
+	        JOIN exploration_nodes f ON f.id=e.dst_id AND f.exploration_id=e.exploration_id
+	        WHERE e.exploration_id=n.exploration_id AND e.src_id=n.id AND e.rel='yields'
+	          AND f.kind='fact' AND f.state='confirmed' AND f.payload->>'category'='negative_result') AS negative_id
+	FROM exploration_nodes n WHERE n.exploration_id=$1 AND n.kind='intent'
+), repeats AS (
+	SELECT id, count(*) OVER prior AS prior_count, min(negative_id) OVER prior AS prior_negative
+	FROM directions WHERE cardinality(targets) > 0
+	WINDOW prior AS (PARTITION BY targets, chain_tags, route_key, route_layer ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+)
+SELECT count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
+FROM repeats`, s.expID, whitespace).Scan(&stats.Total, &stats.AfterNegative)
+	stats.NoPriorNegative = stats.Total - stats.AfterNegative
+	return stats, err
+}

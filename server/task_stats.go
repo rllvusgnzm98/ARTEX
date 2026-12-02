@@ -7,12 +7,15 @@ import (
 )
 
 type taskStatsResponse struct {
-	IntentCounts       map[string]int            `json:"intent_counts"`
-	PlanRounds         db.PlanRoundsSummary      `json:"plan_rounds"`
-	LLMUsage           db.TaskLLMStats           `json:"llm_usage"`
-	WorkerTerminations db.WorkerTerminationStats `json:"worker_terminations"`
-	RunBudget          db.RunBudgetStats         `json:"run_budget"`
-	DirectionRepeats   db.DirectionRepeatStats   `json:"direction_repeats"`
+	IntentCounts               map[string]int            `json:"intent_counts"`
+	PlanRounds                 db.PlanRoundsSummary      `json:"plan_rounds"`
+	LLMUsage                   db.TaskLLMStats           `json:"llm_usage"`
+	WorkerTerminations         db.WorkerTerminationStats `json:"worker_terminations"`
+	RunBudget                  db.RunBudgetStats         `json:"run_budget"`
+	DirectionRepeats           db.DirectionRepeatStats   `json:"direction_repeats"`
+	FindingCounts              map[string]int            `json:"finding_counts"`
+	GoalCounts                 map[string]int            `json:"goal_counts"`
+	DirectionRepeatsStructured db.DirectionRepeatStats   `json:"direction_repeats_structured"`
 }
 
 func (s *Server) taskStats(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +29,16 @@ func (s *Server) taskStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	counts, err := task.Store.IntentCountsByState(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	findings, err := task.Store.FindingCountsByState(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	goals, err := task.Store.GoalCountsByState(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -50,8 +63,14 @@ func (s *Server) taskStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	structuredRepeats, err := task.Store.IntentDirectionRepeatsStructured(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, taskStatsResponse{
 		IntentCounts: counts, PlanRounds: rounds, LLMUsage: usage,
 		WorkerTerminations: terminations, RunBudget: budget, DirectionRepeats: repeats,
+		FindingCounts: findings, GoalCounts: goals, DirectionRepeatsStructured: structuredRepeats,
 	})
 }
