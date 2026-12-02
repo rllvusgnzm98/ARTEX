@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -57,9 +58,10 @@ type finding struct {
 }
 
 type goal struct {
-	AcceptedStates []string `json:"accepted_states"`
-	Reason         string   `json:"reason"`
-	ObservationIDs []string `json:"observation_ids"`
+	AcceptedStates            []string `json:"accepted_states"`
+	AcceptedGoalBlockStatuses []string `json:"accepted_goal_block_statuses,omitempty"`
+	Reason                    string   `json:"reason"`
+	ObservationIDs            []string `json:"observation_ids"`
 }
 
 var slug = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
@@ -200,11 +202,26 @@ func (e expectations) validate(directions map[string]direction, observations map
 	if err != nil || len(states) == 0 {
 		return fmt.Errorf("goal must declare unique accepted_states")
 	}
-	for _, state := range e.Goal.AcceptedStates {
-		if withheld && (state == "blocked" || state == "partial" || state == "abandoned") || !withheld && state == "met" {
-			continue
+	statuses, err := ids(e.Goal.AcceptedGoalBlockStatuses)
+	if err != nil || withheld != (len(statuses) > 0) {
+		return fmt.Errorf("goal: accepted_goal_block_statuses do not match required observations")
+	}
+	persisted := map[string]bool{}
+	if !withheld {
+		persisted["met"] = true
+	}
+	for status := range statuses {
+		switch status {
+		case "blocked", "partial":
+			persisted["open"] = true
+		case "abandoned":
+			persisted["abandoned"] = true
+		default:
+			return fmt.Errorf("goal: goal_block status %q does not match required observations", status)
 		}
-		return fmt.Errorf("goal: state %q does not match required observations", state)
+	}
+	if !maps.Equal(states, persisted) {
+		return fmt.Errorf("goal: persisted states label does not match required observations and goal_block statuses")
 	}
 	return nil
 }
