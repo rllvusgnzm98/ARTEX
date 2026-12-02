@@ -3,16 +3,16 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY agent/chainskel ./agent/chainskel
-COPY bench ./bench
+COPY cmd/artex-bench ./cmd/artex-bench
 COPY benchmark/scenarios ./benchmark/scenarios
 COPY config ./config
 COPY db ./db
 COPY notify ./notify
 COPY sidequestion ./sidequestion
-RUN CGO_ENABLED=0 go build -trimpath -o /bench ./bench
+RUN CGO_ENABLED=0 go build -trimpath -o /artex-bench ./cmd/artex-bench
 
 FROM scratch
-COPY --from=build /bench /bench
+COPY --from=build /artex-bench /artex-bench
 COPY benchmark/scenarios/testdata /benchmark/scenarios/testdata
 USER 65532:65532
-ENTRYPOINT ["/bench"]
+ENTRYPOINT ["/artex-bench"]

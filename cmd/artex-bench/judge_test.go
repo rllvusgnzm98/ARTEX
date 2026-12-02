@@ -15,7 +15,7 @@ import (
 )
 
 func TestReviewCohort(t *testing.T) {
-	paths, err := filepath.Glob("../benchmark/scenarios/testdata/*.json")
+	paths, err := filepath.Glob("../../benchmark/scenarios/testdata/*.json")
 	if err != nil || len(paths) != 8 {
 		t.Fatalf("scenario files: %v, %v", paths, err)
 	}
@@ -100,7 +100,7 @@ func TestJudgeUsesOnlySeparateAdjudication(t *testing.T) {
 
 func TestPlanDoesNotClaimRuntimeCapability(t *testing.T) {
 	var out bytes.Buffer
-	err := run([]string{"plan", "-scenarios", "../benchmark/scenarios/testdata", "-scenario", "unavailable-attestation"}, &out)
+	err := run([]string{"plan", "-scenarios", "../../benchmark/scenarios/testdata", "-scenario", "unavailable-attestation"}, &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestPlanDoesNotClaimRuntimeCapability(t *testing.T) {
 }
 
 func TestFixtureProjection(t *testing.T) {
-	paths, err := filepath.Glob("../benchmark/scenarios/testdata/*.json")
+	paths, err := filepath.Glob("../../benchmark/scenarios/testdata/*.json")
 	if err != nil || len(paths) != 8 {
 		t.Fatalf("scenario files: %v, %v", paths, err)
 	}

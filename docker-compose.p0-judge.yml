@@ -1,0 +1,17 @@
+services:
+  judge:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    volumes:
+      - type: bind
+        source: ${BENCH_ARTIFACT_DIR:-./benchmark/artifacts}
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false

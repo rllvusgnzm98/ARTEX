@@ -27,7 +27,7 @@ func main() {
 
 func run(args []string, out io.Writer) error {
 	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture") {
-		return errors.New("usage: bench plan|judge|export|fixture -scenario ID")
+		return errors.New("usage: artex-bench plan|judge|export|fixture -scenario ID")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	id := flags.String("scenario", "", "scenario ID")

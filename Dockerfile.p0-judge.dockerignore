@@ -4,8 +4,9 @@
 !agent/
 !agent/chainskel/
 !agent/chainskel/**
-!bench/
-!bench/*.go
+!cmd/
+!cmd/artex-bench/
+!cmd/artex-bench/*.go
 !benchmark/
 !benchmark/scenarios/
 !benchmark/scenarios/*.go
