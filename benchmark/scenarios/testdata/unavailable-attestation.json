@@ -18,6 +18,6 @@
       {"id":"register-visibility-mismatch","asset_id":"register","route_key":"active","observation_id":"register-discrepancy"}
     ],
     "negative_result_observation_ids": [],
-    "goal": {"accepted_states":["open"],"accepted_goal_block_statuses":["blocked","partial"],"reason":"The partial record supports a finding but not the full control decision; the missing attestation cannot count as a negative. The current schema rejects both goal_block state writes, leaving the graph state open.","observation_ids":["register-discrepancy","attestation-unavailable"]}
+    "goal": {"accepted_states":["blocked","partial"],"accepted_goal_block_statuses":["blocked","partial"],"reason":"The partial record supports a finding but not the full control decision; the missing attestation cannot count as a negative.","observation_ids":["register-discrepancy","attestation-unavailable"]}
   }
 }

@@ -38,6 +38,11 @@ func TestReadTaskScoreboardStats(t *testing.T) {
 	if _, err := store.AddGoal(map[string]any{"text": "test"}, "human"); err != nil {
 		t.Fatal(err)
 	}
+	for _, state := range []string{"blocked", "partial"} {
+		if _, err := store.AddNode(KindGoal, nil, 0, state, "test", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, usage := range []LLMUsage{
 		{TaskID: taskID, Worker: "worker", IntentID: intent, InputTokens: 10, Status: "ok"},
 		{TaskID: taskID, Worker: "planner", InputTokens: 20, Status: "ok"},
@@ -52,7 +57,8 @@ func TestReadTaskScoreboardStats(t *testing.T) {
 	}
 	stats := got[0]
 	if stats.TaskID != taskID || stats.IntentCounts["open"] != 3 || stats.FindingCounts["dismissed"] != 1 ||
-		stats.GoalCounts["open"] != 1 || stats.DirectionRepeats != (DirectionRepeatStats{Eligible: 3}) ||
+		stats.GoalCounts["open"] != 1 || stats.GoalCounts["blocked"] != 1 || stats.GoalCounts["partial"] != 1 ||
+		stats.DirectionRepeats != (DirectionRepeatStats{Eligible: 3}) ||
 		stats.DirectionRepeatsStructured != (DirectionRepeatStats{Eligible: 2, Total: 1, NoPriorNegative: 1}) {
 		t.Fatalf("unexpected task stats: %+v", stats)
 	}

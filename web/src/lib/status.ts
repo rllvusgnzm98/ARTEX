@@ -85,6 +85,8 @@ const engine: Record<string, StatusMeta> = {
 const goal: Record<string, StatusMeta> = {
   open: { label: "进行中", tone: "blue" },
   met: { label: "已达成", tone: "green" },
+  blocked: { label: "受阻", tone: "amber" },
+  partial: { label: "部分达成", tone: "violet" },
   abandoned: { label: "已放弃", tone: "slate" },
 };
 

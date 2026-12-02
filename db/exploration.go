@@ -318,16 +318,20 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return s.SetNodeStateCtx(context.Background(), id, state)
 }
 
+const goalClosurePayloadKeysSQL = `ARRAY['terminal_status','terminal_reason','unresolved_blockers','required_external_condition',
+    'safe_next_action','supporting_evidence_ids','report_ready','report_summary','closed_at']`
+
 func (s *ExplorationStore) SetNodeStateCtx(ctx context.Context, id int64, state string) error {
 	terminal := state == "met" || state == "blocked" || state == "partial" || state == "abandoned" || state == "dismissed"
 	_, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1,
+    payload=CASE WHEN kind='goal' AND $1 IN ('open','met') THEN payload - `+goalClosurePayloadKeysSQL+` ELSE payload END,
     completed_at = CASE WHEN $4 THEN COALESCE(completed_at, now()) ELSE NULL END
 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID, terminal)
 	return err
 }
 
-// UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
+// UpdateGoalPayload edits a goal node's payload text and optional vulnclass;
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
@@ -336,7 +340,8 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=(payload - 'vulnclass') || $1::jsonb
+WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
 	}
@@ -1055,22 +1060,19 @@ func (s *ExplorationStore) GetNodeCtx(ctx context.Context, id int64) (*Node, err
 	return n, err
 }
 
-// PatchNodePayloadCtx merges structured fields into one node's JSONB payload
-// and returns the refreshed node. Terminal objective details (blocked reason,
-// unresolved blockers, report-ready summary) use this instead of free-text
-// notes so they can be exported into reports.
-func (s *ExplorationStore) PatchNodePayloadCtx(ctx context.Context, id int64, patch map[string]any) (*Node, error) {
-	if len(patch) == 0 {
-		return s.GetNodeCtx(ctx, id)
-	}
+// CloseOpenGoalCtx stores the goal disposition and its details in one update.
+func (s *ExplorationStore) CloseOpenGoalCtx(ctx context.Context, id int64, state string, patch map[string]any) (*Node, error) {
 	b, err := json.Marshal(patch)
 	if err != nil {
 		return nil, err
 	}
-	n, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE exploration_nodes SET payload=payload || $3::jsonb, updated_at=now()
-WHERE id=$1 AND exploration_id=$2 RETURNING `+nodeCols, id, s.expID, string(b)))
+	n, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE exploration_nodes
+SET state=$3, payload=payload || $4::jsonb || jsonb_build_object('terminal_status', $3::text),
+    blocked_reason=NULL, content_version=content_version+1, completed_at=COALESCE(completed_at, now())
+WHERE id=$1 AND exploration_id=$2 AND kind='goal' AND state='open'
+RETURNING `+nodeCols, id, s.expID, state, string(b)))
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, fmt.Errorf("goal %d is no longer open", id)
 	}
 	return n, err
 }
@@ -1605,8 +1607,8 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 }
 
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
-// false ⇒ 所有目标已 met/abandoned（或本任务无目标）⇒ 进入 goalless（人工直投）分支：
-// planner 停跑，任务是否结束改由 frontier 是否抽干决定。met 与 abandoned 都算"已了结"。
+// false ⇒ 所有目标已收口（或本任务无目标）⇒ 进入 goalless（人工直投）分支：
+// planner 停跑，任务是否结束改由 frontier 是否抽干决定。
 func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	var exists bool
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
@@ -2711,7 +2713,9 @@ func dedupePositive(ids []int64) []int64 {
 // get re-planned. Returns the reopened goal id; 0 when no goal exists at all.
 func (s *ExplorationStore) ReopenLatestGoal() (int64, error) {
 	var id int64
-	err := s.db.QueryRow(`UPDATE exploration_nodes SET state='open', completed_at=NULL
+	err := s.db.QueryRow(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, content_version=content_version+1,
+    payload=payload - `+goalClosurePayloadKeysSQL+`
 WHERE id = (
   SELECT id FROM exploration_nodes
   WHERE exploration_id=$1 AND kind='goal' AND state <> 'open'

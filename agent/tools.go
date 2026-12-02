@@ -2081,7 +2081,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				_ = t.as.AddObjectiveEvidence(t.taskID, goal, ev, "supports", "observed", provenance, scopeStatus, artifactIDs, a.Reason)
 			}
 			_ = t.ts.LinkCtx(ctx, ev, db.RelProves, goal)
-			_ = t.ts.SetNodeStateCtx(ctx, goal, "met")
+			if err := t.ts.SetNodeStateCtx(ctx, goal, "met"); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
 			// 任务完成（置 GoalMet），无需再依赖模型显式调 goal_met。
 			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {

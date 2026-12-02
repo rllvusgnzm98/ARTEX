@@ -705,7 +705,6 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 			return actool.Errorf(fmt.Sprintf("goal %d 已处于终态 %s，不能重复收口；如需修正请联系任务负责人", a.GoalID, goal.State)), nil
 		}
 		patch := map[string]any{
-			"terminal_status":             status,
 			"terminal_reason":             strings.TrimSpace(a.Reason),
 			"unresolved_blockers":         a.UnresolvedBlockers,
 			"required_external_condition": strings.TrimSpace(a.RequiredExternalCondition),
@@ -715,11 +714,8 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 			"report_summary":              strings.TrimSpace(a.ReportSummary),
 			"closed_at":                   time.Now().UTC().Format(time.RFC3339),
 		}
-		updated, err := t.ts.PatchNodePayloadCtx(ctx, a.GoalID, patch)
+		updated, err := t.ts.CloseOpenGoalCtx(ctx, a.GoalID, status, patch)
 		if err != nil {
-			return actool.Errorf(err.Error()), nil
-		}
-		if err := t.ts.SetNodeStateCtx(ctx, a.GoalID, status); err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
 		return jsonResult(updated)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +61,79 @@ func testDSN(t *testing.T) string {
 		t.Skipf("no database config (%v) — skipping", err)
 	}
 	return dsn
+}
+
+func TestGoalStateConstraintMigration(t *testing.T) {
+	legacy := strings.ReplaceAll(schemaSQL, "'open','met','abandoned','blocked','partial'", "'open','met','abandoned'")
+	if legacy == schemaSQL {
+		t.Fatal("could not construct the legacy goal constraint")
+	}
+	d, err := sql.Open("pgx", testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for _, tc := range []struct{ name, initialSchema string }{{"fresh", schemaSQL}, {"legacy", legacy}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tx, err := d.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`CREATE SCHEMA goal_state_migration_test; SET LOCAL search_path TO goal_state_migration_test`)
+			exec(tc.initialSchema)
+			var expID int64
+			if err := tx.QueryRowContext(ctx, `INSERT INTO explorations(goal) VALUES ('migration test') RETURNING id`).Scan(&expID); err != nil {
+				t.Fatal(err)
+			}
+			insert := `INSERT INTO exploration_nodes(exploration_id, kind, state) VALUES ($1,$2,$3)`
+			reject := func(kind, state string) {
+				t.Helper()
+				exec("SAVEPOINT check_state")
+				_, err := tx.ExecContext(ctx, insert, expID, kind, state)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "ck_node_state" {
+					t.Fatalf("%s/%s: expected ck_node_state violation, got %v", kind, state, err)
+				}
+				exec("ROLLBACK TO SAVEPOINT check_state")
+				exec("RELEASE SAVEPOINT check_state")
+			}
+			if tc.name == "legacy" {
+				for _, state := range []string{"open", "met", "abandoned"} {
+					exec(insert, expID, "goal", state)
+				}
+				reject("goal", "blocked")
+				reject("goal", "partial")
+				exec(schemaSQL)
+			}
+			exec(insert, expID, "goal", "blocked")
+			exec(insert, expID, "goal", "partial")
+			exec(insert, expID, "intent", "blocked")
+			reject("intent", "partial")
+			reject("goal", "dismissed")
+			constraintOID := func() int64 {
+				t.Helper()
+				var oid int64
+				if err := tx.QueryRowContext(ctx, `SELECT oid::bigint FROM pg_constraint
+WHERE conrelid='exploration_nodes'::regclass AND conname='ck_node_state'`).Scan(&oid); err != nil {
+					t.Fatal(err)
+				}
+				return oid
+			}
+			before := constraintOID()
+			exec(schemaSQL)
+			if after := constraintOID(); after != before {
+				t.Fatalf("schema reapply replaced goal state constraint: oid %d -> %d", before, after)
+			}
+		})
+	}
 }
 
 // TestOpenSeed opens the live dev PG, applies schema, seeds, and verifies the

@@ -438,7 +438,7 @@ export interface Company {
 
 // ---- Exploration graph (per task) ----
 export type ExploreKind = "task" | "begin" | "goal" | "intent" | "fact" | "finding" | "hint" | "digest";
-export type GoalState = "open" | "met" | "abandoned";
+export type GoalState = "open" | "met" | "abandoned" | "blocked" | "partial";
 export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped";
 export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
