@@ -48,6 +48,36 @@ func TestRunFromJSON(t *testing.T) {
 	}
 }
 
+func TestRunFromJSONMissingCounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aggregates.jsonl")
+	rows := `{"task_id":"42","cost_by_lane":[{"input_tokens":100}]}
+{"task_id":"43","cost_by_lane":[{"input_tokens":100}],"finding_counts":{},"goal_counts":{}}
+`
+	if err := os.WriteFile(path, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"-from-json", path}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d, stderr: %s", code, &stderr)
+	}
+	var card scorecard
+	if err := json.Unmarshal(stdout.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if len(card.Tasks) != 2 {
+		t.Fatalf("got %d tasks, want 2", len(card.Tasks))
+	}
+	missing, empty := card.Tasks[0], card.Tasks[1]
+	if missing.FindingsPerMeteredToken != (ratio{Denominator: 100}) || missing.FindingCounts != nil || missing.GoalCounts != nil {
+		t.Fatalf("missing counts should be unknown: %+v", missing)
+	}
+	r := empty.FindingsPerMeteredToken
+	if r.Numerator != 0 || r.Denominator != 100 || r.Value == nil || *r.Value != 0 ||
+		empty.FindingCounts == nil || len(empty.FindingCounts) != 0 || empty.GoalCounts == nil || len(empty.GoalCounts) != 0 {
+		t.Fatalf("empty counts should be known zero: %+v", empty)
+	}
+}
+
 func scoreboardFixture() db.TaskScoreboardStats {
 	return db.TaskScoreboardStats{
 		TaskID:                     "42",

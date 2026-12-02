@@ -70,12 +70,16 @@ func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 			attributedTokens += int64(intent.TotalTokens())
 			attributedCalls += int64(intent.Calls)
 		}
+		findingsPerToken := ratio{Denominator: tokens}
+		if task.FindingCounts != nil {
+			findingsPerToken = newRatio(findings, tokens)
+		}
 		exits := task.RunBudget.ByExit
 		timeouts := int64(exits["run_budget"]) + int64(exits["call_timeout"]) + int64(exits["timeout"])
 		repeats := task.DirectionRepeatsStructured
 		card.Tasks = append(card.Tasks, taskScore{
 			TaskScoreboardStats:         task,
-			FindingsPerMeteredToken:     newRatio(findings, tokens),
+			FindingsPerMeteredToken:     findingsPerToken,
 			StructuredRepeatRate:        newRatio(int64(repeats.Total), int64(repeats.Eligible)),
 			AfterNegativeRepeatShare:    newRatio(int64(repeats.AfterNegative), int64(repeats.Total)),
 			BudgetTimeoutShare:          newRatio(timeouts, int64(task.RunBudget.Total)),
