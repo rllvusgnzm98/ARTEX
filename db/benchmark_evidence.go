@@ -60,7 +60,8 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'state'
     'evidence_ids', CASE WHEN n.kind='fact' THEN n.payload->'evidence_ids' END,
     'has_evidence_text', CASE WHEN n.kind='fact' THEN COALESCE(
         jsonb_typeof(n.payload->'evidence')='string' AND (n.payload->>'evidence') ~ '[^[:space:]]', false) END,
-    'terminal_status', CASE WHEN n.kind='goal' THEN n.payload->'terminal_status' END
+    'terminal_status', CASE WHEN n.kind='goal' THEN n.payload->'terminal_status' END,
+    'supporting_evidence_ids', CASE WHEN n.kind='goal' THEN n.payload->'supporting_evidence_ids' END
 ) ORDER BY n.id), '[]'::jsonb)
 FROM exploration_nodes n
 WHERE n.exploration_id=$1 AND n.kind IN ('fact','finding','goal','intent')`},

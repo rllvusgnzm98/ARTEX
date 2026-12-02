@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,7 +37,7 @@ INSERT INTO exploration_nodes(id, exploration_id, kind, state, payload) VALUES
  (1, 1, 'intent', 'done', '{"asset_ids":[12],"chain_tags":["audit"],"route_key":"fixture","route_layer":"access_channel","execution_mode":"analysis"}'),
  (2, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence":"text not exported"}'),
  (3, 1, 'finding', 'confirmed', '{}'),
- (4, 1, 'goal', 'partial', '{"terminal_status":"partial"}');
+ (4, 1, 'goal', 'partial', '{"terminal_status":"partial","supporting_evidence_ids":[2,3]}');
 INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel) VALUES (1, 1, 2, 'yields'), (1, 1, 3, 'yields');
 INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic', 'text not exported');
 `)
@@ -61,6 +62,16 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 		if bytes.Contains(evidence[key], []byte("text not exported")) {
 			t.Errorf("evidence %s retained free-text evidence", key)
 		}
+	}
+	var nodes []struct {
+		ID                    int64   `json:"id"`
+		SupportingEvidenceIDs []int64 `json:"supporting_evidence_ids"`
+	}
+	if err := json.Unmarshal(evidence["nodes"], &nodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 4 || nodes[3].ID != 4 || !slices.Equal(nodes[3].SupportingEvidenceIDs, []int64{2, 3}) {
+		t.Fatalf("partial goal lost supporting evidence references: %s", evidence["nodes"])
 	}
 	var stats TaskScoreboardStats
 	if err := json.Unmarshal(evidence["scoreboard"], &stats); err != nil {
