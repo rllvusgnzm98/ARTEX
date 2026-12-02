@@ -29,6 +29,9 @@ func TestReadTaskScoreboardStats(t *testing.T) {
 	if _, err := store.AddIntent(map[string]any{"summary": "reworded", "asset_ids": []int64{123}}, 1, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.AddIntent(map[string]any{"summary": "assetless"}, 1, nil, "planner"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.AddNode(KindFinding, nil, 0, "dismissed", "test", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +51,9 @@ func TestReadTaskScoreboardStats(t *testing.T) {
 		t.Fatalf("stats=%+v err=%v", got, err)
 	}
 	stats := got[0]
-	if stats.TaskID != taskID || stats.IntentCounts["open"] != 2 || stats.FindingCounts["dismissed"] != 1 ||
-		stats.GoalCounts["open"] != 1 || stats.DirectionRepeats.Total != 0 || stats.DirectionRepeatsStructured.Total != 1 {
+	if stats.TaskID != taskID || stats.IntentCounts["open"] != 3 || stats.FindingCounts["dismissed"] != 1 ||
+		stats.GoalCounts["open"] != 1 || stats.DirectionRepeats != (DirectionRepeatStats{Eligible: 3}) ||
+		stats.DirectionRepeatsStructured != (DirectionRepeatStats{Eligible: 2, Total: 1, NoPriorNegative: 1}) {
 		t.Fatalf("unexpected task stats: %+v", stats)
 	}
 	if len(stats.CostByLane) != 2 || len(stats.CostByIntent) != 1 || stats.CostByIntent[0].TotalTokens() != 10 ||

@@ -49,14 +49,11 @@ func newRatio(numerator, denominator int64) ratio {
 func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 	card := scorecard{SchemaVersion: 1, FindingsBasis: findingsBasis, Tasks: make([]taskScore, 0, len(stats))}
 	for _, task := range stats {
-		var findings, intents, tokens, calls, attributedTokens, attributedCalls int64
+		var findings, tokens, calls, attributedTokens, attributedCalls int64
 		for state, count := range task.FindingCounts {
 			if state != "dismissed" {
 				findings += int64(count)
 			}
-		}
-		for _, count := range task.IntentCounts {
-			intents += int64(count)
 		}
 		for _, lane := range task.CostByLane {
 			tokens += int64(lane.TotalTokens())
@@ -79,7 +76,7 @@ func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 		card.Tasks = append(card.Tasks, taskScore{
 			TaskScoreboardStats:         task,
 			FindingsPerMeteredToken:     newRatio(findings, tokens),
-			StructuredRepeatRate:        newRatio(int64(repeats.Total), intents),
+			StructuredRepeatRate:        newRatio(int64(repeats.Total), int64(repeats.Eligible)),
 			AfterNegativeRepeatShare:    newRatio(int64(repeats.AfterNegative), int64(repeats.Total)),
 			BudgetTimeoutShare:          newRatio(timeouts, int64(task.RunBudget.Total)),
 			UnknownBudgetExitShare:      newRatio(int64(exits["unknown"]), int64(task.RunBudget.Total)),
@@ -108,7 +105,7 @@ func renderScorecard(card scorecard, format string) ([]byte, error) {
 func renderMarkdown(card scorecard) ([]byte, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# ARTEX scoreboard (schema v%d)\n\n%s\n\n", card.SchemaVersion, card.FindingsBasis)
-	b.WriteString("Metered tokens are input + output + cache read + cache write, not currency. Structured repeats are divided by all recorded intents. Budget timeouts include run-budget, call, and recorded generic timeouts; unknown exits remain in the denominator.\n")
+	b.WriteString("Metered tokens are input + output + cache read + cache write, not currency. Structured repeats are divided by eligible intents (non-deleted, target-facing, with declared assets). The after-negative share is divided by structured repeats. Budget timeouts include run-budget, call, and recorded generic timeouts; unknown exits remain in the denominator.\n")
 	for _, task := range card.Tasks {
 		fmt.Fprintf(&b, "\n## Task %s\n\n| Metric | Numerator | Denominator | Value |\n| --- | ---: | ---: | ---: |\n", task.TaskID)
 		for _, row := range []struct {

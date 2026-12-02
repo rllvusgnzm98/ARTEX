@@ -59,11 +59,13 @@
         "partial_progress_saved": 0
       },
       "direction_repeats": {
+        "eligible": 4,
         "total": 1,
         "after_negative": 0,
         "no_prior_negative": 1
       },
       "direction_repeats_structured": {
+        "eligible": 3,
         "total": 2,
         "after_negative": 1,
         "no_prior_negative": 1
@@ -96,8 +98,8 @@
       },
       "structured_repeat_rate": {
         "numerator": 2,
-        "denominator": 4,
-        "value": 0.5
+        "denominator": 3,
+        "value": 0.6666666666666666
       },
       "after_negative_repeat_share": {
         "numerator": 1,

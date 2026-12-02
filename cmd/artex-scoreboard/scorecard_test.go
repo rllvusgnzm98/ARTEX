@@ -24,8 +24,8 @@ func scoreboardFixture() db.TaskScoreboardStats {
 		LLMUsage:                   db.TaskLLMStats{ByWorker: []db.WorkerLLMStats{{Worker: "worker", Calls: 4, InputTokens: 100}}, WorkerCallsWithIntentID: 3, WorkerCallsWithoutIntentID: 1},
 		WorkerTerminations:         db.WorkerTerminationStats{Total: 1, ByClass: map[string]map[string]int{"unknown": {"unknown": 1}}},
 		RunBudget:                  db.RunBudgetStats{Total: 4, ByExit: map[string]int{"call_timeout": 1, "max_turns": 1, "unknown": 2}},
-		DirectionRepeats:           db.DirectionRepeatStats{Total: 1, NoPriorNegative: 1},
-		DirectionRepeatsStructured: db.DirectionRepeatStats{Total: 2, AfterNegative: 1, NoPriorNegative: 1},
+		DirectionRepeats:           db.DirectionRepeatStats{Eligible: 4, Total: 1, NoPriorNegative: 1},
+		DirectionRepeatsStructured: db.DirectionRepeatStats{Eligible: 3, Total: 2, AfterNegative: 1, NoPriorNegative: 1},
 		CostByLane:                 []db.LaneCost{{Lane: "work#1", Calls: 4, InputTokens: 100}},
 		CostByIntent:               []db.IntentCost{{IntentID: 9, Calls: 3, InputTokens: 25, LastCallAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
 	}
@@ -40,7 +40,7 @@ func TestScorecardRatios(t *testing.T) {
 		value float64
 	}{
 		{"non-dismissed findings", got.FindingsPerMeteredToken, 2, 100, 0.02},
-		{"structured repeats", got.StructuredRepeatRate, 2, 4, 0.5},
+		{"structured repeats", got.StructuredRepeatRate, 2, 3, 2.0 / 3},
 		{"after-negative repeats", got.AfterNegativeRepeatShare, 1, 2, 0.5},
 		{"budget timeouts", got.BudgetTimeoutShare, 1, 4, 0.25},
 		{"unknown budget exits", got.UnknownBudgetExitShare, 2, 4, 0.5},
@@ -50,6 +50,18 @@ func TestScorecardRatios(t *testing.T) {
 		if tc.got.Numerator != tc.n || tc.got.Denominator != tc.d || tc.got.Value == nil || *tc.got.Value != tc.value {
 			t.Errorf("%s: ratio=%+v, want %d/%d (%g)", tc.name, tc.got, tc.n, tc.d, tc.value)
 		}
+	}
+}
+
+func TestScorecardIntentsWithoutAssets(t *testing.T) {
+	task := db.TaskScoreboardStats{
+		TaskID:           "42",
+		IntentCounts:     map[string]int{"done": 4},
+		DirectionRepeats: db.DirectionRepeatStats{Eligible: 4},
+	}
+	score := buildScorecard([]db.TaskScoreboardStats{task}).Tasks[0]
+	if score.StructuredRepeatRate != (ratio{}) || score.AfterNegativeRepeatShare != (ratio{}) {
+		t.Fatalf("assetless intents must leave both structured ratios unavailable: %+v %+v", score.StructuredRepeatRate, score.AfterNegativeRepeatShare)
 	}
 }
 

@@ -2,14 +2,14 @@
 
 Non-dismissed findings are a bookkeeping proxy, not verified correctness.
 
-Metered tokens are input + output + cache read + cache write, not currency. Structured repeats are divided by all recorded intents. Budget timeouts include run-budget, call, and recorded generic timeouts; unknown exits remain in the denominator.
+Metered tokens are input + output + cache read + cache write, not currency. Structured repeats are divided by eligible intents (non-deleted, target-facing, with declared assets). The after-negative share is divided by structured repeats. Budget timeouts include run-budget, call, and recorded generic timeouts; unknown exits remain in the denominator.
 
 ## Task 42
 
 | Metric | Numerator | Denominator | Value |
 | --- | ---: | ---: | ---: |
 | Non-dismissed findings per metered token | 2 | 100 | 0.02 |
-| Structured repeat rate | 2 | 4 | 0.5 |
+| Structured repeat rate | 2 | 3 | 0.666667 |
 | After-negative repeat share | 1 | 2 | 0.5 |
 | Budget timeout share | 1 | 4 | 0.25 |
 | Unknown budget exit share | 2 | 4 | 0.5 |
@@ -76,11 +76,13 @@ Metered tokens are input + output + cache read + cache write, not currency. Stru
     "partial_progress_saved": 0
   },
   "direction_repeats": {
+    "eligible": 4,
     "total": 1,
     "after_negative": 0,
     "no_prior_negative": 1
   },
   "direction_repeats_structured": {
+    "eligible": 3,
     "total": 2,
     "after_negative": 1,
     "no_prior_negative": 1
