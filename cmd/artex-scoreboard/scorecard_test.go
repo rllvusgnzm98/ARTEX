@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"os"
 	"path/filepath"
@@ -13,6 +14,39 @@ import (
 )
 
 var updateGolden = flag.Bool("update", false, "regenerate scoreboard test snapshots")
+
+func TestRunFromJSON(t *testing.T) {
+	t.Setenv("ARTEX_PG_DSN", "not a connection string")
+	first, second := scoreboardFixture(), scoreboardFixture()
+	second.TaskID = "43"
+	stats := []db.TaskScoreboardStats{first, second}
+	path := filepath.Join(t.TempDir(), "aggregates.jsonl")
+	var rows bytes.Buffer
+	encoder := json.NewEncoder(&rows)
+	for _, task := range stats {
+		if err := encoder.Encode(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path, rows.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"json", "md"} {
+		t.Run(format, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(t.Context(), []string{"-from-json", path, "-format", format}, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("exit %d, stderr: %s", code, &stderr)
+			}
+			want, err := renderScorecard(buildScorecard(stats), format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(stdout.Bytes(), want) {
+				t.Fatalf("offline %s differs from rendering the same aggregates", format)
+			}
+		})
+	}
+}
 
 func scoreboardFixture() db.TaskScoreboardStats {
 	return db.TaskScoreboardStats{

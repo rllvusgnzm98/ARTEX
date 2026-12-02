@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -23,8 +24,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("artex-scoreboard", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	format := fs.String("format", "json", "output format: json or md")
+	fromJSON := fs.String("from-json", "", "read task aggregate JSON lines from a file instead of PostgreSQL")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: artex-scoreboard [-format json|md] TASK_ID [TASK_ID ...]")
+		fmt.Fprintln(stderr, "       artex-scoreboard [-format json|md] -from-json FILE")
 		fmt.Fprintln(stderr, "Reads PostgreSQL using ARTEX_PG_DSN or the ARTEX config file.")
 		fs.PrintDefaults()
 	}
@@ -34,7 +37,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if (*format != "json" && *format != "md") || fs.NArg() == 0 {
+	if (*format != "json" && *format != "md") || (*fromJSON == "") == (fs.NArg() == 0) {
 		fs.Usage()
 		return 2
 	}
@@ -47,12 +50,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		ids = append(ids, id)
 	}
-	dsn, _, err := db.DSN()
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+	var stats []db.TaskScoreboardStats
+	var err error
+	if *fromJSON != "" {
+		stats, err = readStatsJSON(*fromJSON)
+	} else {
+		var dsn string
+		dsn, _, err = db.DSN()
+		if err == nil {
+			stats, err = db.ReadTaskScoreboardStats(ctx, dsn, ids)
+		}
 	}
-	stats, err := db.ReadTaskScoreboardStats(ctx, dsn, ids)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -66,4 +74,33 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func readStatsJSON(path string) ([]db.TaskScoreboardStats, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	var stats []db.TaskScoreboardStats
+	for {
+		var task db.TaskScoreboardStats
+		err := dec.Decode(&task)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("task aggregate row %d: %w", len(stats)+1, err)
+		}
+		if id, err := strconv.ParseInt(task.TaskID, 10, 64); err != nil || id <= 0 {
+			return nil, fmt.Errorf("task aggregate row %d: invalid task_id", len(stats)+1)
+		}
+		stats = append(stats, task)
+	}
+	if len(stats) == 0 {
+		return nil, fmt.Errorf("no task aggregates in input")
+	}
+	return stats, nil
 }
