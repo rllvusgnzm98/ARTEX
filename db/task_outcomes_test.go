@@ -71,7 +71,7 @@ func TestIntentDirectionRepeatsStructured(t *testing.T) {
 	addIntent("no direction", nil, tags, "route", "transport")
 	addIntent("still no direction", nil, tags, "route", "transport")
 	got, err := store.IntentDirectionRepeatsStructured(t.Context())
-	want := DirectionRepeatStats{Total: 2, AfterNegative: 1, NoPriorNegative: 1}
+	want := DirectionRepeatStats{Eligible: 7, Total: 2, AfterNegative: 1, NoPriorNegative: 1}
 	if err != nil || got != want {
 		t.Fatalf("structured repeats=%+v want %+v err=%v", got, want, err)
 	}
@@ -80,12 +80,12 @@ func TestIntentDirectionRepeatsStructured(t *testing.T) {
 	addNegative(analysis, targets, "full direction ruled out", nil, "")
 	addIntent("another repeat", targets, tags, "another route", "transport")
 	got, err = store.IntentDirectionRepeatsStructured(t.Context())
-	want = DirectionRepeatStats{Total: 3, AfterNegative: 2, NoPriorNegative: 1}
+	want = DirectionRepeatStats{Eligible: 9, Total: 3, AfterNegative: 2, NoPriorNegative: 1}
 	if err != nil || got != want {
 		t.Fatalf("structured repeats with evidence from analysis=%+v want %+v err=%v", got, want, err)
 	}
 	legacy, err := store.IntentDirectionRepeats(t.Context())
-	if err != nil || legacy != (DirectionRepeatStats{}) {
+	if err != nil || legacy != (DirectionRepeatStats{Eligible: 17}) {
 		t.Fatalf("legacy repeats=%+v err=%v", legacy, err)
 	}
 }

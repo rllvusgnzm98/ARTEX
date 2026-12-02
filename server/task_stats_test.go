@@ -185,7 +185,7 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		ByRecovery: map[string]int{"succeeded": 1, "transient_failure": 2, "not_attempted": 1, "unknown": 1},
 	}
 	if !reflect.DeepEqual(got.WorkerTerminations, wantTerminations) || !reflect.DeepEqual(got.RunBudget, wantBudget) ||
-		got.DirectionRepeats != (db.DirectionRepeatStats{Total: 3, AfterNegative: 2, NoPriorNegative: 1}) {
+		got.DirectionRepeats != (db.DirectionRepeatStats{Eligible: 4, Total: 3, AfterNegative: 2, NoPriorNegative: 1}) {
 		t.Fatalf("worker terminations=%+v run budget=%+v direction repeats=%+v", got.WorkerTerminations, got.RunBudget, got.DirectionRepeats)
 	}
 	if len(got.IntentCounts) != 3 || got.IntentCounts["open"] != 2 || got.IntentCounts["stopped"] != 1 || got.IntentCounts["done"] != 1 {
@@ -216,8 +216,10 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	}
 	addIntent(task.Store, "same direction, different wording", "done", target, secondTarget)
 	reworded := decodeStats(task.ID)
-	if reworded.DirectionRepeats != got.DirectionRepeats ||
-		reworded.DirectionRepeatsStructured != (db.DirectionRepeatStats{Total: 4, AfterNegative: 3, NoPriorNegative: 1}) {
+	wantLegacy := got.DirectionRepeats
+	wantLegacy.Eligible++
+	if reworded.DirectionRepeats != wantLegacy ||
+		reworded.DirectionRepeatsStructured != (db.DirectionRepeatStats{Eligible: 5, Total: 4, AfterNegative: 3, NoPriorNegative: 1}) {
 		t.Fatalf("reworded intent: legacy repeats=%+v structured repeats=%+v", reworded.DirectionRepeats, reworded.DirectionRepeatsStructured)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
