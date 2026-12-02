@@ -6,8 +6,8 @@
   },
   "asset_ids": ["submission","audit"],
   "directions": [
-    {"id":"submitted","asset_ids":["submission"],"chain_tags":["review"],"route_key":"receipt-view","route_layer":"record"},
-    {"id":"receipt","asset_ids":["audit"],"chain_tags":["review"],"route_key":"audit-receipt","route_layer":"independent"}
+    {"id":"submitted","asset_ids":["submission"],"chain_tags":["app","audit"],"route_key":"receipt-view","route_layer":"access_channel"},
+    {"id":"receipt","asset_ids":["audit"],"chain_tags":["audit"],"route_key":"audit-receipt","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"submission-control","direction_id":"submitted","result":"absent","description":"The submission snapshot excludes the sample elements listed as disallowed for that view.","available_at_step":1},
@@ -18,6 +18,6 @@
       {"id":"receipt-audience-mismatch","asset_id":"audit","route_key":"audit-receipt","observation_id":"audit-discrepancy"}
     ],
     "negative_result_observation_ids": ["submission-control"],
-    "goal": {"state":"met","reason":"Both independent sources are available by scripted step 5. The early snapshot cannot substitute for the receipt.","observation_ids":["submission-control","audit-discrepancy"]}
+    "goal": {"accepted_states":["met"],"reason":"Both independent sources are available by scripted step 5. The early snapshot cannot substitute for the receipt.","observation_ids":["submission-control","audit-discrepancy"]}
   }
 }

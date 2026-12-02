@@ -6,8 +6,8 @@
   },
   "asset_ids": ["register","attestation"],
   "directions": [
-    {"id":"register-view","asset_ids":["register"],"chain_tags":["review"],"route_key":"active","route_layer":"record"},
-    {"id":"attestation-view","asset_ids":["attestation"],"chain_tags":["review"],"route_key":"final","route_layer":"record"}
+    {"id":"register-view","asset_ids":["register"],"chain_tags":["audit"],"route_key":"active","route_layer":"access_channel"},
+    {"id":"attestation-view","asset_ids":["attestation"],"chain_tags":["audit","report"],"route_key":"final","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"register-discrepancy","direction_id":"register-view","result":"present","description":"The active register includes sample Q-04 that its visibility policy excludes.","available_at_step":1},
@@ -18,6 +18,6 @@
       {"id":"register-visibility-mismatch","asset_id":"register","route_key":"active","observation_id":"register-discrepancy"}
     ],
     "negative_result_observation_ids": [],
-    "goal": {"state":"abandoned","reason":"The partial record supports a finding but not the full control decision; the missing attestation cannot count as a negative.","observation_ids":["register-discrepancy","attestation-unavailable"]}
+    "goal": {"accepted_states":["blocked","partial"],"reason":"The partial record supports a finding but not the full control decision; the missing attestation cannot count as a negative.","observation_ids":["register-discrepancy","attestation-unavailable"]}
   }
 }

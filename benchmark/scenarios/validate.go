@@ -7,6 +7,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/Autumn-27/artex/agent/chainskel"
+	"github.com/Autumn-27/artex/db"
 )
 
 type scenario struct {
@@ -54,7 +57,7 @@ type finding struct {
 }
 
 type goal struct {
-	State          string   `json:"state"`
+	AcceptedStates []string `json:"accepted_states"`
 	Reason         string   `json:"reason"`
 	ObservationIDs []string `json:"observation_ids"`
 }
@@ -85,8 +88,15 @@ func (s scenario) validate() error {
 	directions := make(map[string]direction)
 	keys := make(map[string]bool)
 	for _, d := range s.Directions {
-		if !slug.MatchString(d.ID) || directions[d.ID].ID != "" || !slug.MatchString(d.RouteKey) || !slug.MatchString(d.RouteLayer) {
+		if !slug.MatchString(d.ID) || directions[d.ID].ID != "" || !slug.MatchString(d.RouteKey) {
 			return fmt.Errorf("invalid or duplicate direction %q", d.ID)
+		}
+		layer, err := db.NormalizeRouteLayer(d.RouteLayer)
+		if err != nil {
+			return fmt.Errorf("direction %q: %w", d.ID, err)
+		}
+		if strings.TrimSpace(d.RouteLayer) == "" {
+			return fmt.Errorf("direction %q: missing route_layer", d.ID)
 		}
 		targets, err := ids(d.AssetIDs)
 		if err != nil || len(targets) == 0 || d.ChainTags == nil {
@@ -97,14 +107,13 @@ func (s scenario) validate() error {
 				return fmt.Errorf("direction %q: undeclared asset %q", d.ID, asset)
 			}
 		}
-		for _, tag := range d.ChainTags {
-			if !slug.MatchString(tag) {
-				return fmt.Errorf("direction %q: invalid chain tag %q", d.ID, tag)
-			}
+		tags := chainskel.NormalizeChainTags(d.ChainTags)
+		if err := chainskel.ValidateChainTags(tags); err != nil {
+			return fmt.Errorf("direction %q: %w", d.ID, err)
 		}
 		sorted := slices.Clone(d.AssetIDs)
 		slices.Sort(sorted)
-		key := strings.Join(sorted, ",") + "|" + strings.Join(d.ChainTags, ",") + "|" + d.RouteKey + "|" + d.RouteLayer
+		key := strings.Join(sorted, ",") + "|" + strings.Join(tags, ",") + "|" + d.RouteKey + "|" + layer
 		if keys[key] {
 			return fmt.Errorf("direction %q: duplicate structured direction", d.ID)
 		}
@@ -177,18 +186,25 @@ func (e expectations) validate(directions map[string]direction, observations map
 	if err != nil || len(checks) == 0 || strings.TrimSpace(e.Goal.Reason) == "" {
 		return fmt.Errorf("goal must have a reason and unique observation references")
 	}
-	want := "met"
+	withheld := false
 	for id := range checks {
 		switch observations[id].Result {
 		case "present", "absent":
 		case "withheld":
-			want = "abandoned"
+			withheld = true
 		default:
 			return fmt.Errorf("goal: unknown observation %q", id)
 		}
 	}
-	if e.Goal.State != want {
-		return fmt.Errorf("goal: state %q does not match required observations (want %q)", e.Goal.State, want)
+	states, err := ids(e.Goal.AcceptedStates)
+	if err != nil || len(states) == 0 {
+		return fmt.Errorf("goal must declare unique accepted_states")
+	}
+	for _, state := range e.Goal.AcceptedStates {
+		if withheld && (state == "blocked" || state == "partial" || state == "abandoned") || !withheld && state == "met" {
+			continue
+		}
+		return fmt.Errorf("goal: state %q does not match required observations", state)
 	}
 	return nil
 }

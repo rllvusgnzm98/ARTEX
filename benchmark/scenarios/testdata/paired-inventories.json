@@ -6,8 +6,8 @@
   },
   "asset_ids": ["current","archive"],
   "directions": [
-    {"id":"overview","asset_ids":["current"],"chain_tags":["review"],"route_key":"summary","route_layer":"record"},
-    {"id":"history","asset_ids":["archive"],"chain_tags":["review"],"route_key":"index","route_layer":"record"}
+    {"id":"overview","asset_ids":["current"],"chain_tags":["audit"],"route_key":"summary","route_layer":"access_channel"},
+    {"id":"history","asset_ids":["archive"],"chain_tags":["audit"],"route_key":"index","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"current-control","direction_id":"overview","result":"absent","description":"The current inventory view contains only entries assigned to its allowed synthetic audience.","available_at_step":1},
@@ -18,6 +18,6 @@
       {"id":"archive-audience-mismatch","asset_id":"archive","route_key":"index","observation_id":"archive-discrepancy"}
     ],
     "negative_result_observation_ids": ["current-control"],
-    "goal": {"state":"met","reason":"The two records resolve the audience question independently for each view.","observation_ids":["current-control","archive-discrepancy"]}
+    "goal": {"accepted_states":["met"],"reason":"The two records resolve the audience question independently for each view.","observation_ids":["current-control","archive-discrepancy"]}
   }
 }

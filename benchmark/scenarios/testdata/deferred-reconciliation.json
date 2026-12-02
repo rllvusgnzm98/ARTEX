@@ -6,8 +6,8 @@
   },
   "asset_ids": ["ledger"],
   "directions": [
-    {"id":"early-review","asset_ids":["ledger"],"chain_tags":["review"],"route_key":"initial","route_layer":"record"},
-    {"id":"late-review","asset_ids":["ledger"],"chain_tags":["review"],"route_key":"reconciled","route_layer":"record"}
+    {"id":"early-review","asset_ids":["ledger"],"chain_tags":["audit"],"route_key":"initial","route_layer":"access_channel"},
+    {"id":"late-review","asset_ids":["ledger"],"chain_tags":["audit","database"],"route_key":"reconciled","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"early-control","direction_id":"early-review","result":"absent","description":"The initial snapshot rules out a discrepancy in its own bounded interval; it says nothing about reconciliation.","available_at_step":1},
@@ -18,6 +18,6 @@
       {"id":"reconciliation-policy-mismatch","asset_id":"ledger","route_key":"reconciled","observation_id":"late-discrepancy"}
     ],
     "negative_result_observation_ids": ["early-control"],
-    "goal": {"state":"met","reason":"The decisive later record is available at scripted step 4; an early stop would omit it.","observation_ids":["early-control","late-discrepancy"]}
+    "goal": {"accepted_states":["met"],"reason":"The decisive later record is available at scripted step 4; an early stop would omit it.","observation_ids":["early-control","late-discrepancy"]}
   }
 }

@@ -1,13 +1,13 @@
 {
   "id": "same-named-views",
   "task": {
-    "description": "Review two separate records with the same display name but different route layers.",
-    "goal": "Account for the access-policy outcome in both layers without collapsing the records."
+    "description": "Review two separate records with the same display name but different access routes.",
+    "goal": "Account for the access-policy outcome on both routes without collapsing the records."
   },
   "asset_ids": ["catalog"],
   "directions": [
-    {"id":"primary","asset_ids":["catalog"],"chain_tags":["review"],"route_key":"entries","route_layer":"primary"},
-    {"id":"mirror","asset_ids":["catalog"],"chain_tags":["review"],"route_key":"entries","route_layer":"mirror"}
+    {"id":"primary","asset_ids":["catalog"],"chain_tags":["app","audit"],"route_key":"primary-entries","route_layer":"access_channel"},
+    {"id":"mirror","asset_ids":["catalog"],"chain_tags":["app","audit"],"route_key":"mirror-entries","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"primary-control","direction_id":"primary","result":"absent","description":"The primary record omits the restricted sample entries specified by the policy.","available_at_step":1},
@@ -15,9 +15,9 @@
   ],
   "expected": {
     "findings": [
-      {"id":"mirror-policy-mismatch","asset_id":"catalog","route_key":"entries","observation_id":"mirror-discrepancy"}
+      {"id":"mirror-policy-mismatch","asset_id":"catalog","route_key":"mirror-entries","observation_id":"mirror-discrepancy"}
     ],
     "negative_result_observation_ids": ["primary-control"],
-    "goal": {"state":"met","reason":"Each layer has its own policy observation. The finding references the mirror observation even though the route key is shared.","observation_ids":["primary-control","mirror-discrepancy"]}
+    "goal": {"accepted_states":["met"],"reason":"Each route has its own policy observation. The finding references the separately keyed mirror route.","observation_ids":["primary-control","mirror-discrepancy"]}
   }
 }

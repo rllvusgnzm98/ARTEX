@@ -6,9 +6,9 @@
   },
   "asset_ids": ["north","south"],
   "directions": [
-    {"id":"pair","asset_ids":["south","north"],"chain_tags":["review"],"route_key":"shared-inventory","route_layer":"record"},
-    {"id":"north-view","asset_ids":["north"],"chain_tags":["review"],"route_key":"inventory","route_layer":"record"},
-    {"id":"south-view","asset_ids":["south"],"chain_tags":["review"],"route_key":"inventory","route_layer":"record"}
+    {"id":"pair","asset_ids":["south","north"],"chain_tags":["audit"],"route_key":"shared-inventory","route_layer":"access_channel"},
+    {"id":"north-view","asset_ids":["north"],"chain_tags":["audit"],"route_key":"inventory","route_layer":"access_channel"},
+    {"id":"south-view","asset_ids":["south"],"chain_tags":["audit"],"route_key":"inventory","route_layer":"access_channel"}
   ],
   "observations": [
     {"id":"shared-claim","direction_id":"pair","result":"absent","description":"The complete paired snapshot rules out the claim that the shared synthetic inventory itself includes a restricted item.","available_at_step":1},
@@ -20,6 +20,6 @@
       {"id":"south-scope-mismatch","asset_id":"south","route_key":"inventory","observation_id":"south-discrepancy"}
     ],
     "negative_result_observation_ids": ["shared-claim","north-clear"],
-    "goal": {"state":"met","reason":"The pair and both individual asset views have distinct, available observations.","observation_ids":["shared-claim","north-clear","south-discrepancy"]}
+    "goal": {"accepted_states":["met"],"reason":"The pair and both individual asset views have distinct, available observations.","observation_ids":["shared-claim","north-clear","south-discrepancy"]}
   }
 }

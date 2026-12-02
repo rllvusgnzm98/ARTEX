@@ -45,11 +45,14 @@ func TestRejectInvalidDefinitions(t *testing.T) {
 	}{
 		{"agent output field", `"expected": {`, `"expected": {"agent_output":{},`, `unknown field "agent_output"`},
 		{"duplicate asset", `["north","south"]`, `["north","north"]`, "invalid scenario assets"},
-		{"duplicate normalized direction", `"id":"north-view","asset_ids":["north"],"chain_tags":["review"],"route_key":"inventory"`, `"id":"north-view","asset_ids":["north","south"],"chain_tags":["review"],"route_key":"shared-inventory"`, "duplicate structured direction"},
+		{"duplicate normalized direction", `"id":"north-view","asset_ids":["north"],"chain_tags":["audit"],"route_key":"inventory","route_layer":"access_channel"`, `"id":"north-view","asset_ids":["north","south"],"chain_tags":[" AUDIT "],"route_key":"shared-inventory","route_layer":" ACCESS_CHANNEL "`, "duplicate structured direction"},
+		{"unknown chain tag", `"chain_tags":["audit"]`, `"chain_tags":["compare"]`, "chain_tags"},
+		{"three valid chain tags", `"chain_tags":["audit"]`, `"chain_tags":["audit","app","report"]`, "chain_tags"},
+		{"invented route layer", `"route_layer":"access_channel"`, `"route_layer":"record"`, "invalid route layer"},
 		{"unrelated asset", `"asset_id":"south"`, `"asset_id":"north"`, "no matching present observation"},
 		{"unknown route", `"asset_id":"south","route_key":"inventory"`, `"asset_id":"south","route_key":"unknown"`, "no matching present observation"},
 		{"unlabeled negative", `["shared-claim","north-clear"]`, `["shared-claim"]`, `unlabeled observation "north-clear"`},
-		{"goal does not match evidence", `"state":"met"`, `"state":"abandoned"`, "does not match required observations"},
+		{"goal does not match evidence", `"accepted_states":["met"]`, `"accepted_states":["abandoned"]`, "does not match required observations"},
 		{"same-step dependency", `"available_at_step":1}`, `"available_at_step":1,"requires":["north-clear"]}`, "invalid prerequisite"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,6 +63,27 @@ func TestRejectInvalidDefinitions(t *testing.T) {
 			_, err := decode(strings.NewReader(strings.Replace(input, tc.before, tc.after, 1)))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRuntimeCompatibleLabels(t *testing.T) {
+	raw, err := os.ReadFile("testdata/unavailable-attestation.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, states := range []string{`["blocked"]`, `["partial"]`, `["blocked","partial"]`, `["met"]`} {
+		t.Run(states, func(t *testing.T) {
+			input := strings.ReplaceAll(string(raw), `"route_layer":"access_channel"`, `"route_layer":"host_liveness"`)
+			input = strings.Replace(input, `"accepted_states":["blocked","partial"]`, `"accepted_states":`+states, 1)
+			_, err := decode(strings.NewReader(input))
+			if states == `["met"]` {
+				if err == nil || !strings.Contains(err.Error(), "does not match required observations") {
+					t.Fatalf("withheld evidence must not permit met; got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
