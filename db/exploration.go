@@ -318,10 +318,14 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return s.SetNodeStateCtx(context.Background(), id, state)
 }
 
+const goalClosurePayloadKeysSQL = `ARRAY['terminal_status','terminal_reason','unresolved_blockers','required_external_condition',
+    'safe_next_action','supporting_evidence_ids','report_ready','report_summary','closed_at']`
+
 func (s *ExplorationStore) SetNodeStateCtx(ctx context.Context, id int64, state string) error {
 	terminal := state == "met" || state == "blocked" || state == "partial" || state == "abandoned" || state == "dismissed"
 	_, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1,
+    payload=CASE WHEN kind='goal' AND $1 IN ('open','met') THEN payload - `+goalClosurePayloadKeysSQL+` ELSE payload END,
     completed_at = CASE WHEN $4 THEN COALESCE(completed_at, now()) ELSE NULL END
 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID, terminal)
 	return err
@@ -2709,7 +2713,9 @@ func dedupePositive(ids []int64) []int64 {
 // get re-planned. Returns the reopened goal id; 0 when no goal exists at all.
 func (s *ExplorationStore) ReopenLatestGoal() (int64, error) {
 	var id int64
-	err := s.db.QueryRow(`UPDATE exploration_nodes SET state='open', completed_at=NULL
+	err := s.db.QueryRow(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, content_version=content_version+1,
+    payload=payload - `+goalClosurePayloadKeysSQL+`
 WHERE id = (
   SELECT id FROM exploration_nodes
   WHERE exploration_id=$1 AND kind='goal' AND state <> 'open'
