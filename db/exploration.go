@@ -1055,22 +1055,19 @@ func (s *ExplorationStore) GetNodeCtx(ctx context.Context, id int64) (*Node, err
 	return n, err
 }
 
-// PatchNodePayloadCtx merges structured fields into one node's JSONB payload
-// and returns the refreshed node. Terminal objective details (blocked reason,
-// unresolved blockers, report-ready summary) use this instead of free-text
-// notes so they can be exported into reports.
-func (s *ExplorationStore) PatchNodePayloadCtx(ctx context.Context, id int64, patch map[string]any) (*Node, error) {
-	if len(patch) == 0 {
-		return s.GetNodeCtx(ctx, id)
-	}
+// CloseOpenGoalCtx stores the goal disposition and its details in one update.
+func (s *ExplorationStore) CloseOpenGoalCtx(ctx context.Context, id int64, state string, patch map[string]any) (*Node, error) {
 	b, err := json.Marshal(patch)
 	if err != nil {
 		return nil, err
 	}
-	n, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE exploration_nodes SET payload=payload || $3::jsonb, updated_at=now()
-WHERE id=$1 AND exploration_id=$2 RETURNING `+nodeCols, id, s.expID, string(b)))
+	n, err := scanNode(s.db.QueryRowContext(ctx, `UPDATE exploration_nodes
+SET state=$3, payload=payload || $4::jsonb || jsonb_build_object('terminal_status', $3::text),
+    blocked_reason=NULL, content_version=content_version+1, completed_at=COALESCE(completed_at, now())
+WHERE id=$1 AND exploration_id=$2 AND kind='goal' AND state='open'
+RETURNING `+nodeCols, id, s.expID, state, string(b)))
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, fmt.Errorf("goal %d is no longer open", id)
 	}
 	return n, err
 }
@@ -1605,8 +1602,8 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 }
 
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
-// false ⇒ 所有目标已 met/abandoned（或本任务无目标）⇒ 进入 goalless（人工直投）分支：
-// planner 停跑，任务是否结束改由 frontier 是否抽干决定。met 与 abandoned 都算"已了结"。
+// false ⇒ 所有目标已收口（或本任务无目标）⇒ 进入 goalless（人工直投）分支：
+// planner 停跑，任务是否结束改由 frontier 是否抽干决定。
 func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	var exists bool
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes

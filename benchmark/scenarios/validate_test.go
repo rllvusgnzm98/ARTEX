@@ -77,6 +77,7 @@ func TestRuntimeCompatibleLabels(t *testing.T) {
 		t.Run(states, func(t *testing.T) {
 			input := strings.ReplaceAll(string(raw), `"route_layer":"access_channel"`, `"route_layer":"host_liveness"`)
 			input = strings.Replace(input, `"accepted_goal_block_statuses":["blocked","partial"]`, `"accepted_goal_block_statuses":`+states, 1)
+			input = strings.Replace(input, `"accepted_states":["blocked","partial"]`, `"accepted_states":`+states, 1)
 			_, err := decode(strings.NewReader(input))
 			if states == `["met"]` {
 				if err == nil || !strings.Contains(err.Error(), "does not match required observations") {
@@ -87,11 +88,11 @@ func TestRuntimeCompatibleLabels(t *testing.T) {
 			}
 		})
 	}
-	for _, state := range []string{"blocked", "partial", "met", "abandoned"} {
+	for _, state := range []string{"open", "met", "abandoned"} {
 		t.Run("persisted-"+state, func(t *testing.T) {
-			input := strings.Replace(string(raw), `"accepted_states":["open"]`, `"accepted_states":["`+state+`"]`, 1)
+			input := strings.Replace(string(raw), `"accepted_states":["blocked","partial"]`, `"accepted_states":["`+state+`"]`, 1)
 			if _, err := decode(strings.NewReader(input)); err == nil || !strings.Contains(err.Error(), "persisted states label does not match") {
-				t.Fatalf("goal_block blocked/partial must leave the persisted state open; got %v", err)
+				t.Fatalf("persisted goal state must match the requested goal_block status; got %v", err)
 			}
 		})
 	}

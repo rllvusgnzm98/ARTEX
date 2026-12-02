@@ -125,6 +125,8 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		{other.Store, db.KindFinding, "confirmed"},
 		{task.Store, db.KindGoal, "open"},
 		{task.Store, db.KindGoal, "met"},
+		{task.Store, db.KindGoal, "blocked"},
+		{task.Store, db.KindGoal, "partial"},
 		{other.Store, db.KindGoal, "abandoned"},
 	} {
 		if _, err := item.store.AddNode(item.kind, nil, 0, item.state, "test", nil); err != nil {
@@ -192,7 +194,7 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		t.Fatalf("intent counts=%v", got.IntentCounts)
 	}
 	if !reflect.DeepEqual(got.FindingCounts, map[string]int{"confirmed": 1, "dismissed": 1}) ||
-		!reflect.DeepEqual(got.GoalCounts, map[string]int{"open": 1, "met": 1}) ||
+		!reflect.DeepEqual(got.GoalCounts, map[string]int{"open": 1, "met": 1, "blocked": 1, "partial": 1}) ||
 		got.DirectionRepeatsStructured != got.DirectionRepeats {
 		t.Fatalf("finding counts=%v goal counts=%v structured direction repeats=%+v",
 			got.FindingCounts, got.GoalCounts, got.DirectionRepeatsStructured)

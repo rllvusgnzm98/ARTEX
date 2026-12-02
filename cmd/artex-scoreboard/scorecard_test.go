@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,6 +200,43 @@ func TestScorecardZeroDenominators(t *testing.T) {
 	}
 	if got := card.Tasks[0].FindingsPerMeteredToken; got.Numerator != 1 || got.Denominator != 0 || got.Value != nil {
 		t.Fatalf("nonzero findings with no token usage: %+v", got)
+	}
+}
+
+func TestScorecardGoalDispositions(t *testing.T) {
+	task := scoreboardFixture()
+	task.GoalCounts = map[string]int{"met": 1, "blocked": 2, "partial": 3}
+	card := buildScorecard([]db.TaskScoreboardStats{task})
+	for _, format := range []string{"json", "md"} {
+		t.Run(format, func(t *testing.T) {
+			out, err := renderScorecard(card, format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got taskScore
+			if format == "md" {
+				_, raw, found := strings.Cut(string(out), "### Raw counts and usage\n\n```json\n")
+				if !found {
+					t.Fatal("missing Markdown raw counts block")
+				}
+				block, _, found := strings.Cut(raw, "\n```")
+				if !found {
+					t.Fatal("unclosed Markdown raw counts block")
+				}
+				err = json.Unmarshal([]byte(block), &got)
+			} else {
+				var decoded scorecard
+				if err = json.Unmarshal(out, &decoded); err == nil {
+					if len(decoded.Tasks) != 1 {
+						t.Fatalf("got %d rendered tasks, want 1", len(decoded.Tasks))
+					}
+					got = decoded.Tasks[0]
+				}
+			}
+			if err != nil || !maps.Equal(got.GoalCounts, task.GoalCounts) {
+				t.Fatalf("goal counts=%v, want %v (err=%v)", got.GoalCounts, task.GoalCounts, err)
+			}
+		})
 	}
 }
 

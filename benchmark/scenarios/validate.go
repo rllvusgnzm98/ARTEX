@@ -212,10 +212,8 @@ func (e expectations) validate(directions map[string]direction, observations map
 	}
 	for status := range statuses {
 		switch status {
-		case "blocked", "partial":
-			persisted["open"] = true
-		case "abandoned":
-			persisted["abandoned"] = true
+		case "blocked", "partial", "abandoned":
+			persisted[status] = true
 		default:
 			return fmt.Errorf("goal: goal_block status %q does not match required observations", status)
 		}
