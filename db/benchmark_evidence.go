@@ -46,7 +46,10 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL
 		return nil, databaseFailure(err, "benchmark task lookup failed")
 	}
 	result := map[string]json.RawMessage{"task": task}
-	graphQueries := []struct{ key, query string }{
+	queries := []struct {
+		key, query string
+		args       []any
+	}{
 		{"nodes", `
 SELECT COALESCE(jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'state', n.state,
     'origin', n.origin,
@@ -58,33 +61,55 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'state'
     'category', CASE WHEN n.kind='fact' THEN n.payload->'category' END,
     'confidence', CASE WHEN n.kind='fact' THEN n.payload->'confidence' END,
     'evidence_ids', CASE WHEN n.kind='fact' THEN n.payload->'evidence_ids' END,
+    'subject_provenance', CASE WHEN n.kind='fact' THEN n.payload->'subject_provenance' END,
+    'invalidates_finding_ids', CASE WHEN n.kind='fact' THEN n.payload->'invalidates_finding_ids' END,
     'has_evidence_text', CASE WHEN n.kind='fact' THEN COALESCE(
         jsonb_typeof(n.payload->'evidence')='string' AND (n.payload->>'evidence') ~ '[^[:space:]]', false) END,
     'terminal_status', CASE WHEN n.kind='goal' THEN n.payload->'terminal_status' END,
-    'supporting_evidence_ids', CASE WHEN n.kind='goal' THEN n.payload->'supporting_evidence_ids' END
+    'supporting_evidence_ids', CASE WHEN n.kind='goal' THEN n.payload->'supporting_evidence_ids' END,
+    'unresolved_blockers', CASE WHEN n.kind='goal' THEN n.payload->'unresolved_blockers' END,
+    'required_external_condition', CASE WHEN n.kind='goal' THEN n.payload->'required_external_condition' END,
+    'report_ready', CASE WHEN n.kind='goal' THEN n.payload->'report_ready' END,
+    'has_terminal_reason', CASE WHEN n.kind='goal' THEN COALESCE(
+        jsonb_typeof(n.payload->'terminal_reason')='string' AND (n.payload->>'terminal_reason') ~ '[^[:space:]]', false) END,
+    'has_report_summary', CASE WHEN n.kind='goal' THEN COALESCE(
+        jsonb_typeof(n.payload->'report_summary')='string' AND (n.payload->>'report_summary') ~ '[^[:space:]]', false) END
 ) ORDER BY n.id), '[]'::jsonb)
 FROM exploration_nodes n
-WHERE n.exploration_id=$1 AND n.kind IN ('fact','finding','goal','intent')`},
+WHERE n.exploration_id=$1 AND n.kind IN ('fact','finding','goal','intent')`, []any{expID}},
 		{"edges", `
 SELECT COALESCE(jsonb_agg(jsonb_build_object('src_id', src_id, 'dst_id', dst_id, 'rel', rel)
     ORDER BY src_id, dst_id, rel), '[]'::jsonb)
-FROM exploration_edges WHERE exploration_id=$1 AND rel IN ('yields','proves','derived_from')`},
+FROM exploration_edges WHERE exploration_id=$1`, []any{expID}},
+		{"findings", `
+SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'node_id', node_id, 'status', status,
+    'vulnclass', vulnclass, 'name', name, 'severity', severity, 'asset_ids', asset_ids) ORDER BY id), '[]'::jsonb)
+FROM findings WHERE task_id=$1`, []any{taskID}},
+		{"assets", `
+SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', id, 'type', type, 'domain', domain, 'root_domain', root_domain, 'ip', ip, 'port', port,
+    'app_name', app_name, 'bundle_id', bundle_id, 'url', url, 'service_type', service_type,
+    'service_name', service_name, 'method', method) ORDER BY id), '[]'::jsonb)
+FROM assets`, nil},
+		{"task_scope", `
+SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', id, 'kind', kind, 'company_id', company_id, 'collection_id', collection_id,
+    'domain', domain, 'net', net::text, 'value', value, 'source', source) ORDER BY id), '[]'::jsonb)
+FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{"objective_evidence", `
+SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', id, 'goal_node_id', goal_node_id, 'evidence_node_id', evidence_node_id,
+    'proof_type', proof_type, 'confidence', confidence, 'provenance', provenance,
+    'scope_status', scope_status, 'artifact_ids', artifact_ids) ORDER BY id), '[]'::jsonb)
+FROM objective_evidence WHERE task_id=$1`, []any{taskID}},
 	}
-	for _, q := range graphQueries {
+	for _, q := range queries {
 		var raw json.RawMessage
-		if err := tx.QueryRowContext(ctx, q.query, expID).Scan(&raw); err != nil {
-			return nil, databaseFailure(err, "benchmark graph export failed")
+		if err := tx.QueryRowContext(ctx, q.query, q.args...).Scan(&raw); err != nil {
+			return nil, databaseFailure(err, "benchmark "+q.key+" export failed")
 		}
 		result[q.key] = raw
 	}
-	var findings json.RawMessage
-	if err := tx.QueryRowContext(ctx, `
-SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'node_id', node_id, 'status', status,
-    'vulnclass', vulnclass, 'name', name, 'severity', severity, 'asset_ids', asset_ids) ORDER BY id), '[]'::jsonb)
-FROM findings WHERE task_id=$1`, taskID).Scan(&findings); err != nil {
-		return nil, databaseFailure(err, "benchmark findings export failed")
-	}
-	result["findings"] = findings
 	row, err := readTaskScoreboardStats(ctx, tx, taskID)
 	if err != nil {
 		return nil, databaseFailure(err, "benchmark scoreboard export failed")
