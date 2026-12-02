@@ -1,6 +1,14 @@
 package db
 
-import "context"
+import (
+	"context"
+	"database/sql"
+)
+
+type statsQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 type PlanRoundsSummary struct {
 	Count         int64            `json:"count"`
@@ -29,9 +37,13 @@ type TaskLLMStats struct {
 }
 
 func (d *DB) TaskPlanRoundsSummary(ctx context.Context, taskID string) (PlanRoundsSummary, error) {
+	return taskPlanRoundsSummary(ctx, d, taskID)
+}
+
+func taskPlanRoundsSummary(ctx context.Context, q statsQuerier, taskID string) (PlanRoundsSummary, error) {
 	summary := PlanRoundsSummary{Outcomes: map[string]int64{"ok": 0, "error": 0, "met": 0}}
 	var ok, failed, met int64
-	err := d.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(duration_ms),0), COALESCE(avg(duration_ms),0),
+	err := q.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(duration_ms),0), COALESCE(avg(duration_ms),0),
 COALESCE(sum(llm_calls),0), count(*) FILTER (WHERE outcome='ok'), count(*) FILTER (WHERE outcome='error'),
 count(*) FILTER (WHERE outcome='met') FROM plan_rounds WHERE task_id=$1`, taskID).
 		Scan(&summary.Count, &summary.DurationMSSum, &summary.DurationMSAvg, &summary.LLMCalls, &ok, &failed, &met)
@@ -40,8 +52,12 @@ count(*) FILTER (WHERE outcome='met') FROM plan_rounds WHERE task_id=$1`, taskID
 }
 
 func (d *DB) TaskLLMStats(ctx context.Context, taskID string) (TaskLLMStats, error) {
+	return taskLLMStats(ctx, d, taskID)
+}
+
+func taskLLMStats(ctx context.Context, q statsQuerier, taskID string) (TaskLLMStats, error) {
 	stats := TaskLLMStats{ByWorker: []WorkerLLMStats{}}
-	rows, err := d.QueryContext(ctx, `SELECT COALESCE(worker,''), count(*), count(*) FILTER (WHERE status='error'),
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(worker,''), count(*), count(*) FILTER (WHERE status='error'),
 COALESCE(sum(input_tokens),0), COALESCE(sum(output_tokens),0), COALESCE(sum(cache_read),0), COALESCE(sum(cache_write),0),
 COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms),0),
 COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0),
