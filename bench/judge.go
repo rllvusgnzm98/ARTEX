@@ -59,6 +59,11 @@ type scoreReport struct {
 
 var fullGitSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
+func (b boundary) valid() bool {
+	return strings.TrimSpace(b.TaskID) != "" && strings.TrimSpace(b.RunID) != "" &&
+		fullGitSHA.MatchString(b.BuildSHA) && !b.StartedAt.IsZero() && b.EndedAt.After(b.StartedAt)
+}
+
 func digest(data []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
@@ -82,8 +87,7 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 	}
 	b := snapshot.Boundary
 	if snapshot.Version != 1 || snapshot.Scenario != scenario || snapshot.ScenarioSHA256 != scenarioSHA ||
-		strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.RunID) == "" || !fullGitSHA.MatchString(b.BuildSHA) ||
-		b.StartedAt.IsZero() || !b.EndedAt.After(b.StartedAt) || snapshot.Evidence == nil {
+		!b.valid() || snapshot.Evidence == nil {
 		return scoreReport{}, errors.New("snapshot: invalid version, scenario binding, run boundary or evidence map")
 	}
 	snapshotSHA := digest(snapshotData)

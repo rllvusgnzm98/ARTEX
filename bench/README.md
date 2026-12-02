@@ -1,6 +1,6 @@
 # Offline P0 benchmark review tools
 
-This directory supports planning and independent review of a **single** synthetic scenario. It does not start ARTEX, provision a database or target, collect live records, use API keys, or run scanners. The old host-network benchmark profile is replaced by a no-network judge profile. The executable ARTEX lifecycle/exporter and independent fixture sources are not implemented here: a plan always emits `runtime_executable: false`.
+This directory supports planning and independent review of a **single** synthetic scenario. It does not start ARTEX, provision a database or target, use model API keys, or run scanners. The old host-network profile is replaced by a no-network judge profile. The ARTEX task launcher and independent fixture sources are not implemented: a plan always emits `runtime_executable: false`.
 
 From the repository root:
 
@@ -13,6 +13,14 @@ docker compose -f docker-compose.bench.yml config --quiet
 ```
 
 The plan reads one of the eight declarative scenario files and lists that scenario's review labels. It neither invokes Docker nor feeds the expectations to an agent. The Compose profile packages only this CLI; it has no published ports, network, tool or model service, DB, Docker socket, or writable mounts. Image building can require registry and Go module access; config validation does not build or run the image.
+
+## Data projection and read-only export
+
+`go run ./bench fixture -scenario ID` prints local JSON records for any of the eight definitions. It omits `expected`, observation result enums, and withheld observations; the output is not a server and does not enforce release steps. The descriptions and directions still come from the same scenario authors and can explicitly describe discrepancies. Treat this projection as synthetic design data, not as an independent oracle or a blind evaluation input.
+
+`go run ./bench export -scenario ID -boundary boundary.json` writes a snapshot to stdout from an existing dedicated benchmark database. Set `BENCH_EXPORT_PG_DSN` through the environment to that database using read-only credentials. Do not use a shared or production database. The exporter rejects a database that does not contain exactly one matching undeleted task. It reads task status and database timestamps, persisted graph states and selected outcome fields, evidence references, edges, finding rows, and a scoreboard row in one repeatable-read, read-only transaction. It does not migrate, seed, or update anything. The caller supplies the run boundary in the format below. That metadata is not evidence of exactly one start and must be cross-checked by an independent reviewer.
+
+The exporter deliberately omits raw evidence text and full node payloads; a boolean text-presence hint does not certify a qualifying negative. A reviewer still needs independent source material, coverage, asset mappings, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
 
 ## Review contract
 

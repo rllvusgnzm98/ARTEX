@@ -26,19 +26,24 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge") {
-		return errors.New("usage: bench plan|judge -scenario ID [-snapshot PATH] [-review PATH]")
+	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture") {
+		return errors.New("usage: bench plan|judge|export|fixture -scenario ID")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	id := flags.String("scenario", "", "scenario ID")
 	fixtures := flags.String("scenarios", "benchmark/scenarios/testdata", "scenario directory")
 	snapshotPath := flags.String("snapshot", "", "frozen evidence JSON (judge only)")
 	reviewPath := flags.String("review", "", "separately authored review JSON (judge only)")
+	boundaryPath := flags.String("boundary", "", "externally recorded run boundary JSON (export only)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || !scenarioIDPattern.MatchString(*id) {
 		return errors.New("one valid -scenario ID is required; no positional arguments")
+	}
+	if (args[0] != "judge" && (*snapshotPath != "" || *reviewPath != "")) ||
+		(args[0] != "export" && *boundaryPath != "") {
+		return errors.New("artifact flag is not valid for this command")
 	}
 	definition, err := readInput(filepath.Join(*fixtures, *id+".json"))
 	if err != nil {
@@ -56,10 +61,12 @@ func run(args []string, out io.Writer) error {
 	}
 	encoder := json.NewEncoder(out)
 	encoder.SetIndent("", "  ")
-	if args[0] == "plan" {
-		if *snapshotPath != "" || *reviewPath != "" {
-			return errors.New("plan does not accept snapshot or review inputs")
-		}
+	switch args[0] {
+	case "export":
+		return exportSnapshot(*id, digest(definition), *boundaryPath, encoder)
+	case "fixture":
+		return scenarios.WriteFixture(bytes.NewReader(definition), encoder)
+	case "plan":
 		return encoder.Encode(struct {
 			Scenario          string   `json:"scenario"`
 			ScenarioSHA256    string   `json:"scenario_sha256"`

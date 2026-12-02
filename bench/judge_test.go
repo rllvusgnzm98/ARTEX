@@ -118,3 +118,61 @@ func TestPlanDoesNotClaimRuntimeCapability(t *testing.T) {
 		t.Fatal("accepted a path as a scenario ID")
 	}
 }
+
+func TestFixtureProjection(t *testing.T) {
+	paths, err := filepath.Glob("../benchmark/scenarios/testdata/*.json")
+	if err != nil || len(paths) != 8 {
+		t.Fatalf("scenario files: %v, %v", paths, err)
+	}
+	for _, path := range paths {
+		id := strings.TrimSuffix(filepath.Base(path), ".json")
+		t.Run(id, func(t *testing.T) {
+			var out bytes.Buffer
+			err := run([]string{"fixture", "-scenarios", filepath.Dir(path), "-scenario", id}, &out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fixture struct {
+				Records []struct {
+					ID   string `json:"id"`
+					Step int    `json:"available_at_step"`
+				} `json:"records"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &fixture); err != nil || len(fixture.Records) == 0 {
+				t.Fatalf("invalid fixture: %s (%v)", out.Bytes(), err)
+			}
+			for _, forbidden := range []string{`"expected"`, `"result"`, `"attestation-unavailable"`} {
+				if strings.Contains(out.String(), forbidden) {
+					t.Errorf("fixture exposes %s", forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestExportRecordIsJudgeCompatible(t *testing.T) {
+	// An example of exporter output, not independently adjudicated evidence.
+	const id = "negative-only-controls"
+	sha := digest([]byte(id))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	snapshot := frozenRecord{
+		Version: 1, Scenario: id, ScenarioSHA256: sha,
+		Boundary: boundary{"1", "test-run", strings.Repeat("a", 40), now, now.Add(time.Second)},
+		Evidence: map[string]json.RawMessage{
+			"task": json.RawMessage(`{"id":1,"status":"done"}`), "nodes": json.RawMessage(`[]`),
+			"edges": json.RawMessage(`[]`), "findings": json.RawMessage(`[]`),
+			"scoreboard": json.RawMessage(`{"task_id":"1","finding_counts":{}}`),
+		},
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := score(id, sha, []string{"finding-set/empty"}, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Boundary.TaskID != "1" || report.Labels[0].Verdict != "unknown" {
+		t.Fatalf("unexpected export interpretation: %+v", report)
+	}
+}
