@@ -108,7 +108,7 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 	addIntent(other.Store, "stats fixture", "open", target, secondTarget)
 	first := addIntent(task.Store, " Stats\tFixture ", "open", target, secondTarget)
 	addIntent(task.Store, "stats fixture", "open", secondTarget, target)
-	if _, err := task.Store.AddFactCtx(t.Context(), map[string]any{"category": "negative_result"}, "worker", nil, first); err != nil {
+	if _, err := task.Store.AddFactCtx(t.Context(), map[string]any{"category": "negative_result", "evidence": "observed negative"}, "worker", []int64{target, secondTarget}, first); err != nil {
 		t.Fatal(err)
 	}
 	addIntent(task.Store, "STATS fixture", "stopped", target, secondTarget)
