@@ -68,6 +68,7 @@ FROM budget_exits GROUP BY 2, 3`, s.expID)
 }
 
 type DirectionRepeatStats struct {
+	Eligible        int `json:"eligible"`
 	Total           int `json:"total"`
 	AfterNegative   int `json:"after_negative"`
 	NoPriorNegative int `json:"no_prior_negative"`
@@ -75,6 +76,7 @@ type DirectionRepeatStats struct {
 
 // IntentDirectionRepeats matches local intents by case/whitespace-normalized
 // summary and the dispatch asset IDs in the payload, not mutable graph anchors.
+// A non-empty normalized summary is required; the asset set may be empty.
 // A repeat is negative only if an earlier matching
 // intent yielded a confirmed negative_result fact before it, ordered by node ID.
 func (s *ExplorationStore) IntentDirectionRepeats(ctx context.Context) (DirectionRepeatStats, error) {
@@ -95,8 +97,8 @@ WITH directions AS (
 	FROM directions WHERE summary <> ''
 	WINDOW prior AS (PARTITION BY summary, targets ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
 )
-SELECT count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
-FROM repeats`, s.expID).Scan(&stats.Total, &stats.AfterNegative)
+SELECT count(*), count(*) FILTER (WHERE prior_count > 0), count(*) FILTER (WHERE prior_negative < id)
+FROM repeats`, s.expID).Scan(&stats.Eligible, &stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }
@@ -142,8 +144,9 @@ WITH directions AS (
 	FROM evidence
 	WINDOW prior AS (PARTITION BY targets, chain_tags, route_key, route_layer ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
 )
-SELECT count(*), count(*) FILTER (WHERE prior_negative < id)
-FROM repeats WHERE target_facing AND prior_count > 0`, s.expID, whitespace).Scan(&stats.Total, &stats.AfterNegative)
+SELECT count(*), count(*) FILTER (WHERE prior_count > 0),
+       count(*) FILTER (WHERE prior_count > 0 AND prior_negative < id)
+FROM repeats WHERE target_facing`, s.expID, whitespace).Scan(&stats.Eligible, &stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }
