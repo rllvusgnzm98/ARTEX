@@ -327,7 +327,7 @@ WHERE id=$2 AND exploration_id=$3`, state, id, s.expID, terminal)
 	return err
 }
 
-// UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
+// UpdateGoalPayload edits a goal node's payload text and optional vulnclass;
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
@@ -336,7 +336,8 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=(payload - 'vulnclass') || $1::jsonb
+WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
 	}
