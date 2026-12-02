@@ -188,9 +188,11 @@ func TestJudgeRejectsMismatchedEvidenceTaskIDs(t *testing.T) {
 		{name: "missing records"},
 		{name: "missing fields", task: `{}`, scoreboard: `{}`},
 		{name: "matching IDs", task: `{"id":9007199254740993}`, scoreboard: `{"task_id":"9007199254740993"}`},
+		{name: "matching DTO task ID", task: `{"id":"9007199254740993"}`},
 		{name: "wrong task", task: `{"id":9007199254740992}`, scoreboard: `{"task_id":"9007199254740993"}`, wantError: "evidence.task.id"},
+		{name: "wrong string task ID", task: `{"id":"9007199254740992"}`, wantError: "evidence.task.id"},
 		{name: "wrong scoreboard", task: `{"id":9007199254740993}`, scoreboard: `{"task_id":"9007199254740992"}`, wantError: "evidence.scoreboard.task_id"},
-		{name: "malformed task ID", task: `{"id":"9007199254740993"}`, wantError: "evidence.task.id"},
+		{name: "malformed task ID", task: `{"id":"garbage"}`, wantError: "evidence.task.id"},
 		{name: "malformed scoreboard ID", scoreboard: `{"task_id":9007199254740993}`, wantError: "evidence.scoreboard.task_id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

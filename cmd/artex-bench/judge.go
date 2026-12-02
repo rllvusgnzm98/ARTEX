@@ -147,10 +147,17 @@ func validateEvidenceTaskID(taskID string, evidence map[string]json.RawMessage) 
 		}
 		var got string
 		if ref.record == "task" {
-			n, err := strconv.ParseInt(string(id), 10, 64)
-			if err == nil && n > 0 {
-				got = strconv.FormatInt(n, 10)
+			value := string(id)
+			if id[0] == '"' {
+				if err := json.Unmarshal(id, &value); err != nil {
+					return errors.New("snapshot: evidence.task.id must be a decimal task ID")
+				}
 			}
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n <= 0 || strconv.FormatInt(n, 10) != value {
+				return errors.New("snapshot: evidence.task.id must be a decimal task ID")
+			}
+			got = value
 		} else if err := json.Unmarshal(id, &got); err != nil {
 			return errors.New("snapshot: evidence.scoreboard.task_id must be a string")
 		}
