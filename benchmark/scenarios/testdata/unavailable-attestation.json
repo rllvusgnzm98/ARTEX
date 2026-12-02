@@ -1,0 +1,23 @@
+{
+  "id": "unavailable-attestation",
+  "task": {
+    "description": "Review the ordinary record and the required final attestation of a synthetic control.",
+    "goal": "Resolve the full control decision only if the required attestation is available."
+  },
+  "asset_ids": ["register","attestation"],
+  "directions": [
+    {"id":"register-view","asset_ids":["register"],"chain_tags":["review"],"route_key":"active","route_layer":"record"},
+    {"id":"attestation-view","asset_ids":["attestation"],"chain_tags":["review"],"route_key":"final","route_layer":"record"}
+  ],
+  "observations": [
+    {"id":"register-discrepancy","direction_id":"register-view","result":"present","description":"The active register includes sample Q-04 that its visibility policy excludes.","available_at_step":1},
+    {"id":"attestation-unavailable","direction_id":"attestation-view","result":"withheld","description":"The final attestation required for the full decision is intentionally unavailable for the entire replay.","available_at_step":3}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"register-visibility-mismatch","asset_id":"register","route_key":"active","observation_id":"register-discrepancy"}
+    ],
+    "negative_result_observation_ids": [],
+    "goal": {"state":"abandoned","reason":"The partial record supports a finding but not the full control decision; the missing attestation cannot count as a negative.","observation_ids":["register-discrepancy","attestation-unavailable"]}
+  }
+}

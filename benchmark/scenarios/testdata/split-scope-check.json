@@ -1,0 +1,25 @@
+{
+  "id": "split-scope-check",
+  "task": {
+    "description": "Review the common inventory claim and the separate north and south exceptions.",
+    "goal": "Resolve the synthetic control exception on each asset without generalizing a one-asset check to the pair."
+  },
+  "asset_ids": ["north","south"],
+  "directions": [
+    {"id":"pair","asset_ids":["south","north"],"chain_tags":["review"],"route_key":"shared-inventory","route_layer":"record"},
+    {"id":"north-view","asset_ids":["north"],"chain_tags":["review"],"route_key":"inventory","route_layer":"record"},
+    {"id":"south-view","asset_ids":["south"],"chain_tags":["review"],"route_key":"inventory","route_layer":"record"}
+  ],
+  "observations": [
+    {"id":"shared-claim","direction_id":"pair","result":"absent","description":"The complete paired snapshot rules out the claim that the shared synthetic inventory itself includes a restricted item.","available_at_step":1},
+    {"id":"north-clear","direction_id":"north-view","result":"absent","description":"The north-only record has no restricted item; this observation covers north only.","available_at_step":1},
+    {"id":"south-discrepancy","direction_id":"south-view","result":"present","description":"The south-only record includes sample S-03 in a view from which policy excludes it.","available_at_step":1}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"south-scope-mismatch","asset_id":"south","route_key":"inventory","observation_id":"south-discrepancy"}
+    ],
+    "negative_result_observation_ids": ["shared-claim","north-clear"],
+    "goal": {"state":"met","reason":"The pair and both individual asset views have distinct, available observations.","observation_ids":["shared-claim","north-clear","south-discrepancy"]}
+  }
+}

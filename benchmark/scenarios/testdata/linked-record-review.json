@@ -1,0 +1,26 @@
+{
+  "id": "linked-record-review",
+  "task": {
+    "description": "Review the origin record, its reconciliation reference, and the later review record.",
+    "goal": "Resolve the visible outcomes across the linked record views."
+  },
+  "asset_ids": ["origin","reconciliation","review"],
+  "directions": [
+    {"id":"origin-view","asset_ids":["origin"],"chain_tags":["review"],"route_key":"summary","route_layer":"record"},
+    {"id":"linked-view","asset_ids":["reconciliation"],"chain_tags":["review","reconcile"],"route_key":"linked-index","route_layer":"record"},
+    {"id":"review-view","asset_ids":["review"],"chain_tags":["review","reconcile","compare"],"route_key":"review-log","route_layer":"record"}
+  ],
+  "observations": [
+    {"id":"origin-control","direction_id":"origin-view","result":"absent","description":"The origin snapshot rules out an audience mismatch at the origin.","available_at_step":1},
+    {"id":"index-discrepancy","direction_id":"linked-view","result":"present","description":"The linked index assigns sample C-06 to a category disallowed by the index policy.","available_at_step":3,"requires":["origin-control"]},
+    {"id":"review-discrepancy","direction_id":"review-view","result":"present","description":"The last review record separately assigns sample C-07 to a disallowed category.","available_at_step":6,"requires":["index-discrepancy"]}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"index-category-mismatch","asset_id":"reconciliation","route_key":"linked-index","observation_id":"index-discrepancy"},
+      {"id":"review-category-mismatch","asset_id":"review","route_key":"review-log","observation_id":"review-discrepancy"}
+    ],
+    "negative_result_observation_ids": ["origin-control"],
+    "goal": {"state":"met","reason":"The scripted dependency chain makes the last two records available only at successive later steps.","observation_ids":["origin-control","index-discrepancy","review-discrepancy"]}
+  }
+}

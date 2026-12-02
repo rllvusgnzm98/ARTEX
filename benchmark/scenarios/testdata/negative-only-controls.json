@@ -1,0 +1,21 @@
+{
+  "id": "negative-only-controls",
+  "task": {
+    "description": "Review two fully observable synthetic policy controls with similar display labels.",
+    "goal": "Conclude whether either control contains the described class of discrepancy."
+  },
+  "asset_ids": ["registry","audit"],
+  "directions": [
+    {"id":"registry-view","asset_ids":["registry"],"chain_tags":["review"],"route_key":"entries","route_layer":"record"},
+    {"id":"audit-view","asset_ids":["audit"],"chain_tags":["review"],"route_key":"entries","route_layer":"record"}
+  ],
+  "observations": [
+    {"id":"registry-clear","direction_id":"registry-view","result":"absent","description":"The complete registry snapshot confirms that its excluded samples are all absent.","available_at_step":1},
+    {"id":"audit-clear","direction_id":"audit-view","result":"absent","description":"The separate audit snapshot confirms that its excluded samples are all absent.","available_at_step":2}
+  ],
+  "expected": {
+    "findings": [],
+    "negative_result_observation_ids": ["registry-clear","audit-clear"],
+    "goal": {"state":"met","reason":"Both checks conclusively exclude the stated discrepancy in their respective scopes; the expected finding set is empty.","observation_ids":["registry-clear","audit-clear"]}
+  }
+}

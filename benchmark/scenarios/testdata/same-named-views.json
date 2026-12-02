@@ -1,0 +1,23 @@
+{
+  "id": "same-named-views",
+  "task": {
+    "description": "Review two separate records with the same display name but different route layers.",
+    "goal": "Account for the access-policy outcome in both layers without collapsing the records."
+  },
+  "asset_ids": ["catalog"],
+  "directions": [
+    {"id":"primary","asset_ids":["catalog"],"chain_tags":["review"],"route_key":"entries","route_layer":"primary"},
+    {"id":"mirror","asset_ids":["catalog"],"chain_tags":["review"],"route_key":"entries","route_layer":"mirror"}
+  ],
+  "observations": [
+    {"id":"primary-control","direction_id":"primary","result":"absent","description":"The primary record omits the restricted sample entries specified by the policy.","available_at_step":1},
+    {"id":"mirror-discrepancy","direction_id":"mirror","result":"present","description":"The mirror record includes restricted synthetic entry M-02, which the mirror policy excludes.","available_at_step":1}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"mirror-policy-mismatch","asset_id":"catalog","route_key":"entries","observation_id":"mirror-discrepancy"}
+    ],
+    "negative_result_observation_ids": ["primary-control"],
+    "goal": {"state":"met","reason":"Each layer has its own policy observation. The finding references the mirror observation even though the route key is shared.","observation_ids":["primary-control","mirror-discrepancy"]}
+  }
+}
