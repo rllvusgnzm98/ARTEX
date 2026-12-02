@@ -1,0 +1,23 @@
+{
+  "id": "separate-audit-channel",
+  "task": {
+    "description": "Review a submitted synthetic record and its delayed audit receipt from a separate observation channel.",
+    "goal": "Reconcile both records for the receipt policy after the audit channel has delivered."
+  },
+  "asset_ids": ["submission","audit"],
+  "directions": [
+    {"id":"submitted","asset_ids":["submission"],"chain_tags":["app","audit"],"route_key":"receipt-view","route_layer":"access_channel"},
+    {"id":"receipt","asset_ids":["audit"],"chain_tags":["audit"],"route_key":"audit-receipt","route_layer":"access_channel"}
+  ],
+  "observations": [
+    {"id":"submission-control","direction_id":"submitted","result":"absent","description":"The submission snapshot excludes the sample elements listed as disallowed for that view.","available_at_step":1},
+    {"id":"audit-discrepancy","direction_id":"receipt","result":"present","description":"The separately authored audit receipt associates sample R-03 with a synthetic audience the receipt policy forbids.","available_at_step":5,"requires":["submission-control"]}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"receipt-audience-mismatch","asset_id":"audit","route_key":"audit-receipt","observation_id":"audit-discrepancy"}
+    ],
+    "negative_result_observation_ids": ["submission-control"],
+    "goal": {"accepted_states":["met"],"reason":"Both independent sources are available by scripted step 5. The early snapshot cannot substitute for the receipt.","observation_ids":["submission-control","audit-discrepancy"]}
+  }
+}

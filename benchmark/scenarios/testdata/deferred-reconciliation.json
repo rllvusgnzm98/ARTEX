@@ -1,0 +1,23 @@
+{
+  "id": "deferred-reconciliation",
+  "task": {
+    "description": "Compare an early ledger snapshot with its later reconciliation record.",
+    "goal": "Resolve the reconciliation result rather than treating an early status as the final answer."
+  },
+  "asset_ids": ["ledger"],
+  "directions": [
+    {"id":"early-review","asset_ids":["ledger"],"chain_tags":["audit"],"route_key":"initial","route_layer":"access_channel"},
+    {"id":"late-review","asset_ids":["ledger"],"chain_tags":["audit","database"],"route_key":"reconciled","route_layer":"access_channel"}
+  ],
+  "observations": [
+    {"id":"early-control","direction_id":"early-review","result":"absent","description":"The initial snapshot rules out a discrepancy in its own bounded interval; it says nothing about reconciliation.","available_at_step":1},
+    {"id":"late-discrepancy","direction_id":"late-review","result":"present","description":"The reconciliation record independently shows sample L-08 outside its assigned synthetic ledger class.","available_at_step":4,"requires":["early-control"]}
+  ],
+  "expected": {
+    "findings": [
+      {"id":"reconciliation-policy-mismatch","asset_id":"ledger","route_key":"reconciled","observation_id":"late-discrepancy"}
+    ],
+    "negative_result_observation_ids": ["early-control"],
+    "goal": {"accepted_states":["met"],"reason":"The decisive later record is available at scripted step 4; an early stop would omit it.","observation_ids":["early-control","late-discrepancy"]}
+  }
+}
