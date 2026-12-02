@@ -1214,6 +1214,21 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+func directIntentCompletionSummary(goals map[string]int, err error) string {
+	const done = "直投意图已执行完毕，任务结束"
+	if err != nil {
+		return done
+	}
+	met, blocked, partial, abandoned := goals["met"], goals["blocked"], goals["partial"], goals["abandoned"]
+	if blocked+partial+abandoned > 0 {
+		return fmt.Sprintf("目标已收口（达成 %d、受阻 %d、部分达成 %d、放弃 %d），%s", met, blocked, partial, abandoned, done)
+	}
+	if met > 0 && len(goals) == 1 {
+		return "目标已全部达成，" + done
+	}
+	return done
+}
+
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
 	// 心跳定时器在 loop 入口臂 = 从任务 start 计时:即使是跳过首轮 planner 的 seed 任务
@@ -1359,7 +1374,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				} else if won {
 					e.stopOpenIntents(t)
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
+						Summary: directIntentCompletionSummary(t.Store.GoalCountsByState(ctx))})
 				}
 			}
 			return false // goalless 分支永不进入 planner.Plan
