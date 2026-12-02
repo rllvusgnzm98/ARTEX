@@ -49,8 +49,20 @@ func (d *DB) LatestPlanRound(ctx context.Context, taskID string) (int64, error) 
 }
 
 func (s *ExplorationStore) IntentCountsByState(ctx context.Context) (map[string]int, error) {
+	return s.nodeCountsByState(ctx, KindIntent)
+}
+
+func (s *ExplorationStore) FindingCountsByState(ctx context.Context) (map[string]int, error) {
+	return s.nodeCountsByState(ctx, KindFinding)
+}
+
+func (s *ExplorationStore) GoalCountsByState(ctx context.Context) (map[string]int, error) {
+	return s.nodeCountsByState(ctx, KindGoal)
+}
+
+func (s *ExplorationStore) nodeCountsByState(ctx context.Context, kind string) (map[string]int, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT state, count(*) FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' GROUP BY state`, s.expID)
+WHERE exploration_id=$1 AND kind=$2 GROUP BY state`, s.expID, kind)
 	if err != nil {
 		return nil, err
 	}
