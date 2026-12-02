@@ -2,7 +2,9 @@
 
 These eight declarative scenarios describe isolated, fictional control failures and negative controls using synthetic sample records. Each scenario describes one task for one future run. Nothing here launches a target, performs network actions, or changes agent behavior.
 
-The expected outcomes are **proposed ground truth**: true by construction in the design, pending independent validation. The described inputs and observations define each outcome before any agent runs. The validator checks that the labels agree structurally with those observations; it cannot establish that a future fixture or run actually supplies them. A reviewer must check that independently before these labels are used to measure recall. Designing the scenarios does not pass the P0 execution or recall gate.
+The expected outcomes are **proposed ground truth**: true by construction in the design, pending independent validation. The described inputs and observations define each outcome before any agent runs. The validator checks structural consistency; it cannot establish that a future fixture or run actually supplies those observations.
+
+These isolated synthetic scenarios become the default P0 cohort only after their labels have been independently validated and each scenario has been executed as a separate task with exactly one run. Definitions and consistency checks alone do not pass the gate. Synthetic results can measure recall on this cohort, not real-world recall.
 
 ## Format
 
