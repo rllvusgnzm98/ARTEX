@@ -46,6 +46,13 @@ func newRatio(numerator, denominator int64) ratio {
 	return r
 }
 
+func ratioWithKnownNumerator(numerator, denominator int64, known bool) ratio {
+	if !known {
+		return ratio{Denominator: denominator}
+	}
+	return newRatio(numerator, denominator)
+}
+
 func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 	card := scorecard{SchemaVersion: 1, FindingsBasis: findingsBasis, Tasks: make([]taskScore, 0, len(stats))}
 	for _, task := range stats {
@@ -70,22 +77,19 @@ func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 			attributedTokens += int64(intent.TotalTokens())
 			attributedCalls += int64(intent.Calls)
 		}
-		findingsPerToken := ratio{Denominator: tokens}
-		if task.FindingCounts != nil {
-			findingsPerToken = newRatio(findings, tokens)
-		}
 		exits := task.RunBudget.ByExit
 		timeouts := int64(exits["run_budget"]) + int64(exits["call_timeout"]) + int64(exits["timeout"])
+		budgetExits := int64(task.RunBudget.Total)
 		repeats := task.DirectionRepeatsStructured
 		card.Tasks = append(card.Tasks, taskScore{
 			TaskScoreboardStats:         task,
-			FindingsPerMeteredToken:     findingsPerToken,
+			FindingsPerMeteredToken:     ratioWithKnownNumerator(findings, tokens, task.FindingCounts != nil),
 			StructuredRepeatRate:        newRatio(int64(repeats.Total), int64(repeats.Eligible)),
 			AfterNegativeRepeatShare:    newRatio(int64(repeats.AfterNegative), int64(repeats.Total)),
-			BudgetTimeoutShare:          newRatio(timeouts, int64(task.RunBudget.Total)),
-			UnknownBudgetExitShare:      newRatio(int64(exits["unknown"]), int64(task.RunBudget.Total)),
-			IntentTokenAttributionShare: newRatio(attributedTokens, tokens),
-			IntentCallAttributionShare:  newRatio(attributedCalls, calls),
+			BudgetTimeoutShare:          ratioWithKnownNumerator(timeouts, budgetExits, exits != nil),
+			UnknownBudgetExitShare:      ratioWithKnownNumerator(int64(exits["unknown"]), budgetExits, exits != nil),
+			IntentTokenAttributionShare: ratioWithKnownNumerator(attributedTokens, tokens, task.CostByIntent != nil),
+			IntentCallAttributionShare:  ratioWithKnownNumerator(attributedCalls, calls, task.CostByIntent != nil),
 		})
 	}
 	return card

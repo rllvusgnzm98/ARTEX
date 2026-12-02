@@ -78,6 +78,61 @@ func TestRunFromJSONMissingCounts(t *testing.T) {
 	}
 }
 
+func TestRunFromJSONMissingAttributionAndBudgetExitBuckets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aggregates.jsonl")
+	rows := `{"task_id":"42","cost_by_lane":[{"calls":4,"input_tokens":100}],"run_budget":{"total":2}}
+{"task_id":"43","cost_by_lane":[{"calls":4,"input_tokens":100}],"cost_by_intent":[],"run_budget":{"total":2,"by_exit":{}}}
+`
+	if err := os.WriteFile(path, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"-from-json", path}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d, stderr: %s", code, &stderr)
+	}
+	var card scorecard
+	if err := json.Unmarshal(stdout.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if len(card.Tasks) != 2 {
+		t.Fatalf("got %d tasks, want 2", len(card.Tasks))
+	}
+	missing, empty := card.Tasks[0], card.Tasks[1]
+	for _, tc := range []struct {
+		label          string
+		missing, empty ratio
+		denominator    int64
+	}{
+		{"Intent token attribution share", missing.IntentTokenAttributionShare, empty.IntentTokenAttributionShare, 100},
+		{"Intent call attribution share", missing.IntentCallAttributionShare, empty.IntentCallAttributionShare, 4},
+		{"Budget timeout share", missing.BudgetTimeoutShare, empty.BudgetTimeoutShare, 2},
+		{"Unknown budget exit share", missing.UnknownBudgetExitShare, empty.UnknownBudgetExitShare, 2},
+	} {
+		if tc.missing != (ratio{Denominator: tc.denominator}) {
+			t.Errorf("%s: missing data should be unavailable: %+v", tc.label, tc.missing)
+		}
+		if r := tc.empty; r.Numerator != 0 || r.Denominator != tc.denominator || r.Value == nil || *r.Value != 0 {
+			t.Errorf("%s: present empty data should be zero: %+v", tc.label, r)
+		}
+	}
+	stdout.Reset()
+	if code := run(t.Context(), []string{"-format", "md", "-from-json", path}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d, stderr: %s", code, &stderr)
+	}
+	for _, row := range []string{
+		"| Intent token attribution share | 0 | 100 | ",
+		"| Intent call attribution share | 0 | 4 | ",
+		"| Budget timeout share | 0 | 2 | ",
+		"| Unknown budget exit share | 0 | 2 | ",
+	} {
+		for _, value := range []string{"n/a", "0"} {
+			if want := row + value + " |"; !strings.Contains(stdout.String(), want) {
+				t.Errorf("Markdown missing row %q", want)
+			}
+		}
+	}
+}
+
 func scoreboardFixture() db.TaskScoreboardStats {
 	return db.TaskScoreboardStats{
 		TaskID:                     "42",
