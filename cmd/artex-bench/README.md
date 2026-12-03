@@ -31,3 +31,43 @@ The export includes the asset catalog, task scope and its provenance, member ass
 - **Output:** one verdict for every expected label (27 across the cohort). Without independent adjudication, a label is unknown even if the snapshot contains agent claims or an empty result collection. An empty-set pass needs positive coverage evidence; neither silence nor a missing export suffices. Goal evaluation requires persisted disposition and sufficient evidence; task completion wording is not evidence.
 
 The CLI checks completeness of label enumeration, boundary shape, exact artifact binding, valid verdicts and references. It does **not** establish substantive correctness. The judge tests use hand-made records solely to exercise this protocol, not as fixture truth or run results. Synthetic results cannot establish real-world recall.
+
+### Reviewing the eight returns
+
+Use the approved, pinned scenario definitions. In each returned scenario directory, verify `SHA256SUMS` and the transfer source before reading the artifacts. Independently verify scope, one task/one start per scenario, build/model versions, run boundaries, isolation, budget and coverage against the operator's redacted receipts. Record a scope or budget violation as a run-level failure; an unverifiable or missing receipt cannot establish a pass. The CLI does not verify these facts or authenticate the operator.
+
+Create `review.json` independently beside each `snapshot.json`. This example generates an all-unknown template; write it once, then fill it in with independently justified decisions:
+
+```sh
+set -eu
+scenario=paired-inventories
+dir="$RETURNS/$scenario"
+(cd "$dir" && sha256sum -c SHA256SUMS)
+plan=$(go run ./cmd/artex-bench plan -scenario "$scenario")
+snapshot_sha=$(sha256sum "$dir/snapshot.json")
+(set -C; jq --arg reviewer "$REVIEWER" --arg snapshot_sha "${snapshot_sha%% *}" '
+  {version:1, scenario_sha256:.scenario_sha256, snapshot_sha256:$snapshot_sha,
+   reviewer:$reviewer, decisions:(.review_labels | map({key:.,value:{
+     verdict:"unknown",reason:"Not independently adjudicated."}}) | from_entries)}
+' <<EOF > "$dir/review.json"
+$plan
+EOF
+)
+```
+
+Use the scenario's `expected` items and its independently frozen reference, not the task's self-assessment:
+
+| Label | What the reviewer needs |
+|---|---|
+| `finding/*` | Match the persisted, non-invalidated finding to the reference record, scoped asset and route; include the relevant row IDs and independent reference in the reason. |
+| `negative/*` | Require a persisted qualifying negative linked to the exact direction and scope, with independent positive evidence of coverage. A missing record, failed access or unavailable attestation is not a qualifying negative. |
+| `goal/disposition` | Check the persisted goal state against the scenario's accepted states and corroborate the evidence for closure. `done` is not `met`; unavailable attestation accepts `blocked` or `partial`, not unsupported success. |
+| `finding-set/empty`, `negative-set/empty` | Require independently documented complete coverage and no unexpected item in the applicable set. An empty array alone is not proof. |
+
+Use `pass` for demonstrated matches, `fail` for demonstrated contradictions, and `unknown` for unresolved evidence. For pass/fail, `evidence_refs` names snapshot sections (for example `["nodes","objective_evidence"]`); use the reason to identify exact rows and checksum-bound independent references. Never edit the original snapshot to add a review. Missing adjudication or a missing snapshot remains unknown.
+
+```sh
+go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
+```
+
+The command validates original snapshot/review pairs; it does not consume precomputed judge verdicts. It reports every label, counts, and `label_gate`: fail if any label fails, unknown if none fail and any remain unknown, or pass if all 27 pass. A malformed artifact or stale review rejects the report instead of being counted as unknown. This is a conservative **label** summary, not automatic authorization or certification of isolation, one-task/one-run, benchmark budgets, or independent provenance. Overall acceptance requires both a passing label summary and an independent run-level compliance sign-off.
