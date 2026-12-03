@@ -26,8 +26,11 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture") {
-		return errors.New("usage: artex-bench plan|judge|export|fixture -scenario ID")
+	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture" && args[0] != "gate") {
+		return errors.New("usage: artex-bench plan|judge|export|fixture -scenario ID, or gate -returns DIR")
+	}
+	if args[0] == "gate" {
+		return runGate(args[1:], out)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	id := flags.String("scenario", "", "scenario ID")
@@ -45,19 +48,9 @@ func run(args []string, out io.Writer) error {
 		(args[0] != "export" && *boundaryPath != "") {
 		return errors.New("artifact flag is not valid for this command")
 	}
-	definition, err := readInput(filepath.Join(*fixtures, *id+".json"))
+	definition, labels, err := loadScenario(*fixtures, *id)
 	if err != nil {
 		return err
-	}
-	var header struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(definition, &header); err != nil || header.ID != *id {
-		return errors.New("scenario file does not declare the requested ID")
-	}
-	labels, err := scenarios.ReviewLabels(bytes.NewReader(definition))
-	if err != nil {
-		return fmt.Errorf("read review labels: %w", err)
 	}
 	encoder := json.NewEncoder(out)
 	encoder.SetIndent("", "  ")
@@ -98,6 +91,24 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	return encoder.Encode(report)
+}
+
+func loadScenario(dir, id string) ([]byte, []string, error) {
+	definition, err := readInput(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return nil, nil, err
+	}
+	var header struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(definition, &header); err != nil || header.ID != id {
+		return nil, nil, errors.New("scenario file does not declare the requested ID")
+	}
+	labels, err := scenarios.ReviewLabels(bytes.NewReader(definition))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read review labels: %w", err)
+	}
+	return definition, labels, nil
 }
 
 func readInput(path string) ([]byte, error) {
