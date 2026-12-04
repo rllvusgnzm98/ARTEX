@@ -164,7 +164,7 @@ func TestExportRecordIsJudgeCompatible(t *testing.T) {
 			"scoreboard": json.RawMessage(`{
 				"task_id":"1", "finding_counts":{"confirmed":99}, "plan_rounds":{"count":4},
 				"process_yield_inputs":{"credential_counts":{"total":2,"verified":1,"by_type":{"password":2}},
-				"assets_touched_confirmed":1,"resolved_findings":1,"negative_directions":{"raw":2,"unique":1}},
+				"assets_touched_confirmed":1,"triaged_findings":1,"negative_directions":{"raw":2,"unique":1}},
 				"run_budget":{"total":4,"by_exit":{"call_timeout":1,"timeout":1,"max_turns":2}}
 			}`),
 		},

@@ -88,9 +88,10 @@ not affect the label gate, rewards, early stopping, or agent decisions.
   on the same host do not inflate the count. IP keys co-anchored with a counted
   hostname or shared by multiple hostname peers are not counted separately.
   Standalone IPs count; the metric does not expand through graph hubs.
-- **V** counts `findings.status = 'resolved'` and excludes dismissed nodes.
-  Do not resolve findings based on agent self-confirmation: without independent
-  triage V is deliberately zero, leaving C and A to carry the signal.
+- **V** counts human-triaged true positives: `findings.status` must be
+  `confirmed`, `resolved`, `fixed`, or `risk_accepted`; dismissed exploration
+  nodes are excluded. Agent self-confirmation does not count. Re-export snapshots
+  made with the previous resolved-only counter to obtain the new triaged count.
 - **R** is the recorded planner-round count. **Rneg_raw** counts confirmed
   qualifying negative fact writebacks with a `yields` edge and matching asset anchors.
   **Rneg_unique** deduplicates by declared asset set, ordered chain tags, trimmed
@@ -110,5 +111,6 @@ Only `call_timeout` and `gateway_waf_blocked` are model-side; only `run_budget` 
 `max_turns` are path-side. Other exits, including generic timeouts and unlabeled
 distill/compaction stalls, are unclassified. These shares are context, not a
 correction to the raw planner-round denominator or proof of path falsification.
-The 1613-like and 1616-like fixture test checks ordering only; it is not a
-measurement of those runs. Real progress values require their frozen inputs.
+The 1613-like, 1616-like and 253-like tests use synthetic PostgreSQL fixtures
+to check ordering and the zero-negative case. They do not measure those runs;
+real progress values require their frozen inputs.

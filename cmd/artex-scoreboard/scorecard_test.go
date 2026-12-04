@@ -150,7 +150,7 @@ func scoreboardFixture() db.TaskScoreboardStats {
 		CostByIntent:               []db.IntentCost{{IntentID: 9, Calls: 3, InputTokens: 25, LastCallAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
 		ProcessYieldInputs: &db.ProcessYieldInputs{
 			CredentialCounts:       db.CredentialCounts{ByType: map[string]int{"password": 2}, Total: 2, Verified: 1},
-			AssetsTouchedConfirmed: 1, ResolvedFindings: 1,
+			AssetsTouchedConfirmed: 1, TriagedFindings: 1,
 			NegativeDirections: db.NegativeDirectionCounts{Raw: 2, Unique: 1},
 		},
 	}

@@ -122,7 +122,7 @@ Metered tokens are input + output + cache read + cache write, not currency. Stru
       "verified": 1
     },
     "assets_touched_confirmed": 1,
-    "resolved_findings": 1,
+    "triaged_findings": 1,
     "negative_directions": {
       "raw": 2,
       "unique": 1

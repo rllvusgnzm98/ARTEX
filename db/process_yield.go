@@ -17,10 +17,12 @@ type NegativeDirectionCounts struct {
 }
 
 type ProcessYieldInputs struct {
-	CredentialCounts       CredentialCounts        `json:"credential_counts"`
-	AssetsTouchedConfirmed int                     `json:"assets_touched_confirmed"`
-	ResolvedFindings       int                     `json:"resolved_findings"`
-	NegativeDirections     NegativeDirectionCounts `json:"negative_directions"`
+	CredentialCounts       CredentialCounts `json:"credential_counts"`
+	AssetsTouchedConfirmed int              `json:"assets_touched_confirmed"`
+	// TriagedFindings counts human-triaged true-positive findings: status in
+	// (confirmed, resolved, fixed, risk_accepted), excluding dismissed exploration nodes.
+	TriagedFindings    int                     `json:"triaged_findings"`
+	NegativeDirections NegativeDirectionCounts `json:"negative_directions"`
 }
 
 const (
@@ -54,7 +56,7 @@ func ProcessYield(stats TaskScoreboardStats) ProcessYieldResult {
 	}
 	if p := r.Inputs; p != nil && r.PlannerRounds > 0 {
 		points := r.Weights.Credential*p.CredentialCounts.Total +
-			r.Weights.Asset*p.AssetsTouchedConfirmed + r.Weights.Finding*p.ResolvedFindings
+			r.Weights.Asset*p.AssetsTouchedConfirmed + r.Weights.Finding*p.TriagedFindings
 		yield := float64(points) / float64(r.PlannerRounds)
 		discount := 1.0
 		if p.NegativeDirections.Raw > 0 {
@@ -82,10 +84,10 @@ func readProcessYieldInputs(ctx context.Context, q statsQuerier, taskID, expID i
 	if err := q.QueryRowContext(ctx, `
 SELECT count(*)
 FROM findings f
-WHERE f.task_id=$1 AND f.status='resolved'
+WHERE f.task_id=$1 AND f.status IN ('confirmed','resolved','fixed','risk_accepted')
   AND NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id=f.node_id AND n.state='dismissed')`,
-		taskID).Scan(&p.ResolvedFindings); err != nil {
-		return nil, fmt.Errorf("resolved findings: %w", err)
+		taskID).Scan(&p.TriagedFindings); err != nil {
+		return nil, fmt.Errorf("triaged findings: %w", err)
 	}
 	if err := q.QueryRowContext(ctx, processAssetsSQL, expID, taskID).Scan(&p.AssetsTouchedConfirmed); err != nil {
 		return nil, fmt.Errorf("confirmed asset touches: %w", err)

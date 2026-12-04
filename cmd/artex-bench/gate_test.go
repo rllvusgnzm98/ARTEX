@@ -70,7 +70,7 @@ func TestCohortGate(t *testing.T) {
 				"nodes": json.RawMessage(`[{"agent_claim":"met"}]`),
 				"scoreboard": json.RawMessage(`{"plan_rounds":{"count":1},"process_yield_inputs":{
 					"credential_counts":{"total":0,"verified":0,"by_type":{}},"assets_touched_confirmed":0,
-					"resolved_findings":0,"negative_directions":{"raw":0,"unique":0}}}`),
+					"triaged_findings":0,"negative_directions":{"raw":0,"unique":0}}}`),
 			},
 		}
 		if id == incompatible {

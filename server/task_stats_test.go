@@ -178,7 +178,7 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		}
 	}
 	got := decodeStats(task.ID)
-	if p := got.ProcessYield; p.Inputs == nil || p.Inputs.ResolvedFindings != 0 ||
+	if p := got.ProcessYield; p.Inputs == nil || p.Inputs.TriagedFindings != 0 ||
 		p.Yield == nil || p.Progress == nil || p.ModelSideStallShare == nil || *p.ModelSideStallShare != 0.2 ||
 		p.PathExhaustionShare == nil || *p.PathExhaustionShare != 0.2 {
 		t.Fatalf("unexpected process stats: %+v", p)

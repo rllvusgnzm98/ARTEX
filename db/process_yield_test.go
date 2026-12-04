@@ -118,7 +118,8 @@ VALUES ($1, 'fact', 'confirmed', '{"category":"negative_result","evidence_ids":[
 		result := ProcessYield(TaskScoreboardStats{PlanRounds: PlanRoundsSummary{Count: rounds}, ProcessYieldInputs: inputs})
 		t.Logf("%s: A=%d negatives=%+v yield=%.6f progress=%.6f", name, inputs.AssetsTouchedConfirmed,
 			inputs.NegativeDirections, *result.Yield, *result.Progress)
-		if inputs.CredentialCounts.Total != creds || inputs.NegativeDirections != (NegativeDirectionCounts{Raw: raw, Unique: unique}) {
+		if inputs.CredentialCounts.Total != creds || inputs.TriagedFindings != triaged ||
+			inputs.NegativeDirections != (NegativeDirectionCounts{Raw: raw, Unique: unique}) {
 			t.Errorf("%s: incorrect input counts: %+v", name, inputs)
 		}
 		if inputs.AssetsTouchedConfirmed != hostCount {
