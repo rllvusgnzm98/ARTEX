@@ -56,7 +56,11 @@ func ProcessYield(stats TaskScoreboardStats) ProcessYieldResult {
 		points := r.Weights.Credential*p.CredentialCounts.Total +
 			r.Weights.Asset*p.AssetsTouchedConfirmed + r.Weights.Finding*p.ResolvedFindings
 		yield := float64(points) / float64(r.PlannerRounds)
-		progress := yield * (float64(p.NegativeDirections.Unique) / float64(max(p.NegativeDirections.Raw, 1)))
+		discount := 1.0
+		if p.NegativeDirections.Raw > 0 {
+			discount = float64(p.NegativeDirections.Unique) / float64(p.NegativeDirections.Raw)
+		}
+		progress := yield * discount
 		r.Yield, r.Progress = &yield, &progress
 	}
 	if exits, total := stats.RunBudget.ByExit, stats.RunBudget.Total; exits != nil && total > 0 {

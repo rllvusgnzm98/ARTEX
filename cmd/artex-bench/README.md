@@ -96,10 +96,12 @@ not affect the label gate, rewards, early stopping, or agent decisions.
   oldest qualifying intent.
 
 `yield = (w_c*C + w_a*A + w_v*V) / R`;
-`progress = yield * (Rneg_unique / max(Rneg_raw, 1))`. Default weights are
+`progress = yield * discount`, where `discount = Rneg_unique / Rneg_raw` when
+there are qualifying negative writebacks. Default weights are
 `w_c = w_a = w_v = 1`: one transparent point per counted unit. Zero recorded
 rounds or absent process inputs (e.g. an older export) leave scores unknown.
-When inputs are present and there are no qualifying negatives, progress is zero.
+With no qualifying negative writebacks, the non-repetition discount is 1.0
+and progress equals yield.
 
 The separate exit shares use recorded budget-exit counts as the denominator.
 Only `call_timeout` and `gateway_waf_blocked` are model-side; only `run_budget` and

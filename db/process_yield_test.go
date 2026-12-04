@@ -80,9 +80,9 @@ func TestProcessYieldExitSharesAndMissingInputs(t *testing.T) {
 	stats.ProcessYieldInputs = &ProcessYieldInputs{CredentialCounts: CredentialCounts{Total: 4, Verified: 1}}
 	stats.RunBudget.ByExit = nil
 	got = ProcessYield(stats)
-	if *got.Yield != 2 || *got.Progress != 0 || got.ModelSideStallShare != nil ||
+	if *got.Yield != 2 || *got.Progress != *got.Yield || got.ModelSideStallShare != nil ||
 		got.PathExhaustionShare != nil || got.UnknownExitShare != nil {
-		t.Fatalf("no negatives means known zero progress; absent exit buckets are unknown: %+v", got)
+		t.Fatalf("no negatives means progress equals yield; absent exit buckets are unknown: %+v", got)
 	}
 	stats.PlanRounds.Count = 0
 	got = ProcessYield(stats)
