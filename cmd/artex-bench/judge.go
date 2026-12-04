@@ -126,11 +126,11 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 	}
 	if raw := snapshot.Evidence["scoreboard"]; raw != nil {
 		var stats db.TaskScoreboardStats
-		if err := json.Unmarshal(raw, &stats); err != nil {
-			return scoreReport{}, fmt.Errorf("snapshot: evidence.scoreboard: %w", err)
+		// An incompatible scoreboard must not prevent independent label scoring.
+		if err := json.Unmarshal(raw, &stats); err == nil {
+			process := db.ProcessYield(stats)
+			report.ProcessYield = &process
 		}
-		process := db.ProcessYield(stats)
-		report.ProcessYield = &process
 	}
 	for _, label := range labels {
 		d, ok := review.Decisions[label]
