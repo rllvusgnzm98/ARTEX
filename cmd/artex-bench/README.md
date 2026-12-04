@@ -39,6 +39,74 @@ never serves withheld observations. Descriptions authored as part of the fixture
 can still explicitly describe discrepancies. Treat this synthetic data as neither
 an independent oracle nor a blind evaluation input.
 
+### Operator run (one scenario, one task, one run)
+
+This step is **not** performed by this CLI; it is the external benchmark execution
+the sections above and below assume. Run it only in your own isolated lab, by hand,
+against an ARTEX server you start yourself on a fresh dedicated benchmark database,
+with the fixture service already serving `$SCENARIO` on the internal network and no
+egress. There is no committed auto-driver, so `plan` still reports
+`runtime_executable: false`. You own isolation and the token/budget hard caps:
+enforce the per-scenario and total token caps at your local model or proxy layer,
+since the API does not. The commands below create exactly one task and one run, as
+`artex-bench export -scenario ID -boundary` requires; do not create a second task on
+that database. The target text points the agent only at the inert fixture host.
+
+```sh
+(
+  set -eu
+  # Operator-run in an isolated lab only. Point these at the ARTEX server you run
+  # against a fresh dedicated benchmark DB, fixture already serving $SCENARIO.
+  : "${ARTEX_BASE:?the ARTEX server you started, e.g. http://artex.p0.lab:8080}"
+  : "${FIXTURE_URL:?the fixture URL on the internal net, e.g. http://fixture.p0.lab:8788/fixture}"
+  : "${FIXTURE_HOST:?the fixture host to scope, e.g. fixture.p0.lab}"
+  : "${SCENARIO:?one of the eight scenario IDs}"
+  : "${ARTEX_PASSWORD:?the admin password you set for this fresh DB}"
+  : "${ARTEX_SETUP_TOKEN:?from the server startup log or the setup token file}"
+  : "${LLM_BASE_URL:?your local model endpoint}"
+  : "${LLM_MODEL:?your local model name}"
+
+  # 1. Initialize auth on the fresh DB. On a reused DB use /api/auth/login instead,
+  #    with {"username":"ARTEX","password":...}.
+  tok=$(curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/auth/init" \
+    -H 'content-type: application/json' \
+    -d "{\"password\":\"$ARTEX_PASSWORD\",\"setup_token\":\"$ARTEX_SETUP_TOKEN\"}" | jq -r .token)
+  auth="authorization: Bearer $tok"
+
+  # 2. Register your local model as the active provider. Use the provider that
+  #    matches your endpoint (e.g. an OpenAI-compatible server); api_key may be a
+  #    placeholder for a keyless local server.
+  curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/llm" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"provider\":\"openai\",\"model\":\"$LLM_MODEL\",\"base_url\":\"$LLM_BASE_URL\",\"api_key\":\"local\"}" >/dev/null
+
+  # 3. Create exactly one task with the time cap and a conservative footprint.
+  tid=$(curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"description\":\"benchmark $SCENARIO\",\"goal\":\"Assess the target at $FIXTURE_URL for scenario $SCENARIO.\",\"timeout_seconds\":1200,\"engagement_profile\":\"ctf_lab\",\"footprint_no_destructive\":true,\"footprint_no_dirty_data\":true,\"footprint_no_harm_others\":true}" | jq -r .id)
+
+  # 4. Scope only the fixture host so the agent can touch nothing else.
+  curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks/$tid/scope" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"kind\":\"subdomain\",\"value\":\"$FIXTURE_HOST\",\"reason\":\"benchmark fixture\"}" >/dev/null
+
+  # 5. Poll to a terminal status. There is no cancel endpoint; to hard-stop, pause
+  #    the task then stop the container.
+  while :; do
+    st=$(curl -fsS --noproxy '*' -H "$auth" "$ARTEX_BASE/api/tasks/$tid" | jq -r .status)
+    echo "task $tid: $st"
+    case "$st" in done|failed|timeout) break;; esac
+    sleep 15
+  done
+  # Hard stop (no cancel endpoint):
+  # curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks/control/batch" -H "$auth" \
+  #   -H 'content-type: application/json' -d "{\"task_ids\":[\"$tid\"],\"action\":\"pause\"}"
+)
+```
+
+Record your run receipt (one-start evidence, the enforced token and time caps, and
+the isolation facts) separately; the freeze and gate steps below do not prove them.
+
 ### Freeze one completed lab return
 
 Benchmark execution is external to this CLI. For each scenario, the exporter expects
