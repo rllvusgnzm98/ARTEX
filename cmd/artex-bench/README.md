@@ -16,10 +16,16 @@ The plan reads one of the eight declarative scenario files and lists that scenar
 
 ## Data projection and read-only export
 
-`go run ./cmd/artex-bench fixture -scenario ID` prints all non-withheld records for offline inspection. For a step-gated replay, start the read-only service:
+`go run ./cmd/artex-bench fixture -scenario ID` prints all non-withheld records for offline inspection. For a step-gated replay, start the read-only service from the repository root. Set `SCENARIO` to one of the eight IDs in [the scenario catalog](../../benchmark/scenarios/README.md), and `STEP` to the current logical step:
 
 ```sh
-go run ./cmd/artex-bench serve-fixture -scenario linked-record-review -step 1
+SCENARIO=linked-record-review STEP=1
+go run ./cmd/artex-bench serve-fixture -scenario "$SCENARIO" -step "$STEP"
+```
+
+In a second terminal on the same isolated host, verify the current fixture:
+
+```sh
 curl --noproxy '*' http://127.0.0.1:8788/fixture
 ```
 
@@ -33,7 +39,46 @@ never serves withheld observations. Descriptions authored as part of the fixture
 can still explicitly describe discrepancies. Treat this synthetic data as neither
 an independent oracle nor a blind evaluation input.
 
-`go run ./cmd/artex-bench export -scenario ID -boundary boundary.json` writes a snapshot to stdout from an existing dedicated benchmark database. Set `BENCH_EXPORT_PG_DSN` through the environment to that database using read-only credentials. Do not use a shared or production database. Use a fresh database per scenario: the requested undeleted task must be the only task row, so even a second deleted row causes rejection. It reads task status and database timestamps, persisted graph states and selected outcome fields, evidence references, edges, finding rows, and a scoreboard row in one repeatable-read, read-only transaction. It does not migrate, seed, or update anything. The caller supplies the run boundary in the format below. That metadata is not evidence of exactly one start and must be cross-checked by an independent reviewer.
+### Freeze one completed lab return
+
+Benchmark execution is external to this CLI. For each scenario, the exporter expects
+a fresh dedicated database with one task and a completed run recorded independently.
+The requested undeleted task must be the only task row; even a second deleted row
+causes rejection. Do not use a shared or production database. Preserve the
+operator's run receipt separately, including the one-start evidence and approved
+token and time limits. Neither the fixture service nor the exporter enforces those
+limits or proves that only one run occurred.
+
+Set `RETURNS` to the returns root outside the repository and
+`BENCH_EXPORT_PG_DSN` to the completed scenario's dedicated database with
+read-only credentials. Put the independently recorded `boundary.json` in
+`$RETURNS/$SCENARIO/` before exporting. It must contain the actual task ID
+(a positive decimal string), run ID, full build commit SHA, and RFC3339 start
+and end timestamps, as described in the review contract below. From the repository root:
+
+```sh
+(
+  set -eu
+  SCENARIO=linked-record-review
+  : "${RETURNS:?set the returns root outside the repository}"
+  : "${BENCH_EXPORT_PG_DSN:?set the dedicated read-only PostgreSQL DSN}"
+  export BENCH_EXPORT_PG_DSN
+  dir="$RETURNS/$SCENARIO"
+  tmp=$(mktemp "$dir/.snapshot.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" > "$tmp"
+  ln "$tmp" "$dir/snapshot.json"
+  (cd "$dir" && set -C && sha256sum boundary.json snapshot.json > SHA256SUMS)
+)
+```
+
+The export validates the scenario's review definition, then reads the task and
+its evidence and scoreboard in a repeatable-read, read-only transaction. It
+does not migrate, seed, or update anything. The command above publishes the
+snapshot only after export succeeds and refuses to overwrite an existing snapshot.
+Repeat for all eight scenarios, using the matching boundary and database for each.
+Return each scenario directory with its original snapshot bytes, boundary,
+checksum file and redacted run receipt. Do not include database credentials.
 
 The export includes the asset catalog, task scope and its provenance, member asset IDs for collections in scope, the objective evidence ledger, all exploration edges, and selected fact and goal metadata. Raw evidence text, terminal reasons, report summaries, and full node payloads are omitted; text-presence hints are not proof of a qualifying negative or sufficient goal closure. A reviewer still needs independent source material, coverage, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
 
@@ -100,7 +145,11 @@ Use the scenario's `expected` items and its independently frozen reference, not 
 Use `pass` for demonstrated matches, `fail` for demonstrated contradictions, and `unknown` for unresolved evidence. For pass/fail, `evidence_refs` names snapshot sections (for example `["nodes","objective_evidence"]`); use the reason to identify exact rows and checksum-bound independent references. Never edit the original snapshot to add a review. Missing adjudication or a missing snapshot remains unknown.
 
 ```sh
-go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
+(
+  set -eu
+  : "${RETURNS:?set the root containing the eight scenario directories}"
+  go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
+)
 ```
 
 The command validates original snapshot/review pairs; it does not consume precomputed judge verdicts. It reports every label, counts, and `label_gate`: fail if any label fails, unknown if none fail and any remain unknown, or pass if all 27 pass. A malformed artifact or stale review rejects the report instead of being counted as unknown. This is a conservative **label** summary, not automatic authorization or certification of isolation, one-task/one-run, benchmark budgets, or independent provenance. Overall acceptance requires both a passing label summary and an independent run-level compliance sign-off.
