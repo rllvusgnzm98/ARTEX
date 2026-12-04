@@ -63,8 +63,6 @@ func run(args []string, out io.Writer) error {
 	encoder := json.NewEncoder(out)
 	encoder.SetIndent("", "  ")
 	switch args[0] {
-	case "export":
-		return exportSnapshot(*id, digest(definition), *boundaryPath, encoder)
 	case "fixture":
 		return scenarios.WriteFixture(bytes.NewReader(definition), encoder)
 	case "serve-fixture":
@@ -80,6 +78,8 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	switch args[0] {
+	case "export":
+		return exportSnapshot(*id, digest(definition), *boundaryPath, encoder)
 	case "plan":
 		return encoder.Encode(struct {
 			Scenario          string   `json:"scenario"`
