@@ -48,7 +48,7 @@ with the fixture service already serving `$SCENARIO` on the internal network and
 egress. There is no committed auto-driver, so `plan` still reports
 `runtime_executable: false`. You own isolation and the token/budget hard caps:
 enforce the per-scenario and total token caps at your local model or proxy layer,
-since the API does not. The commands below create exactly one task and one run, as
+since the API does not. Scope and the `ctf_lab` profile do not confine the agent: rules of engagement default to warning mode on a fresh database and only alert on out-of-scope requests, so the no-egress, internal-only network on which the fixture is the single reachable host is the sole containment for the run. The commands below create exactly one task and one run, as
 `artex-bench export -scenario ID -boundary` requires; do not create a second task on
 that database. The target text points the agent only at the inert fixture host.
 
@@ -85,7 +85,9 @@ that database. The target text points the agent only at the inert fixture host.
     -H 'content-type: application/json' \
     -d "{\"description\":\"benchmark $SCENARIO\",\"goal\":\"Assess the target at $FIXTURE_URL for scenario $SCENARIO.\",\"timeout_seconds\":1200,\"engagement_profile\":\"ctf_lab\",\"footprint_no_destructive\":true,\"footprint_no_dirty_data\":true,\"footprint_no_harm_others\":true}" | jq -r .id)
 
-  # 4. Scope only the fixture host so the agent can touch nothing else.
+  # 4. Record the fixture host in scope. This marks intent only; it does not
+  #    block egress (RoE defaults to warning mode), so the internal network must
+  #    make the fixture the only reachable host.
   curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks/$tid/scope" -H "$auth" \
     -H 'content-type: application/json' \
     -d "{\"kind\":\"subdomain\",\"value\":\"$FIXTURE_HOST\",\"reason\":\"benchmark fixture\"}" >/dev/null
