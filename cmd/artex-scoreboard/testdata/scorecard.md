@@ -1,4 +1,4 @@
-# ARTEX scoreboard (schema v1)
+# ARTEX scoreboard (schema v2)
 
 Non-dismissed findings are a bookkeeping proxy, not verified correctness.
 
@@ -15,6 +15,11 @@ Metered tokens are input + output + cache read + cache write, not currency. Stru
 | Unknown budget exit share | 2 | 4 | 0.5 |
 | Intent token attribution share | 25 | 100 | 0.25 |
 | Intent call attribution share | 3 | 4 | 0.75 |
+| Process yield | — | — | 4 |
+| Process progress | — | — | 2 |
+| Model-side stall share | — | — | 0.25 |
+| Path exhaustion share | — | — | 0.25 |
+| Unclassified exit share | — | — | 0.5 |
 
 ### Raw counts and usage
 
@@ -107,6 +112,21 @@ Metered tokens are input + output + cache read + cache write, not currency. Stru
       "cache_write_tokens": 0,
       "last_call_at": "2026-01-01T00:00:00Z"
     }
-  ]
+  ],
+  "process_yield_inputs": {
+    "credential_counts": {
+      "by_type": {
+        "password": 2
+      },
+      "total": 2,
+      "verified": 1
+    },
+    "assets_touched_confirmed": 1,
+    "resolved_findings": 1,
+    "negative_directions": {
+      "raw": 2,
+      "unique": 1
+    }
+  }
 }
 ```

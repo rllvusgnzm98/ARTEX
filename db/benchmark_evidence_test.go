@@ -153,6 +153,46 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 	if stats.TaskID != "1" || stats.FindingCounts["confirmed"] != 1 || stats.GoalCounts["partial"] != 1 {
 		t.Fatalf("unexpected scoreboard row: %+v", stats)
 	}
+	if p := stats.ProcessYieldInputs; p == nil || p.ResolvedFindings != 0 || p.AssetsTouchedConfirmed != 1 ||
+		p.NegativeDirections != (NegativeDirectionCounts{Raw: 1, Unique: 1}) {
+		t.Fatalf("frozen scoreboard missing process counts: %+v", p)
+	}
+	exec(`
+INSERT INTO assets(id, type) VALUES (13, 'ip'), (14, 'ip'), (15, 'ip'), (16, 'ip');
+INSERT INTO credentials(task_id, host_asset_id, cred_type, verified) VALUES
+ (1, 13, 'password', true), (1, 14, 'hash_nt', true), (1, 15, 'password', false), (999, 16, 'token', true);
+INSERT INTO exploration_nodes(id, exploration_id, kind, state, payload) VALUES
+ (6, 1, 'intent', 'done', '{"asset_ids":[12,12],"chain_tags":["audit"],"route_key":" fixture ","route_layer":" ACCESS_CHANNEL "}'),
+ (7, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence_ids":[2]}'),
+ (8, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"inferred","evidence_ids":[2]}'),
+ (9, 1, 'fact', 'confirmed', '{"category":"evidence","confidence":"observed"}'),
+ (10, 1, 'finding', 'dismissed', '{}'),
+ (11, 1, 'intent', 'done', '{"asset_ids":[12],"chain_tags":["audit"],"route_key":"fixture","route_layer":"transport"}'),
+ (12, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence_ids":[2]}');
+INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel)
+ VALUES (1, 6, 7, 'yields'), (1, 6, 8, 'yields'), (1, 11, 12, 'yields'), (1, 6, 2, 'yields');
+INSERT INTO exploration_anchors(node_id, asset_id) VALUES (6, 13), (6, 12), (7, 12), (8, 12), (9, 11), (9, 13), (12, 12);
+INSERT INTO findings(task_id, node_id, status) VALUES
+ (1, 3, 'resolved'), (1, 3, 'confirmed'), (1, 10, 'resolved'), (1, 3, 'ignored'), (1, 3, 'false_positive');
+INSERT INTO activity(exploration_id, kind, metadata) VALUES
+ (1, 'termination', '{"outcome_class":"llm_timeout","reason":"call_timeout","budget_exits":null}'),
+ (1, 'termination', '{"reason":"gateway_waf_blocked","budget_exits":[]}'),
+ (1, 'termination', '{"outcome_class":"budget_exhausted","reason":"max_turns","budget_exits":[{"budget_exit":"max_turns"}]}'),
+ (1, 'termination', '{"outcome_class":"settlement_transient","reason":"settlement_llm_outage","budget_exits":null}');
+`)
+	stats, err = readTaskScoreboardStats(ctx, tx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := stats.ProcessYieldInputs
+	want := &ProcessYieldInputs{
+		CredentialCounts:       CredentialCounts{ByType: map[string]int{"password": 2, "hash_nt": 1}, Total: 3, Verified: 2},
+		AssetsTouchedConfirmed: 3, ResolvedFindings: 1, NegativeDirections: NegativeDirectionCounts{Raw: 3, Unique: 2},
+	}
+	if !reflect.DeepEqual(p, want) || !reflect.DeepEqual(stats.RunBudget.ByExit,
+		map[string]int{"call_timeout": 1, "gateway_waf_blocked": 1, "max_turns": 1, "unknown": 1}) {
+		t.Fatalf("process inputs: %+v; exit counts: %+v", p, stats.RunBudget.ByExit)
+	}
 	exec(`
 INSERT INTO explorations(id, goal) VALUES (2, 'unrelated');
 INSERT INTO tasks(id, description, goal, exploration_id) VALUES (2, 'unrelated', 'unrelated', 2);

@@ -21,6 +21,7 @@ type TaskScoreboardStats struct {
 	DirectionRepeatsStructured DirectionRepeatStats   `json:"direction_repeats_structured"`
 	CostByLane                 []LaneCost             `json:"cost_by_lane"`
 	CostByIntent               []IntentCost           `json:"cost_by_intent"`
+	ProcessYieldInputs         *ProcessYieldInputs    `json:"process_yield_inputs,omitempty"`
 }
 
 // ReadTaskScoreboardStats collects all tasks from a single read-only snapshot.
@@ -51,6 +52,34 @@ func ReadTaskScoreboardStats(ctx context.Context, dsn string, taskIDs []int64) (
 }
 
 func readTaskScoreboardStats(ctx context.Context, tx *sql.Tx, id int64) (TaskScoreboardStats, error) {
+	stats, err := readTaskStats(ctx, tx, id)
+	if err != nil {
+		return stats, err
+	}
+	if stats.CostByLane, err = costByLane(ctx, tx, stats.TaskID); err != nil {
+		return stats, fmt.Errorf("cost by lane: %w", err)
+	}
+	if stats.CostByIntent, err = costByIntent(ctx, tx, stats.TaskID); err != nil {
+		return stats, fmt.Errorf("cost by intent: %w", err)
+	}
+	return stats, nil
+}
+
+// ReadTaskStats reads the task stats surface and process inputs in one snapshot.
+func (d *DB) ReadTaskStats(ctx context.Context, id int64) (TaskScoreboardStats, error) {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return TaskScoreboardStats{}, err
+	}
+	defer tx.Rollback()
+	stats, err := readTaskStats(ctx, tx, id)
+	if err != nil {
+		return stats, err
+	}
+	return stats, tx.Commit()
+}
+
+func readTaskStats(ctx context.Context, tx *sql.Tx, id int64) (TaskScoreboardStats, error) {
 	stats := TaskScoreboardStats{TaskID: strconv.FormatInt(id, 10)}
 	var expID int64
 	err := tx.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&expID)
@@ -84,11 +113,8 @@ func readTaskScoreboardStats(ctx context.Context, tx *sql.Tx, id int64) (TaskSco
 	if stats.DirectionRepeatsStructured, err = intentDirectionRepeatsStructured(ctx, tx, expID); err != nil {
 		return stats, fmt.Errorf("structured direction repeats: %w", err)
 	}
-	if stats.CostByLane, err = costByLane(ctx, tx, stats.TaskID); err != nil {
-		return stats, fmt.Errorf("cost by lane: %w", err)
-	}
-	if stats.CostByIntent, err = costByIntent(ctx, tx, stats.TaskID); err != nil {
-		return stats, fmt.Errorf("cost by intent: %w", err)
+	if stats.ProcessYieldInputs, err = readProcessYieldInputs(ctx, tx, id, expID); err != nil {
+		return stats, err
 	}
 	return stats, nil
 }

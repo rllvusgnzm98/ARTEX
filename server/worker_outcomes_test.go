@@ -28,6 +28,8 @@ func TestWorkerTerminationOutcome(t *testing.T) {
 	}{
 		{harness.ReasonCompleted, nil, agent.WriteCounts{}, "executed", "completed"},
 		{harness.ReasonMaxTurns, nil, agent.WriteCounts{}, "budget_exhausted", "max_turns"},
+		{harness.ReasonModelError, errors.New("openai: status 403: <!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head></html>"),
+			agent.WriteCounts{}, "unknown", "gateway_waf_blocked"},
 		{harness.ReasonMaxTurns, nil, agent.WriteCounts{Facts: 1, Failures: 1}, "persistence_failed", "evidence_write"},
 		{harness.ReasonAbortedStreaming, context.Canceled, agent.WriteCounts{}, "cancelled", "context_cancelled"},
 		{harness.ReasonModelError, &agent.CallTimeoutError{Provider: "openai", Model: "m", Timeout: time.Second, Elapsed: time.Second}, agent.WriteCounts{}, "llm_timeout", "call_timeout"},

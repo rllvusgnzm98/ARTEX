@@ -28,6 +28,12 @@ func TestCohortGate(t *testing.T) {
 			report.Counts["pass"] != pass || report.Counts["fail"] != fail || report.Counts["unknown"] != unknown {
 			t.Fatalf("unexpected gate: %s %v (%d scenarios)", report.LabelGate, report.Counts, len(report.Scenarios))
 		}
+		if pass > 0 {
+			p := report.Scenarios[0].ProcessYield
+			if p == nil || p.Progress == nil || *p.Progress != 0 {
+				t.Fatalf("observability score should not affect the label gate: %+v", p)
+			}
+		}
 	}
 	check("unknown", 0, 0, 27)
 	write := func(path string, data any) []byte {
@@ -56,7 +62,12 @@ func TestCohortGate(t *testing.T) {
 		snapshot := write(filepath.Join(dir, "snapshot.json"), frozenRecord{
 			Version: 1, Scenario: id, ScenarioSHA256: digest(definition),
 			Boundary: boundary{"1", id, strings.Repeat("a", 40), now, now.Add(time.Second)},
-			Evidence: map[string]json.RawMessage{"nodes": json.RawMessage(`[{"agent_claim":"met"}]`)},
+			Evidence: map[string]json.RawMessage{
+				"nodes": json.RawMessage(`[{"agent_claim":"met"}]`),
+				"scoreboard": json.RawMessage(`{"plan_rounds":{"count":1},"process_yield_inputs":{
+					"credential_counts":{"total":0,"verified":0,"by_type":{}},"assets_touched_confirmed":0,
+					"resolved_findings":0,"negative_directions":{"raw":0,"unique":0}}}`),
+			},
 		})
 		if id == gateScenarios[0] {
 			check("unknown", 0, 0, 27)

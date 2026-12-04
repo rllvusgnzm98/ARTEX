@@ -148,11 +148,19 @@ func scoreboardFixture() db.TaskScoreboardStats {
 		DirectionRepeatsStructured: db.DirectionRepeatStats{Eligible: 3, Total: 2, AfterNegative: 1, NoPriorNegative: 1},
 		CostByLane:                 []db.LaneCost{{Lane: "work#1", Calls: 4, InputTokens: 100}},
 		CostByIntent:               []db.IntentCost{{IntentID: 9, Calls: 3, InputTokens: 25, LastCallAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
+		ProcessYieldInputs: &db.ProcessYieldInputs{
+			CredentialCounts:       db.CredentialCounts{ByType: map[string]int{"password": 2}, Total: 2, Verified: 1},
+			AssetsTouchedConfirmed: 1, ResolvedFindings: 1,
+			NegativeDirections: db.NegativeDirectionCounts{Raw: 2, Unique: 1},
+		},
 	}
 }
 
 func TestScorecardRatios(t *testing.T) {
 	got := buildScorecard([]db.TaskScoreboardStats{scoreboardFixture()}).Tasks[0]
+	if p := got.ProcessYield; p.Yield == nil || *p.Yield != 4 || p.Progress == nil || *p.Progress != 2 {
+		t.Fatalf("unexpected process scores: %+v", p)
+	}
 	for _, tc := range []struct {
 		name  string
 		got   ratio
@@ -189,13 +197,14 @@ func TestScorecardZeroDenominators(t *testing.T) {
 	card := buildScorecard([]db.TaskScoreboardStats{{TaskID: "42", FindingCounts: map[string]int{"confirmed": 1}}})
 	for _, format := range []struct {
 		name, unavailable string
+		count             int
 	}{
-		{"json", `"value": null`},
-		{"md", "| n/a |"},
+		{"json", `"value": null`, 7},
+		{"md", "| n/a |", 12},
 	} {
 		out, err := renderScorecard(card, format.name)
-		if err != nil || strings.Count(string(out), format.unavailable) != 7 {
-			t.Fatalf("%s: expected all seven ratios to be unavailable: %v\n%s", format.name, err, out)
+		if err != nil || strings.Count(string(out), format.unavailable) != format.count {
+			t.Fatalf("%s: expected %d unavailable metrics: %v\n%s", format.name, format.count, err, out)
 		}
 	}
 	if got := card.Tasks[0].FindingsPerMeteredToken; got.Numerator != 1 || got.Denominator != 0 || got.Value != nil {

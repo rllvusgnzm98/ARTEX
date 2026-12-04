@@ -22,13 +22,14 @@ type scorecard struct {
 
 type taskScore struct {
 	db.TaskScoreboardStats
-	FindingsPerMeteredToken     ratio `json:"findings_per_metered_token"`
-	StructuredRepeatRate        ratio `json:"structured_repeat_rate"`
-	AfterNegativeRepeatShare    ratio `json:"after_negative_repeat_share"`
-	BudgetTimeoutShare          ratio `json:"budget_timeout_share"`
-	UnknownBudgetExitShare      ratio `json:"unknown_budget_exit_share"`
-	IntentTokenAttributionShare ratio `json:"intent_token_attribution_share"`
-	IntentCallAttributionShare  ratio `json:"intent_call_attribution_share"`
+	FindingsPerMeteredToken     ratio                 `json:"findings_per_metered_token"`
+	StructuredRepeatRate        ratio                 `json:"structured_repeat_rate"`
+	AfterNegativeRepeatShare    ratio                 `json:"after_negative_repeat_share"`
+	BudgetTimeoutShare          ratio                 `json:"budget_timeout_share"`
+	UnknownBudgetExitShare      ratio                 `json:"unknown_budget_exit_share"`
+	IntentTokenAttributionShare ratio                 `json:"intent_token_attribution_share"`
+	IntentCallAttributionShare  ratio                 `json:"intent_call_attribution_share"`
+	ProcessYield                db.ProcessYieldResult `json:"process_yield"`
 }
 
 type ratio struct {
@@ -54,7 +55,7 @@ func ratioWithKnownNumerator(numerator, denominator int64, known bool) ratio {
 }
 
 func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
-	card := scorecard{SchemaVersion: 1, FindingsBasis: findingsBasis, Tasks: make([]taskScore, 0, len(stats))}
+	card := scorecard{SchemaVersion: 2, FindingsBasis: findingsBasis, Tasks: make([]taskScore, 0, len(stats))}
 	for _, task := range stats {
 		var findings, tokens, calls, attributedTokens, attributedCalls int64
 		for state, count := range task.FindingCounts {
@@ -90,6 +91,7 @@ func buildScorecard(stats []db.TaskScoreboardStats) scorecard {
 			UnknownBudgetExitShare:      ratioWithKnownNumerator(int64(exits["unknown"]), budgetExits, exits != nil),
 			IntentTokenAttributionShare: ratioWithKnownNumerator(attributedTokens, tokens, task.CostByIntent != nil),
 			IntentCallAttributionShare:  ratioWithKnownNumerator(attributedCalls, calls, task.CostByIntent != nil),
+			ProcessYield:                db.ProcessYield(task),
 		})
 	}
 	return card
@@ -128,11 +130,20 @@ func renderMarkdown(card scorecard) ([]byte, error) {
 			{"Intent token attribution share", task.IntentTokenAttributionShare},
 			{"Intent call attribution share", task.IntentCallAttributionShare},
 		} {
-			value := "n/a"
-			if row.ratio.Value != nil {
-				value = strconv.FormatFloat(*row.ratio.Value, 'g', 6, 64)
-			}
-			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", row.label, row.ratio.Numerator, row.ratio.Denominator, value)
+			fmt.Fprintf(&b, "| %s | %d | %d | %s |\n", row.label, row.ratio.Numerator, row.ratio.Denominator, metricValue(row.ratio.Value))
+		}
+		p := task.ProcessYield
+		for _, row := range []struct {
+			label string
+			value *float64
+		}{
+			{"Process yield", p.Yield},
+			{"Process progress", p.Progress},
+			{"Model-side stall share", p.ModelSideStallShare},
+			{"Path exhaustion share", p.PathExhaustionShare},
+			{"Unclassified exit share", p.UnknownExitShare},
+		} {
+			fmt.Fprintf(&b, "| %s | — | — | %s |\n", row.label, metricValue(row.value))
 		}
 		raw, err := json.MarshalIndent(task.TaskScoreboardStats, "", "  ")
 		if err != nil {
@@ -141,4 +152,11 @@ func renderMarkdown(card scorecard) ([]byte, error) {
 		fmt.Fprintf(&b, "\n### Raw counts and usage\n\n%sjson\n%s\n%s\n", "```", raw, "```")
 	}
 	return []byte(b.String()), nil
+}
+
+func metricValue(value *float64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*value, 'g', 6, 64)
 }

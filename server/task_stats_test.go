@@ -178,6 +178,11 @@ func TestTaskStatsHandlerPG(t *testing.T) {
 		}
 	}
 	got := decodeStats(task.ID)
+	if p := got.ProcessYield; p.Inputs == nil || p.Inputs.ResolvedFindings != 0 ||
+		p.Yield == nil || p.Progress == nil || p.ModelSideStallShare == nil || *p.ModelSideStallShare != 0.2 ||
+		p.PathExhaustionShare == nil || *p.PathExhaustionShare != 0.2 {
+		t.Fatalf("unexpected process stats: %+v", p)
+	}
 	wantTerminations := db.WorkerTerminationStats{Total: 4, ByClass: map[string]map[string]int{
 		"executed": {"completed": 1}, "persistence_failed": {"evidence_write": 1},
 		"budget_exhausted": {"timeout": 1}, "settlement_transient": {"settlement_llm_outage": 1},

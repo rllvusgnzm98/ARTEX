@@ -71,3 +71,40 @@ go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
 ```
 
 The command validates original snapshot/review pairs; it does not consume precomputed judge verdicts. It reports every label, counts, and `label_gate`: fail if any label fails, unknown if none fail and any remain unknown, or pass if all 27 pass. A malformed artifact or stale review rejects the report instead of being counted as unknown. This is a conservative **label** summary, not automatic authorization or certification of isolation, one-task/one-run, benchmark budgets, or independent provenance. Overall acceptance requires both a passing label summary and an independent run-level compliance sign-off.
+
+## Process yield and progress
+
+The read-only task stats and scorecard (schema v2) report the same process sub-score
+that `judge` and `gate` recompute from the frozen `scoreboard` block. It does
+not affect the label gate, rewards, early stopping, or agent decisions.
+
+- **C** counts task rows in `credentials` by `cred_type`, with a separate verified
+  subcount. ARTEX has no credential/hash fact category; the stored row is the
+  structured evidence, so literal fact `evidence_ids` do not apply. No credential
+  secret is queried or exported by this metric.
+- **A** counts distinct assets directly anchored to confirmed, observed facts or
+  referenced by verified credential metadata. Bare IP IDs co-anchored with a
+  counted non-IP peer or shared by multiple non-IP peers do not inflate the count.
+  Standalone IPs count. The metric does not expand from anchors through graph hubs.
+- **V** counts `findings.status = 'resolved'` and excludes dismissed nodes.
+  Do not resolve findings based on agent self-confirmation: without independent
+  triage V is deliberately zero, leaving C and A to carry the signal.
+- **R** is the recorded planner-round count. **Rneg_raw** counts confirmed
+  qualifying negative fact writebacks with a `yields` edge and matching asset anchors.
+  **Rneg_unique** deduplicates by declared asset set, ordered chain tags, trimmed
+  route key, and normalized route layer. A multiply-linked writeback uses the
+  oldest qualifying intent.
+
+`yield = (w_c*C + w_a*A + w_v*V) / R`;
+`progress = yield * (Rneg_unique / max(Rneg_raw, 1))`. Default weights are
+`w_c = w_a = w_v = 1`: one transparent point per counted unit. Zero recorded
+rounds or absent process inputs (e.g. an older export) leave scores unknown.
+When inputs are present and there are no qualifying negatives, progress is zero.
+
+The separate exit shares use recorded budget-exit counts as the denominator.
+Only `call_timeout` and `gateway_waf_blocked` are model-side; only `run_budget` and
+`max_turns` are path-side. Other exits, including generic timeouts and unlabeled
+distill/compaction stalls, are unclassified. These shares are context, not a
+correction to the raw planner-round denominator or proof of path falsification.
+The 1613-like and 1616-like fixture test checks ordering only; it is not a
+measurement of those runs. Real progress values require their frozen inputs.
