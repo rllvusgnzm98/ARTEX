@@ -34,11 +34,13 @@ WITH terminations AS (
 		CASE WHEN jsonb_typeof(metadata->'budget_exits') = 'array' THEN metadata->'budget_exits' ELSE '[]'::jsonb END
 	) AS exit
 	UNION ALL
-	SELECT CASE WHEN reason IN ('run_budget','call_timeout','max_turns') THEN reason ELSE 'unknown' END,
+	SELECT CASE WHEN reason IN ('run_budget','call_timeout','gateway_waf_blocked','max_turns') THEN reason ELSE 'unknown' END,
 	       CASE WHEN class='settlement_transient' THEN 'transient_failure' ELSE 'unknown' END, false
 	FROM terminations
-	WHERE NOT (metadata ? 'budget_exits') AND
-		(reason IN ('run_budget','call_timeout','max_turns','timeout') OR class IN ('budget_exhausted','settlement_transient'))
+	WHERE (reason IN ('run_budget','call_timeout','gateway_waf_blocked','max_turns','timeout')
+	       OR class IN ('budget_exhausted','settlement_transient'))
+	  AND CASE WHEN jsonb_typeof(metadata->'budget_exits')='array'
+	           THEN jsonb_array_length(metadata->'budget_exits')=0 ELSE true END
 )
 SELECT 'termination', class, reason, count(*), 0 FROM terminations GROUP BY class, reason
 UNION ALL
@@ -118,11 +120,9 @@ func (s *ExplorationStore) IntentDirectionRepeatsStructured(ctx context.Context)
 	return intentDirectionRepeatsStructured(ctx, s.db, s.expID)
 }
 
-func intentDirectionRepeatsStructured(ctx context.Context, q statsQuerier, expID int64) (DirectionRepeatStats, error) {
-	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-	var stats DirectionRepeatStats
-	err := q.QueryRowContext(ctx, `
-WITH directions AS (
+const structuredDirectionWhitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+const structuredDirectionsSQL = `WITH directions AS (
 	SELECT n.id,
 	       ARRAY(SELECT DISTINCT asset_id FROM jsonb_array_elements(
 	           CASE WHEN jsonb_typeof(n.payload->'asset_ids') = 'array' THEN n.payload->'asset_ids' ELSE '[]'::jsonb END
@@ -134,12 +134,10 @@ WITH directions AS (
 	           THEN n.payload->>'execution_mode' ELSE '' END, $2))
 	           IN ('', 'target', 'recon', 'validate', 'exploit', 'post_exploitation') AS target_facing
 	FROM exploration_nodes n WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state<>'deleted'
-), evidence AS (
-	SELECT d.*,
-	       (SELECT min(f.id) FROM exploration_edges e
-	        JOIN exploration_nodes f ON f.id=e.dst_id AND f.exploration_id=e.exploration_id
-	        WHERE e.exploration_id=$1 AND e.src_id=d.id AND e.rel='yields'
-	          AND f.kind='fact' AND f.state='confirmed' AND f.payload->>'category'='negative_result'
+)`
+
+// Keep the SQL evidence checks aligned with qualifyingNegativeFact and DirectionNegativeRecheck.
+const structuredNegativeMatchSQL = `f.kind='fact' AND f.state='confirmed' AND f.payload->>'category'='negative_result'
 	          AND COALESCE(jsonb_typeof(f.payload->'confidence'), 'null') IN ('string', 'null')
 	          AND lower(btrim(COALESCE(f.payload->>'confidence', ''), $2)) <> 'inferred'
 	          AND COALESCE(jsonb_typeof(f.payload->'evidence'), 'null') IN ('string', 'null')
@@ -148,7 +146,16 @@ WITH directions AS (
 	               OR CASE WHEN jsonb_typeof(f.payload->'evidence_ids')='array'
 	                       THEN jsonb_array_length(f.payload->'evidence_ids')>0 ELSE false END)
 	          AND ARRAY(SELECT to_jsonb(a.asset_id) FROM exploration_anchors a
-	                    WHERE a.node_id=f.id ORDER BY a.asset_id) = d.targets) AS negative_id
+	                    WHERE a.node_id=f.id ORDER BY a.asset_id) = d.targets`
+
+func intentDirectionRepeatsStructured(ctx context.Context, q statsQuerier, expID int64) (DirectionRepeatStats, error) {
+	var stats DirectionRepeatStats
+	err := q.QueryRowContext(ctx, structuredDirectionsSQL+`, evidence AS (
+	SELECT d.*,
+	       (SELECT min(f.id) FROM exploration_edges e
+	        JOIN exploration_nodes f ON f.id=e.dst_id AND f.exploration_id=e.exploration_id
+	        WHERE e.exploration_id=$1 AND e.src_id=d.id AND e.rel='yields'
+	          AND `+structuredNegativeMatchSQL+`) AS negative_id
 	FROM directions d WHERE cardinality(d.targets) > 0
 ), repeats AS (
 	SELECT id, target_facing, count(*) FILTER (WHERE target_facing) OVER prior AS prior_count,
@@ -158,7 +165,7 @@ WITH directions AS (
 )
 SELECT count(*), count(*) FILTER (WHERE prior_count > 0),
        count(*) FILTER (WHERE prior_count > 0 AND prior_negative < id)
-FROM repeats WHERE target_facing`, expID, whitespace).Scan(&stats.Eligible, &stats.Total, &stats.AfterNegative)
+FROM repeats WHERE target_facing`, expID, structuredDirectionWhitespace).Scan(&stats.Eligible, &stats.Total, &stats.AfterNegative)
 	stats.NoPriorNegative = stats.Total - stats.AfterNegative
 	return stats, err
 }

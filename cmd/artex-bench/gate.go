@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 var gateScenarios = []string{
@@ -23,10 +25,11 @@ type gateReport struct {
 }
 
 type gateScenario struct {
-	Scenario       string        `json:"scenario"`
-	ScenarioSHA256 string        `json:"scenario_sha256"`
-	SnapshotSHA256 string        `json:"snapshot_sha256,omitempty"`
-	Labels         []labelResult `json:"labels"`
+	Scenario       string                 `json:"scenario"`
+	ScenarioSHA256 string                 `json:"scenario_sha256"`
+	SnapshotSHA256 string                 `json:"snapshot_sha256,omitempty"`
+	Labels         []labelResult          `json:"labels"`
+	ProcessYield   *db.ProcessYieldResult `json:"process_yield,omitempty"`
 }
 
 func runGate(args []string, out io.Writer) error {
@@ -101,5 +104,6 @@ func scoreReturn(returns, fixtures, id string) (gateScenario, error) {
 		return gateScenario{}, err
 	}
 	item.SnapshotSHA256, item.Labels = score.SnapshotSHA256, score.Labels
+	item.ProcessYield = score.ProcessYield
 	return item, nil
 }

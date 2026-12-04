@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type boundary struct {
@@ -49,13 +51,14 @@ type labelResult struct {
 }
 
 type scoreReport struct {
-	Version        int           `json:"version"`
-	Scenario       string        `json:"scenario"`
-	ScenarioSHA256 string        `json:"scenario_sha256"`
-	SnapshotSHA256 string        `json:"snapshot_sha256"`
-	Boundary       boundary      `json:"boundary"`
-	Reviewer       string        `json:"reviewer,omitempty"`
-	Labels         []labelResult `json:"labels"`
+	Version        int                    `json:"version"`
+	Scenario       string                 `json:"scenario"`
+	ScenarioSHA256 string                 `json:"scenario_sha256"`
+	SnapshotSHA256 string                 `json:"snapshot_sha256"`
+	Boundary       boundary               `json:"boundary"`
+	Reviewer       string                 `json:"reviewer,omitempty"`
+	Labels         []labelResult          `json:"labels"`
+	ProcessYield   *db.ProcessYieldResult `json:"process_yield,omitempty"`
 }
 
 var fullGitSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -120,6 +123,14 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 	report := scoreReport{
 		Version: 1, Scenario: scenario, ScenarioSHA256: scenarioSHA, SnapshotSHA256: snapshotSHA,
 		Boundary: b, Reviewer: review.Reviewer, Labels: make([]labelResult, 0, len(labels)),
+	}
+	if raw := snapshot.Evidence["scoreboard"]; raw != nil {
+		var stats db.TaskScoreboardStats
+		// An incompatible scoreboard must not prevent independent label scoring.
+		if err := json.Unmarshal(raw, &stats); err == nil {
+			process := db.ProcessYield(stats)
+			report.ProcessYield = &process
+		}
 	}
 	for _, label := range labels {
 		d, ok := review.Decisions[label]

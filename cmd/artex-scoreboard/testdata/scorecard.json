@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "findings_basis": "Non-dismissed findings are a bookkeeping proxy, not verified correctness.",
   "tasks": [
     {
@@ -91,6 +91,21 @@
           "last_call_at": "2026-01-01T00:00:00Z"
         }
       ],
+      "process_yield_inputs": {
+        "credential_counts": {
+          "by_type": {
+            "password": 2
+          },
+          "total": 2,
+          "verified": 1
+        },
+        "assets_touched_confirmed": 1,
+        "triaged_findings": 1,
+        "negative_directions": {
+          "raw": 2,
+          "unique": 1
+        }
+      },
       "findings_per_metered_token": {
         "numerator": 2,
         "denominator": 100,
@@ -125,6 +140,34 @@
         "numerator": 3,
         "denominator": 4,
         "value": 0.75
+      },
+      "process_yield": {
+        "inputs": {
+          "credential_counts": {
+            "by_type": {
+              "password": 2
+            },
+            "total": 2,
+            "verified": 1
+          },
+          "assets_touched_confirmed": 1,
+          "triaged_findings": 1,
+          "negative_directions": {
+            "raw": 2,
+            "unique": 1
+          }
+        },
+        "planner_rounds": 1,
+        "weights": {
+          "credential": 1,
+          "asset": 1,
+          "finding": 1
+        },
+        "yield": 4,
+        "progress": 2,
+        "model_side_stall_share": 0.25,
+        "path_exhaustion_share": 0.25,
+        "unknown_exit_share": 0.5
       }
     }
   ]

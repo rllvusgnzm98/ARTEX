@@ -1845,6 +1845,8 @@ func workerTerminationOutcome(reason harness.TerminalReason, runErr error, wrote
 		return "executed", string(reason)
 	case agent.IsCallTimeout(runErr):
 		return "llm_timeout", "call_timeout"
+	case agent.IsGatewayWAFBlock(runErr):
+		return "unknown", db.IntentBlockedGatewayWAF
 	case agent.IsSupplyFailure(runErr):
 		if class, ok := agent.ClassifySupplyFailure(runErr); ok {
 			return "supply_failure", class.Signal

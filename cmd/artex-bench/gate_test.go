@@ -12,6 +12,7 @@ import (
 
 func TestCohortGate(t *testing.T) {
 	const fixtures = "../../benchmark/scenarios/testdata"
+	incompatible := gateScenarios[1]
 	returns := t.TempDir()
 	args := []string{"gate", "-returns", returns, "-scenarios", fixtures}
 	check := func(verdict string, pass, fail, unknown int) {
@@ -27,6 +28,15 @@ func TestCohortGate(t *testing.T) {
 		if report.LabelGate != verdict || len(report.Scenarios) != 8 ||
 			report.Counts["pass"] != pass || report.Counts["fail"] != fail || report.Counts["unknown"] != unknown {
 			t.Fatalf("unexpected gate: %s %v (%d scenarios)", report.LabelGate, report.Counts, len(report.Scenarios))
+		}
+		if pass > 0 {
+			p := report.Scenarios[0].ProcessYield
+			if p == nil || p.Progress == nil || *p.Progress != 0 {
+				t.Fatalf("observability score should not affect the label gate: %+v", p)
+			}
+			if p := report.Scenarios[1].ProcessYield; p != nil {
+				t.Fatalf("incompatible scoreboard should omit process yield: %+v", p)
+			}
 		}
 	}
 	check("unknown", 0, 0, 27)
@@ -53,11 +63,20 @@ func TestCohortGate(t *testing.T) {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		snapshot := write(filepath.Join(dir, "snapshot.json"), frozenRecord{
+		frozen := frozenRecord{
 			Version: 1, Scenario: id, ScenarioSHA256: digest(definition),
 			Boundary: boundary{"1", id, strings.Repeat("a", 40), now, now.Add(time.Second)},
-			Evidence: map[string]json.RawMessage{"nodes": json.RawMessage(`[{"agent_claim":"met"}]`)},
-		})
+			Evidence: map[string]json.RawMessage{
+				"nodes": json.RawMessage(`[{"agent_claim":"met"}]`),
+				"scoreboard": json.RawMessage(`{"plan_rounds":{"count":1},"process_yield_inputs":{
+					"credential_counts":{"total":0,"verified":0,"by_type":{}},"assets_touched_confirmed":0,
+					"triaged_findings":0,"negative_directions":{"raw":0,"unique":0}}}`),
+			},
+		}
+		if id == incompatible {
+			frozen.Evidence["scoreboard"] = json.RawMessage(`{"task_id":"1","plan_rounds":5}`)
+		}
+		snapshot := write(filepath.Join(dir, "snapshot.json"), frozen)
 		if id == gateScenarios[0] {
 			check("unknown", 0, 0, 27)
 		}

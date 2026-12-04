@@ -161,7 +161,12 @@ func TestExportRecordIsJudgeCompatible(t *testing.T) {
 		Evidence: map[string]json.RawMessage{
 			"task": json.RawMessage(`{"id":1,"status":"done"}`), "nodes": json.RawMessage(`[]`),
 			"edges": json.RawMessage(`[]`), "findings": json.RawMessage(`[]`),
-			"scoreboard": json.RawMessage(`{"task_id":"1","finding_counts":{}}`),
+			"scoreboard": json.RawMessage(`{
+				"task_id":"1", "finding_counts":{"confirmed":99}, "plan_rounds":{"count":4},
+				"process_yield_inputs":{"credential_counts":{"total":2,"verified":1,"by_type":{"password":2}},
+				"assets_touched_confirmed":1,"triaged_findings":1,"negative_directions":{"raw":2,"unique":1}},
+				"run_budget":{"total":4,"by_exit":{"call_timeout":1,"timeout":1,"max_turns":2}}
+			}`),
 		},
 	}
 	data, err := json.Marshal(snapshot)
@@ -174,6 +179,10 @@ func TestExportRecordIsJudgeCompatible(t *testing.T) {
 	}
 	if report.Boundary.TaskID != "1" || report.Labels[0].Verdict != "unknown" {
 		t.Fatalf("unexpected export interpretation: %+v", report)
+	}
+	p := report.ProcessYield
+	if p == nil || *p.Yield != 1 || *p.Progress != 0.5 || *p.ModelSideStallShare != 0.25 || *p.PathExhaustionShare != 0.5 {
+		t.Fatalf("unexpected process score from frozen export: %+v", p)
 	}
 }
 

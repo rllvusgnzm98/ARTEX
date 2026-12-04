@@ -71,3 +71,46 @@ go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
 ```
 
 The command validates original snapshot/review pairs; it does not consume precomputed judge verdicts. It reports every label, counts, and `label_gate`: fail if any label fails, unknown if none fail and any remain unknown, or pass if all 27 pass. A malformed artifact or stale review rejects the report instead of being counted as unknown. This is a conservative **label** summary, not automatic authorization or certification of isolation, one-task/one-run, benchmark budgets, or independent provenance. Overall acceptance requires both a passing label summary and an independent run-level compliance sign-off.
+
+## Process yield and progress
+
+The read-only task stats and scorecard (schema v2) report the same process sub-score
+that `judge` and `gate` recompute from the frozen `scoreboard` block. It does
+not affect the label gate, rewards, early stopping, or agent decisions.
+
+- **C** counts task rows in `credentials` by `cred_type`, with a separate verified
+  subcount. ARTEX has no credential/hash fact category; the stored row is the
+  structured evidence, so literal fact `evidence_ids` do not apply. No credential
+  secret is queried or exported by this metric.
+- **A** counts distinct hosts or subjects directly anchored to confirmed, observed
+  facts or referenced by verified credential metadata. The normalized key prefers
+  domain, IP, URL host, bundle ID, app name, then asset ID. Ports and URL paths
+  on the same host do not inflate the count. IP keys co-anchored with a counted
+  hostname or shared by multiple hostname peers are not counted separately.
+  Standalone IPs count; the metric does not expand through graph hubs.
+- **V** counts human-triaged true positives: `findings.status` must be
+  `confirmed`, `resolved`, `fixed`, or `risk_accepted`; dismissed exploration
+  nodes are excluded. Agent self-confirmation does not count. Re-export snapshots
+  made with the previous resolved-only counter to obtain the new triaged count.
+- **R** is the recorded planner-round count. **Rneg_raw** counts confirmed
+  qualifying negative fact writebacks with a `yields` edge and matching asset anchors.
+  **Rneg_unique** deduplicates by declared asset set, ordered chain tags, trimmed
+  route key, and normalized route layer. A multiply-linked writeback uses the
+  oldest qualifying intent.
+
+`yield = (w_c*C + w_a*A + w_v*V) / R`;
+`progress = yield * discount`, where `discount = Rneg_unique / Rneg_raw` when
+there are qualifying negative writebacks. Default weights are
+`w_c = w_a = w_v = 1`: one transparent point per counted unit. Zero recorded
+rounds or absent process inputs (e.g. an older export) leave scores unknown.
+With no qualifying negative writebacks, the non-repetition discount is 1.0
+and progress equals yield.
+
+The separate exit shares use recorded budget-exit counts as the denominator.
+Only `call_timeout` and `gateway_waf_blocked` are model-side; only `run_budget` and
+`max_turns` are path-side. Other exits, including generic timeouts and unlabeled
+distill/compaction stalls, are unclassified. These shares are context, not a
+correction to the raw planner-round denominator or proof of path falsification.
+The 1613-like, 1616-like and 253-like tests use synthetic PostgreSQL fixtures
+to check ordering and the zero-negative case. They do not measure those runs;
+real progress values require their frozen inputs.
