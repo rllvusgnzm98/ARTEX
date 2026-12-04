@@ -16,6 +16,14 @@ import (
 
 var updateGolden = flag.Bool("update", false, "regenerate scoreboard test snapshots")
 
+func TestRunProvenanceRequiresFindingIDs(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"-provenance", "map.json", "-from-json", "aggregates.jsonl"}, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "aggregates do not contain finding IDs") || stdout.Len() != 0 {
+		t.Fatalf("exit = %d; stdout = %q; stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestRunFromJSON(t *testing.T) {
 	t.Setenv("ARTEX_PG_DSN", "not a connection string")
 	first, second := scoreboardFixture(), scoreboardFixture()

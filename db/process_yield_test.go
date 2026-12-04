@@ -72,7 +72,8 @@ func TestProcessYieldFixtureOrdering(t *testing.T) {
 		}
 		return id
 	}
-	fixture := func(name string, hostCount, services, endpoints, creds, triaged int, rounds int64, raw, unique int) ProcessYieldResult {
+	var provenance []int64
+	fixture := func(name string, hostCount, services, endpoints, creds, triaged int, rounds int64, raw, unique int, benchmark bool) (ProcessYieldResult, ProcessYieldResult) {
 		expID := insertID(`INSERT INTO explorations(goal) VALUES ($1) RETURNING id`, name)
 		taskID := insertID(`INSERT INTO tasks(description, goal, exploration_id) VALUES ($1, $1, $2) RETURNING id`, name, expID)
 		observed := insertID(`
@@ -98,6 +99,23 @@ SELECT $1, $2, 'password', true FROM generate_series(1, $3::integer)`, taskID, f
 		exec(`INSERT INTO findings(task_id, status)
 SELECT $1, CASE WHEN i % 2 = 0 THEN 'fixed' ELSE 'confirmed' END
 FROM generate_series(1, $2::integer) AS i`, taskID, triaged)
+		if benchmark {
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM findings WHERE task_id=$1 ORDER BY id`, taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				provenance = append(provenance, id)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for i := range raw {
 			intent := insertID(`
 INSERT INTO exploration_nodes(exploration_id, kind, state, payload)
@@ -116,8 +134,6 @@ VALUES ($1, 'fact', 'confirmed', '{"category":"negative_result","evidence_ids":[
 			t.Fatal(err)
 		}
 		result := ProcessYield(TaskScoreboardStats{PlanRounds: PlanRoundsSummary{Count: rounds}, ProcessYieldInputs: inputs})
-		t.Logf("%s: A=%d negatives=%+v yield=%.6f progress=%.6f", name, inputs.AssetsTouchedConfirmed,
-			inputs.NegativeDirections, *result.Yield, *result.Progress)
 		if inputs.CredentialCounts.Total != creds || inputs.TriagedFindings != triaged ||
 			inputs.NegativeDirections != (NegativeDirectionCounts{Raw: raw, Unique: unique}) {
 			t.Errorf("%s: incorrect input counts: %+v", name, inputs)
@@ -126,11 +142,31 @@ VALUES ($1, 'fact', 'confirmed', '{"category":"negative_result","evidence_ids":[
 			t.Errorf("%s: A=%d, want %d distinct hosts from %d services and %d endpoints", name,
 				inputs.AssetsTouchedConfirmed, hostCount, services, endpoints)
 		}
-		return result
+		filtered, err := excludeBenchmarkFindings(ctx, tx, taskID, inputs, provenance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantExcluded := 0
+		if benchmark {
+			wantExcluded = triaged
+		}
+		if filtered.ExcludedBenchmarkFindings == nil || *filtered.ExcludedBenchmarkFindings != wantExcluded ||
+			filtered.TriagedFindings != triaged-wantExcluded || len(filtered.CredentialCounts.ByType) != len(inputs.CredentialCounts.ByType) ||
+			filtered.CredentialCounts.Total != creds || filtered.AssetsTouchedConfirmed != hostCount || filtered.NegativeDirections != inputs.NegativeDirections {
+			t.Fatalf("%s: unexpected filtered inputs: %+v", name, filtered)
+		}
+		after := ProcessYield(TaskScoreboardStats{PlanRounds: PlanRoundsSummary{Count: rounds}, ProcessYieldInputs: filtered})
+		t.Logf("%s: A=%d negatives=%+v V=%d->%d progress=%.6f->%.6f", name, inputs.AssetsTouchedConfirmed,
+			inputs.NegativeDirections, inputs.TriagedFindings, filtered.TriagedFindings, *result.Progress, *after.Progress)
+		return result, after
 	}
-	busy := fixture("1613-like", 1, 16, 19, 2, 0, 45, 42, 42)
-	healthy := fixture("1616-like", 3, 11, 12, 16, 11, 37, 24, 15)
-	completed := fixture("253-like", 4, 4, 0, 9, 2, 26, 0, 0)
+	benchBefore, benchAfter := fixture("benchmark-shaped", 1, 4, 4, 1, 51, 37, 0, 0, true)
+	_, busy := fixture("1613-like", 1, 16, 19, 2, 0, 45, 42, 42, false)
+	_, healthy := fixture("1616-like", 3, 11, 12, 16, 11, 37, 24, 15, false)
+	_, completed := fixture("253-like", 4, 4, 0, 9, 2, 26, 0, 0, false)
+	if *benchBefore.Progress <= *healthy.Progress || *benchAfter.Progress >= *healthy.Progress {
+		t.Errorf("benchmark progress %.6f -> %.6f should drop below real pentest %.6f", *benchBefore.Progress, *benchAfter.Progress, *healthy.Progress)
+	}
 	if *healthy.Progress <= *busy.Progress {
 		t.Errorf("1616-like progress %.6f should exceed 1613-like %.6f", *healthy.Progress, *busy.Progress)
 	}

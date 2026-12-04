@@ -56,7 +56,7 @@ func TestJudgeUsesOnlySeparateAdjudication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := score(scenario, scenarioSHA, labels, data, nil)
+	report, err := score(scenario, scenarioSHA, labels, data, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestJudgeUsesOnlySeparateAdjudication(t *testing.T) {
 		return raw
 	}
 	adjudication := marshalReview()
-	report, err = score(scenario, scenarioSHA, labels, data, adjudication)
+	report, err = score(scenario, scenarioSHA, labels, data, adjudication, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,11 +89,11 @@ func TestJudgeUsesOnlySeparateAdjudication(t *testing.T) {
 	if !slices.Equal(verdicts, []string{"pass", "unknown", "fail"}) {
 		t.Fatalf("unexpected verdicts: %v", verdicts)
 	}
-	if _, err := score(scenario, scenarioSHA, labels, append(bytes.Clone(data), '\n'), adjudication); err == nil {
+	if _, err := score(scenario, scenarioSHA, labels, append(bytes.Clone(data), '\n'), adjudication, nil); err == nil {
 		t.Fatal("accepted adjudication of a different snapshot")
 	}
 	review.Decisions["goal/disposition"] = decision{"fail", "Missing evidence.", []string{"not-in-snapshot"}}
-	if _, err := score(scenario, scenarioSHA, labels, data, marshalReview()); err == nil {
+	if _, err := score(scenario, scenarioSHA, labels, data, marshalReview(), nil); err == nil {
 		t.Fatal("accepted a nonexistent frozen evidence reference")
 	}
 }
@@ -173,7 +173,7 @@ func TestExportRecordIsJudgeCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := score(id, sha, []string{"finding-set/empty"}, data, nil)
+	report, err := score(id, sha, []string{"finding-set/empty"}, data, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestJudgeRejectsMismatchedEvidenceTaskIDs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = score(scenario, sha, []string{"finding-set/empty"}, data, nil)
+			_, err = score(scenario, sha, []string{"finding-set/empty"}, data, nil, nil)
 			if tc.wantError == "" && err != nil ||
 				tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("score error = %v, want %q", err, tc.wantError)

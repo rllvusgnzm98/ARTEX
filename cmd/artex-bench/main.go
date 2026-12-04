@@ -12,6 +12,7 @@ import (
 	"regexp"
 
 	"github.com/Autumn-27/artex/benchmark/scenarios"
+	"github.com/Autumn-27/artex/internal/findingprovenance"
 )
 
 var scenarioIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
@@ -38,13 +39,14 @@ func run(args []string, out io.Writer) error {
 	snapshotPath := flags.String("snapshot", "", "frozen evidence JSON (judge only)")
 	reviewPath := flags.String("review", "", "separately authored review JSON (judge only)")
 	boundaryPath := flags.String("boundary", "", "externally recorded run boundary JSON (export only)")
+	provenancePath := flags.String("provenance", "", "exclude benchmark findings from process yield using this JSON map (judge only)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || !scenarioIDPattern.MatchString(*id) {
 		return errors.New("one valid -scenario ID is required; no positional arguments")
 	}
-	if (args[0] != "judge" && (*snapshotPath != "" || *reviewPath != "")) ||
+	if (args[0] != "judge" && (*snapshotPath != "" || *reviewPath != "" || *provenancePath != "")) ||
 		(args[0] != "export" && *boundaryPath != "") {
 		return errors.New("artifact flag is not valid for this command")
 	}
@@ -86,7 +88,11 @@ func run(args []string, out io.Writer) error {
 			return errors.New("review file is empty")
 		}
 	}
-	report, err := score(*id, digest(definition), labels, snapshot, review)
+	provenance, err := findingprovenance.Read(*provenancePath)
+	if err != nil {
+		return err
+	}
+	report, err := score(*id, digest(definition), labels, snapshot, review, provenance)
 	if err != nil {
 		return err
 	}

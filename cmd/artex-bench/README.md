@@ -106,6 +106,45 @@ rounds or absent process inputs (e.g. an older export) leave scores unknown.
 With no qualifying negative writebacks, the non-repetition discount is 1.0
 and progress equals yield.
 
+### Optional benchmark finding exclusions
+
+Use `-provenance FILE` with the PostgreSQL-backed `artex-scoreboard`, or with
+`artex-bench judge` and `artex-bench gate`:
+
+```sh
+artex-scoreboard -provenance /path/to/provenance.json 1595 1616
+artex-bench judge -scenario negative-only-controls -snapshot snapshot.json -provenance /path/to/provenance.json
+artex-bench gate -returns returns/ -provenance /path/to/provenance.json
+```
+
+Provide a frozen, independently reviewed JSON file:
+
+```json
+{"version":1,"findings":[{"finding_id":101,"challenge_id":"example-a"}]}
+```
+
+See the [synthetic sample](../../internal/findingprovenance/testdata/provenance.json).
+Finding IDs are positive integers and may appear only once. Challenge IDs are
+nonblank strings kept as provenance; several findings may share a challenge ID.
+Use a map for the source database or coordinated set of snapshots being scored:
+finding IDs are not globally unique across independent databases. Keep real maps
+outside the repository.
+
+Only mapped findings that would otherwise count in V are removed. A task with
+only mapped sub-challenge findings contributes zero V; an eligible unmarked
+finding on the same task still counts. The process inputs show the adjusted
+`triaged_findings` and the `excluded_benchmark_findings` count (including zero
+when no eligible findings match). C, A, R, the label gate, and the server's
+`/stats` are unchanged. Without the flag, V remains unfiltered.
+
+`artex-scoreboard -from-json` accepts aggregate-only JSONL without finding IDs
+and cannot be combined with the flag. The bench judge uses the frozen finding
+IDs, statuses and linked node states. If they are missing or disagree with the
+frozen V, the process score is omitted with a `process_yield_unavailable` reason;
+independent labels are still scored.
+
+### Exit shares
+
 The separate exit shares use recorded budget-exit counts as the denominator.
 Only `call_timeout` and `gateway_waf_blocked` are model-side; only `run_budget` and
 `max_turns` are path-side. Other exits, including generic timeouts and unlabeled

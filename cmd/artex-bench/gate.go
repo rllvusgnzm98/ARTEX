@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/findingprovenance"
 )
 
 var gateScenarios = []string{
@@ -25,17 +26,19 @@ type gateReport struct {
 }
 
 type gateScenario struct {
-	Scenario       string                 `json:"scenario"`
-	ScenarioSHA256 string                 `json:"scenario_sha256"`
-	SnapshotSHA256 string                 `json:"snapshot_sha256,omitempty"`
-	Labels         []labelResult          `json:"labels"`
-	ProcessYield   *db.ProcessYieldResult `json:"process_yield,omitempty"`
+	Scenario                string                 `json:"scenario"`
+	ScenarioSHA256          string                 `json:"scenario_sha256"`
+	SnapshotSHA256          string                 `json:"snapshot_sha256,omitempty"`
+	Labels                  []labelResult          `json:"labels"`
+	ProcessYield            *db.ProcessYieldResult `json:"process_yield,omitempty"`
+	ProcessYieldUnavailable string                 `json:"process_yield_unavailable,omitempty"`
 }
 
 func runGate(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("gate", flag.ContinueOnError)
 	returns := flags.String("returns", "", "directory with per-scenario snapshot.json and optional review.json")
 	fixtures := flags.String("scenarios", "benchmark/scenarios/testdata", "pinned scenario directory")
+	provenancePath := flags.String("provenance", "", "exclude benchmark findings from process yield using this JSON map")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -45,9 +48,13 @@ func runGate(args []string, out io.Writer) error {
 	if info, err := os.Stat(*returns); err != nil || !info.IsDir() {
 		return errors.New("gate -returns must be an existing directory")
 	}
+	provenance, err := findingprovenance.Read(*provenancePath)
+	if err != nil {
+		return err
+	}
 	report := gateReport{Version: 1, Counts: map[string]int{"pass": 0, "fail": 0, "unknown": 0}}
 	for _, id := range gateScenarios {
-		item, err := scoreReturn(*returns, *fixtures, id)
+		item, err := scoreReturn(*returns, *fixtures, id, provenance)
 		if err != nil {
 			return fmt.Errorf("gate: %s: %w", id, err)
 		}
@@ -72,7 +79,7 @@ func runGate(args []string, out io.Writer) error {
 	return encoder.Encode(report)
 }
 
-func scoreReturn(returns, fixtures, id string) (gateScenario, error) {
+func scoreReturn(returns, fixtures, id string, provenance findingprovenance.Map) (gateScenario, error) {
 	definition, labels, err := loadScenario(fixtures, id)
 	if err != nil {
 		return gateScenario{}, err
@@ -99,11 +106,12 @@ func scoreReturn(returns, fixtures, id string) (gateScenario, error) {
 	if reviewErr == nil && len(review) == 0 {
 		return gateScenario{}, errors.New("review file is empty")
 	}
-	score, err := score(id, item.ScenarioSHA256, labels, snapshot, review)
+	score, err := score(id, item.ScenarioSHA256, labels, snapshot, review, provenance)
 	if err != nil {
 		return gateScenario{}, err
 	}
 	item.SnapshotSHA256, item.Labels = score.SnapshotSHA256, score.Labels
 	item.ProcessYield = score.ProcessYield
+	item.ProcessYieldUnavailable = score.ProcessYieldUnavailable
 	return item, nil
 }

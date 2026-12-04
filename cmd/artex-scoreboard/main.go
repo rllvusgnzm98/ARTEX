@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/findingprovenance"
 )
 
 func main() {
@@ -25,8 +26,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	format := fs.String("format", "json", "output format: json or md")
 	fromJSON := fs.String("from-json", "", "read task aggregate JSON lines from a file instead of PostgreSQL")
+	provenancePath := fs.String("provenance", "", "exclude benchmark findings from process yield using this JSON map (PostgreSQL only)")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: artex-scoreboard [-format json|md] TASK_ID [TASK_ID ...]")
+		fmt.Fprintln(stderr, "Usage: artex-scoreboard [-format json|md] [-provenance FILE] TASK_ID [TASK_ID ...]")
 		fmt.Fprintln(stderr, "       artex-scoreboard [-format json|md] -from-json FILE")
 		fmt.Fprintln(stderr, "Reads PostgreSQL using ARTEX_PG_DSN or the ARTEX config file.")
 		fs.PrintDefaults()
@@ -35,6 +37,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err == flag.ErrHelp {
 			return 0
 		}
+		return 2
+	}
+	if *fromJSON != "" && *provenancePath != "" {
+		fmt.Fprintln(stderr, "-provenance requires PostgreSQL; -from-json aggregates do not contain finding IDs")
 		return 2
 	}
 	if (*format != "json" && *format != "md") || (*fromJSON == "") == (fs.NArg() == 0) {
@@ -51,14 +57,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ids = append(ids, id)
 	}
 	var stats []db.TaskScoreboardStats
-	var err error
+	provenance, err := findingprovenance.Read(*provenancePath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	if *fromJSON != "" {
 		stats, err = readStatsJSON(*fromJSON)
 	} else {
 		var dsn string
 		dsn, _, err = db.DSN()
 		if err == nil {
-			stats, err = db.ReadTaskScoreboardStats(ctx, dsn, ids)
+			stats, err = db.ReadTaskScoreboardStatsWithExclusions(ctx, dsn, ids, provenance.IDs())
 		}
 	}
 	if err != nil {

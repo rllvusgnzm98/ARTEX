@@ -99,3 +99,87 @@ func TestCohortGate(t *testing.T) {
 		t.Fatalf("expected stale review to block reporting, got %v and %s", err, out.String())
 	}
 }
+
+func TestJudgeAndGateFindingProvenance(t *testing.T) {
+	const fixtures = "../../benchmark/scenarios/testdata"
+	const provenance = "../../internal/findingprovenance/testdata/provenance.json"
+	returns := t.TempDir()
+	id := gateScenarios[0]
+	definition, _, err := loadScenario(fixtures, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(returns, id)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "snapshot.json")
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	snapshot := frozenRecord{
+		Version: 1, Scenario: id, ScenarioSHA256: digest(definition),
+		Boundary: boundary{"1", id, strings.Repeat("a", 40), now, now.Add(time.Second)},
+		Evidence: map[string]json.RawMessage{
+			"findings": json.RawMessage(`[
+				{"id":101,"node_id":11,"status":"confirmed"},
+				{"id":102,"node_id":null,"status":"pending"},
+				{"id":103,"node_id":12,"status":"fixed"},
+				{"id":104,"node_id":null,"status":"risk_accepted"}
+			]`),
+			"nodes": json.RawMessage(`[{"id":11,"state":"confirmed"},{"id":12,"state":"dismissed"}]`),
+			"scoreboard": json.RawMessage(`{"plan_rounds":{"count":2},"process_yield_inputs":{
+				"credential_counts":{"total":1},"assets_touched_confirmed":1,"triaged_findings":2}}`),
+		},
+	}
+	write := func() {
+		t.Helper()
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	judge := []string{"judge", "-scenario", id, "-scenarios", fixtures, "-snapshot", path, "-provenance", provenance}
+	gate := []string{"gate", "-returns", returns, "-scenarios", fixtures, "-provenance", provenance}
+	check := func(wantAvailable bool) {
+		t.Helper()
+		var judged scoreReport
+		var gated gateReport
+		for _, cmd := range []struct {
+			args []string
+			dst  any
+		}{{judge, &judged}, {gate, &gated}} {
+			var out bytes.Buffer
+			if err := run(cmd.args, &out); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(out.Bytes(), cmd.dst); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if gated.Counts["unknown"] != 27 || len(judged.Labels) != len(gated.Scenarios[0].Labels) {
+			t.Fatalf("provenance must not affect gate labels: %+v", gated.Counts)
+		}
+		for _, item := range []scoreReport{
+			judged, {ProcessYield: gated.Scenarios[0].ProcessYield, ProcessYieldUnavailable: gated.Scenarios[0].ProcessYieldUnavailable},
+		} {
+			if !wantAvailable {
+				if item.ProcessYield != nil || !strings.Contains(item.ProcessYieldUnavailable, "frozen findings and nodes") {
+					t.Fatalf("missing finding data must not produce a filtered score: %+v", item)
+				}
+				continue
+			}
+			p := item.ProcessYield
+			if p == nil || p.Inputs.TriagedFindings != 1 || p.Inputs.ExcludedBenchmarkFindings == nil ||
+				*p.Inputs.ExcludedBenchmarkFindings != 1 || *p.Progress != 1.5 || item.ProcessYieldUnavailable != "" {
+				t.Fatalf("only matching, eligible findings should be excluded: %+v", p)
+			}
+		}
+	}
+	check(true)
+	delete(snapshot.Evidence, "findings")
+	write()
+	check(false)
+}

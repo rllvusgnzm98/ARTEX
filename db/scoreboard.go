@@ -27,6 +27,11 @@ type TaskScoreboardStats struct {
 // ReadTaskScoreboardStats collects all tasks from a single read-only snapshot.
 // It bypasses Open, which can create databases, run migrations, and seed data.
 func ReadTaskScoreboardStats(ctx context.Context, dsn string, taskIDs []int64) ([]TaskScoreboardStats, error) {
+	return ReadTaskScoreboardStatsWithExclusions(ctx, dsn, taskIDs, nil)
+}
+
+// ReadTaskScoreboardStatsWithExclusions excludes the supplied finding IDs from V only.
+func ReadTaskScoreboardStatsWithExclusions(ctx context.Context, dsn string, taskIDs, findingIDs []int64) ([]TaskScoreboardStats, error) {
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, databaseFailure(err, "PostgreSQL connection failed")
@@ -42,6 +47,12 @@ func ReadTaskScoreboardStats(ctx context.Context, dsn string, taskIDs []int64) (
 		task, err := readTaskScoreboardStats(ctx, tx, id)
 		if err != nil {
 			return nil, fmt.Errorf("task %d: %w", id, err)
+		}
+		if findingIDs != nil {
+			task.ProcessYieldInputs, err = excludeBenchmarkFindings(ctx, tx, id, task.ProcessYieldInputs, findingIDs)
+			if err != nil {
+				return nil, fmt.Errorf("task %d: %w", id, err)
+			}
 		}
 		stats = append(stats, task)
 	}

@@ -21,8 +21,15 @@ type ProcessYieldInputs struct {
 	AssetsTouchedConfirmed int              `json:"assets_touched_confirmed"`
 	// TriagedFindings counts human-triaged true-positive findings: status in
 	// (confirmed, resolved, fixed, risk_accepted), excluding dismissed exploration nodes.
-	TriagedFindings    int                     `json:"triaged_findings"`
-	NegativeDirections NegativeDirectionCounts `json:"negative_directions"`
+	TriagedFindings           int                     `json:"triaged_findings"`
+	ExcludedBenchmarkFindings *int                    `json:"excluded_benchmark_findings,omitempty"`
+	NegativeDirections        NegativeDirectionCounts `json:"negative_directions"`
+}
+
+func (p ProcessYieldInputs) WithBenchmarkFindingsExcluded(count int) ProcessYieldInputs {
+	p.TriagedFindings -= count
+	p.ExcludedBenchmarkFindings = &count
+	return p
 }
 
 const (
@@ -76,16 +83,29 @@ func ProcessYield(stats TaskScoreboardStats) ProcessYieldResult {
 	return r
 }
 
+const triagedFindingsSQL = `
+FROM findings f
+WHERE f.task_id=$1 AND f.status IN ('confirmed','resolved','fixed','risk_accepted')
+  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id=f.node_id AND n.state='dismissed')`
+
+func excludeBenchmarkFindings(ctx context.Context, q statsQuerier, taskID int64, p *ProcessYieldInputs, findingIDs []int64) (*ProcessYieldInputs, error) {
+	var count int
+	if len(findingIDs) > 0 {
+		if err := q.QueryRowContext(ctx, "SELECT count(*) "+triagedFindingsSQL+" AND f.id = ANY($2::bigint[])",
+			taskID, findingIDs).Scan(&count); err != nil {
+			return nil, fmt.Errorf("benchmark finding exclusions: %w", err)
+		}
+	}
+	filtered := p.WithBenchmarkFindingsExcluded(count)
+	return &filtered, nil
+}
+
 func readProcessYieldInputs(ctx context.Context, q statsQuerier, taskID, expID int64) (*ProcessYieldInputs, error) {
 	p := &ProcessYieldInputs{CredentialCounts: CredentialCounts{ByType: make(map[string]int)}}
 	if err := readProcessCredentialCounts(ctx, q, taskID, &p.CredentialCounts); err != nil {
 		return nil, fmt.Errorf("credential counts: %w", err)
 	}
-	if err := q.QueryRowContext(ctx, `
-SELECT count(*)
-FROM findings f
-WHERE f.task_id=$1 AND f.status IN ('confirmed','resolved','fixed','risk_accepted')
-  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id=f.node_id AND n.state='dismissed')`,
+	if err := q.QueryRowContext(ctx, "SELECT count(*) "+triagedFindingsSQL,
 		taskID).Scan(&p.TriagedFindings); err != nil {
 		return nil, fmt.Errorf("triaged findings: %w", err)
 	}

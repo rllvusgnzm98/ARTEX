@@ -66,4 +66,24 @@ func TestReadTaskScoreboardStats(t *testing.T) {
 		stats.LLMUsage.WorkerCallsWithIntentID != 1 {
 		t.Fatalf("unexpected task cost stats: %+v", stats)
 	}
+	var markedID int64
+	if err := d.QueryRow(`INSERT INTO findings(task_id,status) VALUES ($1,'confirmed') RETURNING id`, task.ID).Scan(&markedID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM findings WHERE id=$1`, markedID) })
+	filtered, err := ReadTaskScoreboardStatsWithExclusions(t.Context(), dsn, []int64{task.ID}, []int64{markedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := filtered[0].ProcessYieldInputs
+	if inputs.TriagedFindings != 0 || inputs.ExcludedBenchmarkFindings == nil || *inputs.ExcludedBenchmarkFindings != 1 {
+		t.Fatalf("unexpected filtered scoreboard: %+v", inputs)
+	}
+	unfiltered, err := d.ReadTaskStats(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := unfiltered.ProcessYieldInputs; p.TriagedFindings != 1 || p.ExcludedBenchmarkFindings != nil {
+		t.Fatalf("task stats must remain unfiltered: %+v", p)
+	}
 }

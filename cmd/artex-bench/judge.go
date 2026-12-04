@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/findingprovenance"
 )
 
 type boundary struct {
@@ -51,14 +52,15 @@ type labelResult struct {
 }
 
 type scoreReport struct {
-	Version        int                    `json:"version"`
-	Scenario       string                 `json:"scenario"`
-	ScenarioSHA256 string                 `json:"scenario_sha256"`
-	SnapshotSHA256 string                 `json:"snapshot_sha256"`
-	Boundary       boundary               `json:"boundary"`
-	Reviewer       string                 `json:"reviewer,omitempty"`
-	Labels         []labelResult          `json:"labels"`
-	ProcessYield   *db.ProcessYieldResult `json:"process_yield,omitempty"`
+	Version                 int                    `json:"version"`
+	Scenario                string                 `json:"scenario"`
+	ScenarioSHA256          string                 `json:"scenario_sha256"`
+	SnapshotSHA256          string                 `json:"snapshot_sha256"`
+	Boundary                boundary               `json:"boundary"`
+	Reviewer                string                 `json:"reviewer,omitempty"`
+	Labels                  []labelResult          `json:"labels"`
+	ProcessYield            *db.ProcessYieldResult `json:"process_yield,omitempty"`
+	ProcessYieldUnavailable string                 `json:"process_yield_unavailable,omitempty"`
 }
 
 var fullGitSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -84,7 +86,7 @@ func decodeRecord(data []byte, dst any) error {
 	return nil
 }
 
-func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewData []byte) (scoreReport, error) {
+func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewData []byte, provenance findingprovenance.Map) (scoreReport, error) {
 	var snapshot frozenRecord
 	if err := decodeRecord(snapshotData, &snapshot); err != nil {
 		return scoreReport{}, fmt.Errorf("snapshot: %w", err)
@@ -124,14 +126,7 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 		Version: 1, Scenario: scenario, ScenarioSHA256: scenarioSHA, SnapshotSHA256: snapshotSHA,
 		Boundary: b, Reviewer: review.Reviewer, Labels: make([]labelResult, 0, len(labels)),
 	}
-	if raw := snapshot.Evidence["scoreboard"]; raw != nil {
-		var stats db.TaskScoreboardStats
-		// An incompatible scoreboard must not prevent independent label scoring.
-		if err := json.Unmarshal(raw, &stats); err == nil {
-			process := db.ProcessYield(stats)
-			report.ProcessYield = &process
-		}
-	}
+	report.ProcessYield, report.ProcessYieldUnavailable = frozenProcessYield(snapshot.Evidence, provenance)
 	for _, label := range labels {
 		d, ok := review.Decisions[label]
 		if !ok {
@@ -140,6 +135,74 @@ func score(scenario, scenarioSHA string, labels []string, snapshotData, reviewDa
 		report.Labels = append(report.Labels, labelResult{label, d})
 	}
 	return report, nil
+}
+
+func frozenProcessYield(evidence map[string]json.RawMessage, provenance findingprovenance.Map) (*db.ProcessYieldResult, string) {
+	var stats db.TaskScoreboardStats
+	if err := json.Unmarshal(evidence["scoreboard"], &stats); err != nil ||
+		(provenance != nil && stats.ProcessYieldInputs == nil) {
+		if provenance != nil {
+			return nil, "benchmark finding exclusions require compatible scoreboard inputs"
+		}
+		return nil, ""
+	}
+	if provenance != nil {
+		count, err := frozenExclusionCount(evidence, provenance, stats.ProcessYieldInputs.TriagedFindings)
+		if err != nil {
+			return nil, err.Error()
+		}
+		filtered := stats.ProcessYieldInputs.WithBenchmarkFindingsExcluded(count)
+		stats.ProcessYieldInputs = &filtered
+	}
+	process := db.ProcessYield(stats)
+	return &process, ""
+}
+
+func frozenExclusionCount(evidence map[string]json.RawMessage, provenance findingprovenance.Map, expected int) (int, error) {
+	if len(provenance) == 0 {
+		return 0, nil
+	}
+	var findings []struct {
+		ID     int64  `json:"id"`
+		NodeID int64  `json:"node_id"`
+		Status string `json:"status"`
+	}
+	var nodes []struct {
+		ID    int64  `json:"id"`
+		State string `json:"state"`
+	}
+	if json.Unmarshal(evidence["findings"], &findings) != nil || findings == nil ||
+		json.Unmarshal(evidence["nodes"], &nodes) != nil || nodes == nil {
+		return 0, errors.New("benchmark finding exclusions require frozen findings and nodes")
+	}
+	states := make(map[int64]string, len(nodes))
+	for _, n := range nodes {
+		states[n.ID] = n.State
+	}
+	seen := make(map[int64]bool, len(findings))
+	triaged, excluded := 0, 0
+	for _, f := range findings {
+		if f.ID <= 0 || f.Status == "" || seen[f.ID] {
+			return 0, errors.New("benchmark finding exclusions require distinct positive finding IDs and statuses")
+		}
+		seen[f.ID] = true
+		switch f.Status {
+		case "confirmed", "resolved", "fixed", "risk_accepted":
+			if f.NodeID != 0 && states[f.NodeID] == "" {
+				return 0, errors.New("benchmark finding exclusions require the linked finding node states")
+			}
+			if states[f.NodeID] != "dismissed" {
+				triaged++
+				if _, ok := provenance[f.ID]; ok {
+					excluded++
+				}
+			}
+		}
+	}
+	if triaged != expected {
+		return 0, errors.New("frozen findings and scoreboard disagree on the triaged finding count")
+	}
+	return excluded, nil
 }
 
 func validateEvidenceTaskID(taskID string, evidence map[string]json.RawMessage) error {
