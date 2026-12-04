@@ -124,7 +124,7 @@ WITH anchors AS (
 	JOIN assets x ON x.id=a.asset_id
 	WHERE n.exploration_id=$1
 ), touched AS (
-	SELECT asset_id, type FROM anchors WHERE kind='fact' AND state='confirmed' AND confidence='observed'
+	SELECT asset_id, type FROM anchors WHERE kind='fact' AND state='confirmed' AND lower(confidence)='observed'
 	UNION
 	SELECT x.id, x.type FROM credentials c JOIN assets x ON x.id=c.host_asset_id
 	WHERE c.task_id=$2 AND c.verified

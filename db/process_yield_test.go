@@ -2,6 +2,46 @@ package db
 
 import "testing"
 
+func TestProcessYieldObservedAssetConfidence(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := t.Context()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var expID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO explorations(goal) VALUES ('process yield test') RETURNING id`).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	for _, confidence := range []string{"observed", "Observed", "observed (unverified)"} {
+		var assetID, factID int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO assets(type) VALUES ('ip') RETURNING id`).Scan(&assetID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRowContext(ctx, `
+INSERT INTO exploration_nodes(exploration_id, kind, state, payload)
+VALUES ($1, 'fact', 'confirmed', jsonb_build_object('confidence', $2::text)) RETURNING id`,
+			expID, confidence).Scan(&factID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1, $2)`, factID, assetID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var touched int
+	if err := tx.QueryRowContext(ctx, processAssetsSQL, expID, 0).Scan(&touched); err != nil {
+		t.Fatal(err)
+	}
+	if touched != 2 {
+		t.Fatalf("touched assets = %d, want 2 (observed and Observed only)", touched)
+	}
+}
+
 func TestProcessYieldFixtureOrdering(t *testing.T) {
 	// These illustrative aggregates pin ordering only. The real values require
 	// frozen inputs; V, A, and unique directions were not measured here.
