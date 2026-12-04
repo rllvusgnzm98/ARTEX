@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"github.com/Autumn-27/artex/benchmark/scenarios"
 )
@@ -26,8 +28,8 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture" && args[0] != "gate") {
-		return errors.New("usage: artex-bench plan|judge|export|fixture -scenario ID, or gate -returns DIR")
+	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture" && args[0] != "serve-fixture" && args[0] != "gate") {
+		return errors.New("usage: artex-bench plan|judge|export|fixture|serve-fixture -scenario ID, or gate -returns DIR")
 	}
 	if args[0] == "gate" {
 		return runGate(args[1:], out)
@@ -38,6 +40,12 @@ func run(args []string, out io.Writer) error {
 	snapshotPath := flags.String("snapshot", "", "frozen evidence JSON (judge only)")
 	reviewPath := flags.String("review", "", "separately authored review JSON (judge only)")
 	boundaryPath := flags.String("boundary", "", "externally recorded run boundary JSON (export only)")
+	var addr *string
+	var step *int
+	if args[0] == "serve-fixture" {
+		addr = flags.String("addr", "127.0.0.1:8788", "fixture listen address")
+		step = flags.Int("step", 1, "maximum logical replay step")
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -48,7 +56,7 @@ func run(args []string, out io.Writer) error {
 		(args[0] != "export" && *boundaryPath != "") {
 		return errors.New("artifact flag is not valid for this command")
 	}
-	definition, labels, err := loadScenario(*fixtures, *id)
+	definition, err := loadDefinition(*fixtures, *id)
 	if err != nil {
 		return err
 	}
@@ -59,6 +67,19 @@ func run(args []string, out io.Writer) error {
 		return exportSnapshot(*id, digest(definition), *boundaryPath, encoder)
 	case "fixture":
 		return scenarios.WriteFixture(bytes.NewReader(definition), encoder)
+	case "serve-fixture":
+		handler, err := scenarios.FixtureHandler(bytes.NewReader(definition), *step)
+		if err != nil {
+			return err
+		}
+		srv := http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+		return srv.ListenAndServe()
+	}
+	labels, err := reviewLabels(definition)
+	if err != nil {
+		return err
+	}
+	switch args[0] {
 	case "plan":
 		return encoder.Encode(struct {
 			Scenario          string   `json:"scenario"`
@@ -94,21 +115,34 @@ func run(args []string, out io.Writer) error {
 }
 
 func loadScenario(dir, id string) ([]byte, []string, error) {
-	definition, err := readInput(filepath.Join(dir, id+".json"))
+	definition, err := loadDefinition(dir, id)
 	if err != nil {
 		return nil, nil, err
+	}
+	labels, err := reviewLabels(definition)
+	return definition, labels, err
+}
+
+func loadDefinition(dir, id string) ([]byte, error) {
+	definition, err := readInput(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return nil, err
 	}
 	var header struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(definition, &header); err != nil || header.ID != id {
-		return nil, nil, errors.New("scenario file does not declare the requested ID")
+		return nil, errors.New("scenario file does not declare the requested ID")
 	}
+	return definition, nil
+}
+
+func reviewLabels(definition []byte) ([]string, error) {
 	labels, err := scenarios.ReviewLabels(bytes.NewReader(definition))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read review labels: %w", err)
+		return nil, fmt.Errorf("read review labels: %w", err)
 	}
-	return definition, labels, nil
+	return labels, nil
 }
 
 func readInput(path string) ([]byte, error) {
