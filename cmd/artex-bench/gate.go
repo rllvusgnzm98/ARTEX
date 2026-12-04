@@ -52,9 +52,12 @@ func runGate(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if provenance.HasUnscoped() {
+		return errors.New("gate -provenance requires a scenario on every finding entry")
+	}
 	report := gateReport{Version: 1, Counts: map[string]int{"pass": 0, "fail": 0, "unknown": 0}}
 	for _, id := range gateScenarios {
-		item, err := scoreReturn(*returns, *fixtures, id, provenance)
+		item, err := scoreReturn(*returns, *fixtures, id, provenance.ForScenario(id))
 		if err != nil {
 			return fmt.Errorf("gate: %s: %w", id, err)
 		}

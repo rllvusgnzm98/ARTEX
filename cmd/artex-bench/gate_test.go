@@ -130,7 +130,7 @@ func TestJudgeAndGateFindingProvenance(t *testing.T) {
 				"credential_counts":{"total":1},"assets_touched_confirmed":1,"triaged_findings":2}}`),
 		},
 	}
-	write := func() {
+	write := func(path string, snapshot frozenRecord) {
 		t.Helper()
 		raw, err := json.Marshal(snapshot)
 		if err != nil {
@@ -140,7 +140,19 @@ func TestJudgeAndGateFindingProvenance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write()
+	write(path, snapshot)
+	otherID := gateScenarios[1]
+	otherDefinition, _, err := loadScenario(fixtures, otherID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := snapshot
+	other.Scenario, other.ScenarioSHA256 = otherID, digest(otherDefinition)
+	other.Boundary.RunID = otherID
+	if err := os.Mkdir(filepath.Join(returns, otherID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(returns, otherID, "snapshot.json"), other)
 	judge := []string{"judge", "-scenario", id, "-scenarios", fixtures, "-snapshot", path, "-provenance", provenance}
 	gate := []string{"gate", "-returns", returns, "-scenarios", fixtures, "-provenance", provenance}
 	check := func(wantAvailable bool) {
@@ -162,6 +174,11 @@ func TestJudgeAndGateFindingProvenance(t *testing.T) {
 		if gated.Counts["unknown"] != 27 || len(judged.Labels) != len(gated.Scenarios[0].Labels) {
 			t.Fatalf("provenance must not affect gate labels: %+v", gated.Counts)
 		}
+		p := gated.Scenarios[1].ProcessYield
+		if p == nil || p.Inputs.TriagedFindings != 2 || p.Inputs.ExcludedBenchmarkFindings == nil ||
+			*p.Inputs.ExcludedBenchmarkFindings != 0 || *p.Progress != 2 {
+			t.Fatalf("the same finding ID in a different scenario must not be excluded: %+v", p)
+		}
 		for _, item := range []scoreReport{
 			judged, {ProcessYield: gated.Scenarios[0].ProcessYield, ProcessYieldUnavailable: gated.Scenarios[0].ProcessYieldUnavailable},
 		} {
@@ -179,7 +196,17 @@ func TestJudgeAndGateFindingProvenance(t *testing.T) {
 		}
 	}
 	check(true)
+	unscoped := filepath.Join(returns, "unscoped.json")
+	if err := os.WriteFile(unscoped, []byte(`{"version":1,"findings":[{"finding_id":101,"challenge_id":"example-a"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gate[len(gate)-1] = unscoped
+	var out bytes.Buffer
+	if err := run(gate, &out); err == nil || !strings.Contains(err.Error(), "requires a scenario on every finding entry") || out.Len() != 0 {
+		t.Fatalf("gate should reject unscoped entries: %v, %s", err, out.String())
+	}
+	gate[len(gate)-1] = provenance
 	delete(snapshot.Evidence, "findings")
-	write()
+	write(path, snapshot)
 	check(false)
 }

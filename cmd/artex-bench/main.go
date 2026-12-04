@@ -92,7 +92,7 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	report, err := score(*id, digest(definition), labels, snapshot, review, provenance)
+	report, err := score(*id, digest(definition), labels, snapshot, review, provenance.ForScenario(*id))
 	if err != nil {
 		return err
 	}

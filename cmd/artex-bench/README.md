@@ -120,15 +120,20 @@ artex-bench gate -returns returns/ -provenance /path/to/provenance.json
 Provide a frozen, independently reviewed JSON file:
 
 ```json
-{"version":1,"findings":[{"finding_id":101,"challenge_id":"example-a"}]}
+{"version":1,"findings":[{"finding_id":101,"challenge_id":"example-a","scenario":"negative-only-controls"}]}
 ```
 
 See the [synthetic sample](../../internal/findingprovenance/testdata/provenance.json).
-Finding IDs are positive integers and may appear only once. Challenge IDs are
-nonblank strings kept as provenance; several findings may share a challenge ID.
-Use a map for the source database or coordinated set of snapshots being scored:
-finding IDs are not globally unique across independent databases. Keep real maps
-outside the repository.
+Finding IDs are positive integers and may appear only once per scenario scope.
+Challenge IDs are nonblank strings kept as provenance; several findings may share
+a challenge ID. Finding IDs can collide across independent databases:
+
+- `gate` requires a `scenario` on every entry and applies it only to the matching return.
+- `judge` applies entries without a `scenario` and entries matching its snapshot scenario.
+- `artex-scoreboard` reads one database, ignores `scenario`, and treats repeated IDs as one.
+  Use a map made for that database.
+
+Keep real maps outside the repository.
 
 Only mapped findings that would otherwise count in V are removed. A task with
 only mapped sub-challenge findings contributes zero V; an eligible unmarked
