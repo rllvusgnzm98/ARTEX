@@ -1,6 +1,6 @@
 # Offline P0 benchmark review tools
 
-This directory supports planning and independent review of a **single** synthetic scenario. It does not start ARTEX, provision a database or target, use model API keys, or run scanners. The no-network judge profile is separate from the existing TSec Benchmark Compose configuration. The ARTEX task launcher and independent fixture sources are not implemented: a plan always emits `runtime_executable: false`.
+This directory supports planning, inert fixture serving, and independent review of a **single** synthetic scenario. It does not start ARTEX, use model API keys, or run scanners. The no-network judge and isolated smoke profiles are separate from the existing TSec Benchmark Compose configuration. There is no ARTEX task launcher: a plan always emits `runtime_executable: false`.
 
 From the repository root:
 
@@ -16,11 +16,44 @@ The plan reads one of the eight declarative scenario files and lists that scenar
 
 ## Data projection and read-only export
 
-`go run ./cmd/artex-bench fixture -scenario ID` prints local JSON records for any of the eight definitions. It omits `expected`, observation result enums, and withheld observations; the output is not a server and does not enforce release steps. The descriptions and directions still come from the same scenario authors and can explicitly describe discrepancies. Treat this projection as synthetic design data, not as an independent oracle or a blind evaluation input.
+`go run ./cmd/artex-bench fixture -scenario ID` prints all non-withheld records for offline inspection. For a step-gated replay, start the read-only service:
 
-`go run ./cmd/artex-bench export -scenario ID -boundary boundary.json` writes a snapshot to stdout from an existing dedicated benchmark database. Set `BENCH_EXPORT_PG_DSN` through the environment to that database using read-only credentials. Do not use a shared or production database. The exporter rejects a database that does not contain exactly one matching undeleted task. It reads task status and database timestamps, persisted graph states and selected outcome fields, evidence references, edges, finding rows, and a scoreboard row in one repeatable-read, read-only transaction. It does not migrate, seed, or update anything. The caller supplies the run boundary in the format below. That metadata is not evidence of exactly one start and must be cross-checked by an independent reviewer.
+```sh
+go run ./cmd/artex-bench serve-fixture -scenario linked-record-review -step 1
+curl --noproxy '*' http://127.0.0.1:8788/fixture
+```
+
+The service binds to loopback by default. Inside an internal-only container network,
+bind to the container interface without publishing a host port. It serves one fixed scenario
+and step; restart it with a later `-step` to release that stage. Requests cannot select
+a different scenario, advance the step, or fetch other paths. The JSON contains the
+task text, asset aliases, directions, and observations released through that step.
+The projection does not decode `expected`, does not expose the result enums, and
+never serves withheld observations. Descriptions authored as part of the fixtures
+can still explicitly describe discrepancies. Treat this synthetic data as neither
+an independent oracle nor a blind evaluation input.
+
+`go run ./cmd/artex-bench export -scenario ID -boundary boundary.json` writes a snapshot to stdout from an existing dedicated benchmark database. Set `BENCH_EXPORT_PG_DSN` through the environment to that database using read-only credentials. Do not use a shared or production database. Use a fresh database per scenario: the requested undeleted task must be the only task row, so even a second deleted row causes rejection. It reads task status and database timestamps, persisted graph states and selected outcome fields, evidence references, edges, finding rows, and a scoreboard row in one repeatable-read, read-only transaction. It does not migrate, seed, or update anything. The caller supplies the run boundary in the format below. That metadata is not evidence of exactly one start and must be cross-checked by an independent reviewer.
 
 The export includes the asset catalog, task scope and its provenance, member asset IDs for collections in scope, the objective evidence ledger, all exploration edges, and selected fact and goal metadata. Raw evidence text, terminal reasons, report summaries, and full node payloads are omitted; text-presence hints are not proof of a qualifying negative or sufficient goal closure. A reviewer still needs independent source material, coverage, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
+
+### Docker replay smoke test
+
+```sh
+(
+  project="p0-smoke-$(date +%s)"
+  trap 'docker compose -p "$project" -f docker-compose.p0-smoke.yml down --volumes --remove-orphans' EXIT
+  docker compose -p "$project" -f docker-compose.p0-smoke.yml up --build --abort-on-container-exit --exit-code-from smoke
+)
+```
+
+Image and module downloads happen during setup/build. The smoke containers run
+on an internal network with no published ports and no Docker socket. The
+disposable PostgreSQL instance uses trust authentication only on that private
+test network. The test fetches the staged fixture, gets a fixed local stub
+completion receipt, seeds one synthetic task, freezes it using a read-only DB
+role, and checks gate ingestion. This is a persistence and export test, not
+an ARTEX agent run or independent adjudication; all gate labels remain unknown.
 
 ## Review contract
 

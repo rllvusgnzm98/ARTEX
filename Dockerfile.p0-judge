@@ -11,6 +11,15 @@ COPY notify ./notify
 COPY sidequestion ./sidequestion
 RUN CGO_ENABLED=0 go build -trimpath -o /artex-bench ./cmd/artex-bench
 
+FROM build AS smoke-build
+RUN CGO_ENABLED=0 go test -tags p0smoke -trimpath -c -o /p0-smoke ./cmd/artex-bench
+
+FROM scratch AS smoke
+COPY --from=smoke-build /p0-smoke /p0-smoke
+COPY benchmark/scenarios/testdata /benchmark/scenarios/testdata
+USER 65532:65532
+ENTRYPOINT ["/p0-smoke", "-test.run=^TestP0ReplaySmoke$", "-test.v"]
+
 FROM scratch
 COPY --from=build /artex-bench /artex-bench
 COPY benchmark/scenarios/testdata /benchmark/scenarios/testdata
