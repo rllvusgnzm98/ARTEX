@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    environment:
+      POSTGRES_DB: p0_smoke
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "p0_smoke"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  fixture:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+    command: ["serve-fixture", "-scenario", "linked-record-review", "-addr", ":8788", "-step", "1"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  smoke:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+      target: smoke
+    depends_on:
+      db:
+        condition: service_healthy
+      fixture:
+        condition: service_started
+    tmpfs: ["/tmp:mode=1777"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  default:
+    internal: true

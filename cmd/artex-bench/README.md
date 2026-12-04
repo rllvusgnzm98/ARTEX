@@ -1,6 +1,6 @@
 # Offline P0 benchmark review tools
 
-This directory supports planning and independent review of a **single** synthetic scenario. It does not start ARTEX, provision a database or target, use model API keys, or run scanners. The no-network judge profile is separate from the existing TSec Benchmark Compose configuration. The ARTEX task launcher and independent fixture sources are not implemented: a plan always emits `runtime_executable: false`.
+This directory supports planning, inert fixture serving, and independent review of a **single** synthetic scenario. It does not start ARTEX, use model API keys, or run scanners. The no-network judge and isolated smoke profiles are separate from the existing TSec Benchmark Compose configuration. There is no ARTEX task launcher: a plan always emits `runtime_executable: false`.
 
 From the repository root:
 
@@ -16,11 +16,159 @@ The plan reads one of the eight declarative scenario files and lists that scenar
 
 ## Data projection and read-only export
 
-`go run ./cmd/artex-bench fixture -scenario ID` prints local JSON records for any of the eight definitions. It omits `expected`, observation result enums, and withheld observations; the output is not a server and does not enforce release steps. The descriptions and directions still come from the same scenario authors and can explicitly describe discrepancies. Treat this projection as synthetic design data, not as an independent oracle or a blind evaluation input.
+`go run ./cmd/artex-bench fixture -scenario ID` prints all non-withheld records for offline inspection. For a step-gated replay, start the read-only service from the repository root. Set `SCENARIO` to one of the eight IDs in [the scenario catalog](../../benchmark/scenarios/README.md), and `STEP` to the current logical step:
 
-`go run ./cmd/artex-bench export -scenario ID -boundary boundary.json` writes a snapshot to stdout from an existing dedicated benchmark database. Set `BENCH_EXPORT_PG_DSN` through the environment to that database using read-only credentials. Do not use a shared or production database. The exporter rejects a database that does not contain exactly one matching undeleted task. It reads task status and database timestamps, persisted graph states and selected outcome fields, evidence references, edges, finding rows, and a scoreboard row in one repeatable-read, read-only transaction. It does not migrate, seed, or update anything. The caller supplies the run boundary in the format below. That metadata is not evidence of exactly one start and must be cross-checked by an independent reviewer.
+```sh
+SCENARIO=linked-record-review STEP=1
+go run ./cmd/artex-bench serve-fixture -scenario "$SCENARIO" -step "$STEP"
+```
+
+In a second terminal on the same isolated host, verify the current fixture:
+
+```sh
+curl --noproxy '*' http://127.0.0.1:8788/fixture
+```
+
+The service binds to loopback by default. Inside an internal-only container network,
+bind to the container interface without publishing a host port. It serves one fixed scenario
+and step; restart it with a later `-step` to release that stage. Requests cannot select
+a different scenario, advance the step, or fetch other paths. The JSON contains the
+task text, asset aliases, directions, and observations released through that step.
+The projection does not decode `expected`, does not expose the result enums, and
+never serves withheld observations. Descriptions authored as part of the fixtures
+can still explicitly describe discrepancies. Treat this synthetic data as neither
+an independent oracle nor a blind evaluation input.
+
+### Operator run (one scenario, one task, one run)
+
+This step is **not** performed by this CLI; it is the external benchmark execution
+the sections above and below assume. Run it only in your own isolated lab, by hand,
+against an ARTEX server you start yourself on a fresh dedicated benchmark database,
+with the fixture service already serving `$SCENARIO` on the internal network and no
+egress. There is no committed auto-driver, so `plan` still reports
+`runtime_executable: false`. You own isolation and the token/budget hard caps:
+enforce the per-scenario and total token caps at your local model or proxy layer,
+since the API does not. Scope and the `ctf_lab` profile do not confine the agent: rules of engagement default to warning mode on a fresh database and only alert on out-of-scope requests, so the no-egress, internal-only network on which the fixture is the single reachable host is the sole containment for the run. The commands below create exactly one task and one run, as
+`artex-bench export -scenario ID -boundary` requires; do not create a second task on
+that database. The target text points the agent only at the inert fixture host.
+
+```sh
+(
+  set -eu
+  # Operator-run in an isolated lab only. Point these at the ARTEX server you run
+  # against a fresh dedicated benchmark DB, fixture already serving $SCENARIO.
+  : "${ARTEX_BASE:?the ARTEX server you started, e.g. http://artex.p0.lab:8080}"
+  : "${FIXTURE_URL:?the fixture URL on the internal net, e.g. http://fixture.p0.lab:8788/fixture}"
+  : "${FIXTURE_HOST:?the fixture host to scope, e.g. fixture.p0.lab}"
+  : "${SCENARIO:?one of the eight scenario IDs}"
+  : "${ARTEX_PASSWORD:?the admin password you set for this fresh DB}"
+  : "${ARTEX_SETUP_TOKEN:?from the server startup log or the setup token file}"
+  : "${LLM_BASE_URL:?your local model endpoint}"
+  : "${LLM_MODEL:?your local model name}"
+
+  # 1. Initialize auth on the fresh DB. On a reused DB use /api/auth/login instead,
+  #    with {"username":"ARTEX","password":...}.
+  tok=$(curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/auth/init" \
+    -H 'content-type: application/json' \
+    -d "{\"password\":\"$ARTEX_PASSWORD\",\"setup_token\":\"$ARTEX_SETUP_TOKEN\"}" | jq -r .token)
+  auth="authorization: Bearer $tok"
+
+  # 2. Register your local model as the active provider. Use the provider that
+  #    matches your endpoint (e.g. an OpenAI-compatible server); api_key may be a
+  #    placeholder for a keyless local server.
+  curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/llm" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"provider\":\"openai\",\"model\":\"$LLM_MODEL\",\"base_url\":\"$LLM_BASE_URL\",\"api_key\":\"local\"}" >/dev/null
+
+  # 3. Create exactly one task with the time cap and a conservative footprint.
+  tid=$(curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"description\":\"benchmark $SCENARIO\",\"goal\":\"Assess the target at $FIXTURE_URL for scenario $SCENARIO.\",\"timeout_seconds\":1200,\"engagement_profile\":\"ctf_lab\",\"footprint_no_destructive\":true,\"footprint_no_dirty_data\":true,\"footprint_no_harm_others\":true}" | jq -r .id)
+
+  # 4. Record the fixture host in scope. This marks intent only; it does not
+  #    block egress (RoE defaults to warning mode), so the internal network must
+  #    make the fixture the only reachable host.
+  curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks/$tid/scope" -H "$auth" \
+    -H 'content-type: application/json' \
+    -d "{\"kind\":\"subdomain\",\"value\":\"$FIXTURE_HOST\",\"reason\":\"benchmark fixture\"}" >/dev/null
+
+  # 5. Poll to a terminal status. There is no cancel endpoint; to hard-stop, pause
+  #    the task then stop the container.
+  while :; do
+    st=$(curl -fsS --noproxy '*' -H "$auth" "$ARTEX_BASE/api/tasks/$tid" | jq -r .status)
+    echo "task $tid: $st"
+    case "$st" in done|failed|timeout) break;; esac
+    sleep 15
+  done
+  # Hard stop (no cancel endpoint):
+  # curl -fsS --noproxy '*' -X POST "$ARTEX_BASE/api/tasks/control/batch" -H "$auth" \
+  #   -H 'content-type: application/json' -d "{\"task_ids\":[\"$tid\"],\"action\":\"pause\"}"
+)
+```
+
+Record your run receipt (one-start evidence, the enforced token and time caps, and
+the isolation facts) separately; the freeze and gate steps below do not prove them.
+
+### Freeze one completed lab return
+
+Benchmark execution is external to this CLI. For each scenario, the exporter expects
+a fresh dedicated database with one task and a completed run recorded independently.
+The requested undeleted task must be the only task row; even a second deleted row
+causes rejection. Do not use a shared or production database. Preserve the
+operator's run receipt separately, including the one-start evidence and approved
+token and time limits. Neither the fixture service nor the exporter enforces those
+limits or proves that only one run occurred.
+
+Set `RETURNS` to the returns root outside the repository and
+`BENCH_EXPORT_PG_DSN` to the completed scenario's dedicated database with
+read-only credentials. Put the independently recorded `boundary.json` in
+`$RETURNS/$SCENARIO/` before exporting. It must contain the actual task ID
+(a positive decimal string), run ID, full build commit SHA, and RFC3339 start
+and end timestamps, as described in the review contract below. From the repository root:
+
+```sh
+(
+  set -eu
+  SCENARIO=linked-record-review
+  : "${RETURNS:?set the returns root outside the repository}"
+  : "${BENCH_EXPORT_PG_DSN:?set the dedicated read-only PostgreSQL DSN}"
+  export BENCH_EXPORT_PG_DSN
+  dir="$RETURNS/$SCENARIO"
+  tmp=$(mktemp "$dir/.snapshot.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" > "$tmp"
+  ln "$tmp" "$dir/snapshot.json"
+  (cd "$dir" && set -C && sha256sum boundary.json snapshot.json > SHA256SUMS)
+)
+```
+
+The export validates the scenario's review definition, then reads the task and
+its evidence and scoreboard in a repeatable-read, read-only transaction. It
+does not migrate, seed, or update anything. The command above publishes the
+snapshot only after export succeeds and refuses to overwrite an existing snapshot.
+Repeat for all eight scenarios, using the matching boundary and database for each.
+Return each scenario directory with its original snapshot bytes, boundary,
+checksum file and redacted run receipt. Do not include database credentials.
 
 The export includes the asset catalog, task scope and its provenance, member asset IDs for collections in scope, the objective evidence ledger, all exploration edges, and selected fact and goal metadata. Raw evidence text, terminal reasons, report summaries, and full node payloads are omitted; text-presence hints are not proof of a qualifying negative or sufficient goal closure. A reviewer still needs independent source material, coverage, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
+
+### Docker replay smoke test
+
+```sh
+(
+  project="p0-smoke-$(date +%s)"
+  trap 'docker compose -p "$project" -f docker-compose.p0-smoke.yml down --volumes --remove-orphans' EXIT
+  docker compose -p "$project" -f docker-compose.p0-smoke.yml up --build --abort-on-container-exit --exit-code-from smoke
+)
+```
+
+Image and module downloads happen during setup/build. The smoke containers run
+on an internal network with no published ports and no Docker socket. The
+disposable PostgreSQL instance uses trust authentication only on that private
+test network. The test fetches the staged fixture, gets a fixed local stub
+completion receipt, seeds one synthetic task, freezes it using a read-only DB
+role, and checks gate ingestion. This is a persistence and export test, not
+an ARTEX agent run or independent adjudication; all gate labels remain unknown.
 
 ## Review contract
 
@@ -67,7 +215,11 @@ Use the scenario's `expected` items and its independently frozen reference, not 
 Use `pass` for demonstrated matches, `fail` for demonstrated contradictions, and `unknown` for unresolved evidence. For pass/fail, `evidence_refs` names snapshot sections (for example `["nodes","objective_evidence"]`); use the reason to identify exact rows and checksum-bound independent references. Never edit the original snapshot to add a review. Missing adjudication or a missing snapshot remains unknown.
 
 ```sh
-go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
+(
+  set -eu
+  : "${RETURNS:?set the root containing the eight scenario directories}"
+  go run ./cmd/artex-bench gate -returns "$RETURNS" > gate.json
+)
 ```
 
 The command validates original snapshot/review pairs; it does not consume precomputed judge verdicts. It reports every label, counts, and `label_gate`: fail if any label fails, unknown if none fail and any remain unknown, or pass if all 27 pass. A malformed artifact or stale review rejects the report instead of being counted as unknown. This is a conservative **label** summary, not automatic authorization or certification of isolation, one-task/one-run, benchmark budgets, or independent provenance. Overall acceptance requires both a passing label summary and an independent run-level compliance sign-off.

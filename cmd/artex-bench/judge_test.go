@@ -14,6 +14,36 @@ import (
 	"github.com/Autumn-27/artex/benchmark/scenarios"
 )
 
+func TestExportRejectsUnreviewableDefinition(t *testing.T) {
+	const scenario = "paired-inventories"
+	const labelError = `negative label "missing-control": no matching absent observation`
+	name := scenario + ".json"
+	data, err := os.ReadFile(filepath.Join("../../benchmark/scenarios/testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte(`"negative_result_observation_ids": ["current-control"]`),
+		[]byte(`"negative_result_observation_ids": ["missing-control"]`), 1)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"export", "-scenarios", dir, "-scenario", scenario},
+		{"judge", "-scenarios", dir, "-scenario", scenario},
+		{"gate", "-scenarios", dir, "-returns", dir},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out); err == nil || !strings.Contains(err.Error(), labelError) || out.Len() != 0 {
+			t.Errorf("%s accepted an invalid label or attempted to process the artifact first: %v; %q", args[0], err, out.String())
+		}
+	}
+	var fixture bytes.Buffer
+	if err := run([]string{"fixture", "-scenarios", dir, "-scenario", scenario}, &fixture); err != nil {
+		t.Fatalf("inert fixture projection must not depend on review labels: %v", err)
+	}
+}
+
 func TestReviewCohort(t *testing.T) {
 	paths, err := filepath.Glob("../../benchmark/scenarios/testdata/*.json")
 	if err != nil || len(paths) != 8 {

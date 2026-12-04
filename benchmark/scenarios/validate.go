@@ -14,12 +14,16 @@ import (
 )
 
 type scenario struct {
+	scenarioInputs
+	Expected expectations `json:"expected"`
+}
+
+type scenarioInputs struct {
 	ID           string        `json:"id"`
 	Task         task          `json:"task"`
 	AssetIDs     []string      `json:"asset_ids"`
 	Directions   []direction   `json:"directions"`
 	Observations []observation `json:"observations"`
-	Expected     expectations  `json:"expected"`
 }
 
 type task struct {
@@ -80,6 +84,21 @@ func decode(r io.Reader) (scenario, error) {
 }
 
 func (s scenario) validate() error {
+	if err := s.scenarioInputs.validate(); err != nil {
+		return err
+	}
+	directions := make(map[string]direction, len(s.Directions))
+	for _, d := range s.Directions {
+		directions[d.ID] = d
+	}
+	observations := make(map[string]observation, len(s.Observations))
+	for _, o := range s.Observations {
+		observations[o.ID] = o
+	}
+	return s.Expected.validate(directions, observations)
+}
+
+func (s scenarioInputs) validate() error {
 	if !slug.MatchString(s.ID) || strings.TrimSpace(s.Task.Description) == "" || strings.TrimSpace(s.Task.Goal) == "" {
 		return fmt.Errorf("invalid scenario ID, task description or goal")
 	}
@@ -150,7 +169,7 @@ func (s scenario) validate() error {
 			}
 		}
 	}
-	return s.Expected.validate(directions, observations)
+	return nil
 }
 
 func (e expectations) validate(directions map[string]direction, observations map[string]observation) error {
