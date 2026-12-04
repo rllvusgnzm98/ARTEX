@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestProcessYieldObservedAssetConfidence(t *testing.T) {
 	d, err := Open(testDSN(t))
@@ -43,23 +46,96 @@ VALUES ($1, 'fact', 'confirmed', jsonb_build_object('confidence', $2::text)) RET
 }
 
 func TestProcessYieldFixtureOrdering(t *testing.T) {
-	// These illustrative aggregates pin ordering only. The real values require
-	// frozen inputs; V, A, and unique directions were not measured here.
-	fixture := func(c, a, v int, r int64, raw, unique int) ProcessYieldResult {
-		return ProcessYield(TaskScoreboardStats{
-			PlanRounds: PlanRoundsSummary{Count: r},
-			ProcessYieldInputs: &ProcessYieldInputs{
-				CredentialCounts:       CredentialCounts{Total: c},
-				AssetsTouchedConfirmed: a, ResolvedFindings: v,
-				NegativeDirections: NegativeDirectionCounts{Raw: raw, Unique: unique},
-			},
-		})
+	// These synthetic rows reproduce the shapes, not measurements of the real runs.
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	busy, healthy := fixture(2, 1, 4, 45, 42, 3), fixture(16, 1, 11, 37, 24, 18)
-	if busy.Progress == nil || healthy.Progress == nil || *healthy.Progress <= 10*(*busy.Progress) {
-		t.Fatalf("expected healthy-stall fixture to score much higher: %+v vs %+v", busy, healthy)
+	defer d.Close()
+	ctx := t.Context()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("1613-like progress=%.6f; 1616-like progress=%.6f", *busy.Progress, *healthy.Progress)
+	defer tx.Rollback()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertID := func(query string, args ...any) int64 {
+		t.Helper()
+		var id int64
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	fixture := func(name string, hostCount, services, endpoints, creds, triaged int, rounds int64, raw, unique int) ProcessYieldResult {
+		expID := insertID(`INSERT INTO explorations(goal) VALUES ($1) RETURNING id`, name)
+		taskID := insertID(`INSERT INTO tasks(description, goal, exploration_id) VALUES ($1, $1, $2) RETURNING id`, name, expID)
+		observed := insertID(`
+INSERT INTO exploration_nodes(exploration_id, kind, state, payload)
+VALUES ($1, 'fact', 'confirmed', '{"confidence":"observed"}') RETURNING id`, expID)
+		var firstAsset int64
+		for i := range services + endpoints {
+			host := fmt.Sprintf("192.0.2.%d", i%hostCount+1)
+			var assetID int64
+			if i < services {
+				assetID = insertID(`INSERT INTO assets(type, ip, port) VALUES ('service', $1, $2) RETURNING id`, host, 8000+i)
+			} else {
+				url := fmt.Sprintf("https://user@%s:%d/record/%d", host, 8000+i, i)
+				assetID = insertID(`INSERT INTO assets(type, url) VALUES ('endpoint', $1) RETURNING id`, url)
+			}
+			if i == 0 {
+				firstAsset = assetID
+			}
+			exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1, $2)`, observed, assetID)
+		}
+		exec(`INSERT INTO credentials(task_id, host_asset_id, cred_type, verified)
+SELECT $1, $2, 'password', true FROM generate_series(1, $3::integer)`, taskID, firstAsset, creds)
+		exec(`INSERT INTO findings(task_id, status)
+SELECT $1, CASE WHEN i % 2 = 0 THEN 'fixed' ELSE 'confirmed' END
+FROM generate_series(1, $2::integer) AS i`, taskID, triaged)
+		for i := range raw {
+			intent := insertID(`
+INSERT INTO exploration_nodes(exploration_id, kind, state, payload)
+VALUES ($1, 'intent', 'done', jsonb_build_object('asset_ids', jsonb_build_array($2::bigint),
+        'chain_tags', jsonb_build_array('audit'::text), 'route_key', $3::text)) RETURNING id`,
+				expID, firstAsset, fmt.Sprintf("route-%d", i%unique))
+			negative := insertID(`
+INSERT INTO exploration_nodes(exploration_id, kind, state, payload)
+VALUES ($1, 'fact', 'confirmed', '{"category":"negative_result","evidence_ids":[1]}') RETURNING id`, expID)
+			exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1, $2)`, negative, firstAsset)
+			exec(`INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel) VALUES ($1, $2, $3, 'yields')`,
+				expID, intent, negative)
+		}
+		inputs, err := readProcessYieldInputs(ctx, tx, taskID, expID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := ProcessYield(TaskScoreboardStats{PlanRounds: PlanRoundsSummary{Count: rounds}, ProcessYieldInputs: inputs})
+		t.Logf("%s: A=%d negatives=%+v yield=%.6f progress=%.6f", name, inputs.AssetsTouchedConfirmed,
+			inputs.NegativeDirections, *result.Yield, *result.Progress)
+		if inputs.CredentialCounts.Total != creds || inputs.NegativeDirections != (NegativeDirectionCounts{Raw: raw, Unique: unique}) {
+			t.Errorf("%s: incorrect input counts: %+v", name, inputs)
+		}
+		if inputs.AssetsTouchedConfirmed != hostCount {
+			t.Errorf("%s: A=%d, want %d distinct hosts from %d services and %d endpoints", name,
+				inputs.AssetsTouchedConfirmed, hostCount, services, endpoints)
+		}
+		return result
+	}
+	busy := fixture("1613-like", 1, 16, 19, 2, 0, 45, 42, 42)
+	healthy := fixture("1616-like", 3, 11, 12, 16, 11, 37, 24, 15)
+	completed := fixture("253-like", 4, 4, 0, 9, 2, 26, 0, 0)
+	if *healthy.Progress <= *busy.Progress {
+		t.Errorf("1616-like progress %.6f should exceed 1613-like %.6f", *healthy.Progress, *busy.Progress)
+	}
+	if *completed.Progress <= 0 || *completed.Progress != *completed.Yield {
+		t.Errorf("253-like progress %.6f should equal nonzero yield %.6f", *completed.Progress, *completed.Yield)
+	}
 }
 
 func TestProcessYieldExitSharesAndMissingInputs(t *testing.T) {

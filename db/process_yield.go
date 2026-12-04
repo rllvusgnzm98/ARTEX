@@ -118,30 +118,47 @@ FROM credentials WHERE task_id=$1 GROUP BY cred_type`, taskID)
 	return rows.Err()
 }
 
-// Bare IPs are collateral when co-anchored with a counted non-IP asset,
-// or shared hubs (two or more non-IP peers) in the exploration graph.
+// IP keys are collateral when co-anchored with a counted hostname,
+// or shared hubs (two or more hostname peers) in the exploration graph.
 const processAssetsSQL = `
 WITH anchors AS (
-	SELECT a.node_id, a.asset_id, x.type, n.kind, n.state, n.payload->>'confidence' AS confidence
+	SELECT a.node_id, a.asset_id, n.kind, n.state, n.payload->>'confidence' AS confidence
 	FROM exploration_anchors a
 	JOIN exploration_nodes n ON n.id=a.node_id
-	JOIN assets x ON x.id=a.asset_id
 	WHERE n.exploration_id=$1
+), verified_hosts AS (
+	SELECT c.host_asset_id AS asset_id FROM credentials c WHERE c.task_id=$2 AND c.verified
+), asset_keys AS (
+	SELECT x.id, coalesce(h.host, lower(nullif(btrim(x.bundle_id), '')),
+	                     lower(nullif(btrim(x.app_name), '')), 'id:' || x.id::text) AS subject_key,
+	       coalesce(h.host ~ '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+	            OR (h.host LIKE '%:%' AND h.host ~ '^[0-9a-f:.]+$'), false) AS is_ip,
+	       h.host IS NOT NULL AS has_host
+	FROM (SELECT asset_id FROM anchors UNION SELECT asset_id FROM verified_hosts) a
+	JOIN assets x ON x.id=a.asset_id
+	CROSS JOIN LATERAL (
+		SELECT lower(trim(both '[]' from coalesce(nullif(btrim(x.domain), ''), nullif(btrim(x.ip), ''),
+			substring(btrim(x.url) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/?#]*@)?(\[[^]]+\]|[^:/?#@]+)')))) AS host
+	) h
+), keyed_anchors AS (
+	SELECT a.node_id, k.subject_key, k.is_ip, k.has_host
+	FROM anchors a JOIN asset_keys k ON k.id=a.asset_id
 ), touched AS (
-	SELECT asset_id, type FROM anchors WHERE kind='fact' AND state='confirmed' AND lower(confidence)='observed'
-	UNION
-	SELECT x.id, x.type FROM credentials c JOIN assets x ON x.id=c.host_asset_id
-	WHERE c.task_id=$2 AND c.verified
+	SELECT DISTINCT k.subject_key
+	FROM (
+		SELECT asset_id FROM anchors WHERE kind='fact' AND state='confirmed' AND lower(confidence)='observed'
+		UNION ALL SELECT asset_id FROM verified_hosts
+	) a JOIN asset_keys k ON k.id=a.asset_id
 ), redundant_ips AS (
-	SELECT ip.asset_id
+	SELECT ip.subject_key
 	FROM touched t
-	JOIN anchors ip ON ip.asset_id=t.asset_id AND t.type='ip'
-	JOIN anchors peer ON peer.node_id=ip.node_id AND peer.type<>'ip'
-	LEFT JOIN touched p ON p.asset_id=peer.asset_id
-	GROUP BY ip.asset_id
-	HAVING count(DISTINCT peer.asset_id)>=2 OR count(p.asset_id)>0
+	JOIN keyed_anchors ip ON ip.subject_key=t.subject_key AND ip.is_ip
+	JOIN keyed_anchors peer ON peer.node_id=ip.node_id AND peer.has_host AND NOT peer.is_ip
+	LEFT JOIN touched p ON p.subject_key=peer.subject_key
+	GROUP BY ip.subject_key
+	HAVING count(DISTINCT peer.subject_key)>=2 OR count(p.subject_key)>0
 )
-SELECT count(*) FROM touched t WHERE NOT EXISTS (SELECT 1 FROM redundant_ips ip WHERE ip.asset_id=t.asset_id)`
+SELECT count(*) FROM touched t WHERE NOT EXISTS (SELECT 1 FROM redundant_ips ip WHERE ip.subject_key=t.subject_key)`
 
 // A fact is a single writeback even if it has multiple yield edges. Use its
 // oldest qualifying intent if more than one direction claims the writeback.

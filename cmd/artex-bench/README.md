@@ -82,10 +82,12 @@ not affect the label gate, rewards, early stopping, or agent decisions.
   subcount. ARTEX has no credential/hash fact category; the stored row is the
   structured evidence, so literal fact `evidence_ids` do not apply. No credential
   secret is queried or exported by this metric.
-- **A** counts distinct assets directly anchored to confirmed, observed facts or
-  referenced by verified credential metadata. Bare IP IDs co-anchored with a
-  counted non-IP peer or shared by multiple non-IP peers do not inflate the count.
-  Standalone IPs count. The metric does not expand from anchors through graph hubs.
+- **A** counts distinct hosts or subjects directly anchored to confirmed, observed
+  facts or referenced by verified credential metadata. The normalized key prefers
+  domain, IP, URL host, bundle ID, app name, then asset ID. Ports and URL paths
+  on the same host do not inflate the count. IP keys co-anchored with a counted
+  hostname or shared by multiple hostname peers are not counted separately.
+  Standalone IPs count; the metric does not expand through graph hubs.
 - **V** counts `findings.status = 'resolved'` and excludes dismissed nodes.
   Do not resolve findings based on agent self-confirmation: without independent
   triage V is deliberately zero, leaving C and A to carry the signal.
