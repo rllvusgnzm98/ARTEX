@@ -320,6 +320,10 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	if appNameByID[negAnchors[negFactID][0]] != currentName {
 		t.Fatalf("negFact asset app_name = %q, want %q", appNameByID[negAnchors[negFactID][0]], currentName)
 	}
+	// DirectionNegativeRecheck must recognize the refined negative_result recorded on outerIntentID.
+	if _, hasRefinedNeg, err := store.DirectionNegativeRecheck([]int64{negAnchors[negFactID][0]}, []string{"audit"}, "entries", "access_channel"); err != nil || !hasRefinedNeg {
+		t.Fatalf("DirectionNegativeRecheck for refined logical asset negative = (hasNeg=%v, err=%v), want true", hasRefinedNeg, err)
+	}
 
 	// An app asset belonging only to another task must remain unauthorized for this task.
 	otherTask, err := d.CreateTask("other logical task", "fixture", nil, 0, 0)

@@ -1343,9 +1343,6 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 			priorIntents++
 		}
 	}
-	if len(matched) == 0 {
-		return 0, false, nil
-	}
 	for _, iid := range matched {
 		factIDs, ferr := s.FactsYielded(iid)
 		if ferr != nil {
@@ -1388,6 +1385,45 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 			return priorIntents, false, aerr
 		}
 		for _, fid := range negIDs {
+			if int64SetKey(factAssets[fid]) == wantAnchors {
+				return priorIntents, true, nil
+			}
+		}
+	}
+	// Also recognize qualifying negative_result facts whose anchors/route were refined
+	// on the fact itself (e.g., recorded with logical asset_names/route_key on an outer-service intent).
+	allFacts, ferr := s.ListByKind(KindFact, 0)
+	if ferr != nil {
+		return priorIntents, false, ferr
+	}
+	refinedIDs := make([]int64, 0)
+	for _, f := range allFacts {
+		if f.State != "confirmed" || !qualifyingNegativeFact(f.Payload) {
+			continue
+		}
+		var fp struct {
+			ChainTags  []string `json:"chain_tags"`
+			RouteKey   string   `json:"route_key"`
+			RouteLayer string   `json:"route_layer"`
+		}
+		_ = json.Unmarshal(f.Payload, &fp)
+		if strings.TrimSpace(fp.RouteKey) != wantRouteKey {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(fp.RouteLayer)) != wantRouteLayer {
+			continue
+		}
+		if strings.Join(fp.ChainTags, "\x1f") != wantTags {
+			continue
+		}
+		refinedIDs = append(refinedIDs, f.ID)
+	}
+	if len(refinedIDs) > 0 {
+		factAssets, aerr := s.NodeAssets(refinedIDs)
+		if aerr != nil {
+			return priorIntents, false, aerr
+		}
+		for _, fid := range refinedIDs {
 			if int64SetKey(factAssets[fid]) == wantAnchors {
 				return priorIntents, true, nil
 			}
