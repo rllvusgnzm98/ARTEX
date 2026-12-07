@@ -1313,7 +1313,13 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 	if err != nil {
 		return 0, false, err
 	}
-	matched := make([]int64, 0, len(intents))
+	type activeIntent struct {
+		id         int64
+		tags       string
+		routeKey   string
+		routeLayer string
+	}
+	active := make([]activeIntent, 0, len(intents))
 	for _, n := range intents {
 		if n.State == "deleted" {
 			continue
@@ -1326,25 +1332,23 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 			ExecutionMode string   `json:"execution_mode"`
 		}
 		_ = json.Unmarshal(n.Payload, &p)
-		if int64SetKey(p.AssetIDs) != wantAnchors {
-			continue
-		}
-		if strings.Join(p.ChainTags, "\x1f") != wantTags {
-			continue
-		}
-		if strings.TrimSpace(p.RouteKey) != wantRouteKey {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(p.RouteLayer)) != wantRouteLayer {
-			continue
-		}
-		matched = append(matched, n.ID)
-		if targetFacingExecMode(p.ExecutionMode) {
-			priorIntents++
+		itTags := strings.Join(p.ChainTags, "\x1f")
+		itRouteKey := strings.TrimSpace(p.RouteKey)
+		itRouteLayer := strings.ToLower(strings.TrimSpace(p.RouteLayer))
+		active = append(active, activeIntent{
+			id:         n.ID,
+			tags:       itTags,
+			routeKey:   itRouteKey,
+			routeLayer: itRouteLayer,
+		})
+		if int64SetKey(p.AssetIDs) == wantAnchors && itTags == wantTags && itRouteKey == wantRouteKey && itRouteLayer == wantRouteLayer {
+			if targetFacingExecMode(p.ExecutionMode) {
+				priorIntents++
+			}
 		}
 	}
-	for _, iid := range matched {
-		factIDs, ferr := s.FactsYielded(iid)
+	for _, ai := range active {
+		factIDs, ferr := s.FactsYielded(ai.id)
 		if ferr != nil {
 			return priorIntents, false, ferr
 		}
@@ -1366,13 +1370,19 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 				RouteLayer string   `json:"route_layer"`
 			}
 			_ = json.Unmarshal(f.Payload, &fp)
-			if rk := strings.TrimSpace(fp.RouteKey); rk != "" && rk != wantRouteKey {
-				continue
+			effTags := ai.tags
+			if len(fp.ChainTags) > 0 {
+				effTags = strings.Join(fp.ChainTags, "\x1f")
 			}
-			if rl := strings.ToLower(strings.TrimSpace(fp.RouteLayer)); rl != "" && rl != wantRouteLayer {
-				continue
+			effRouteKey := ai.routeKey
+			if rk := strings.TrimSpace(fp.RouteKey); rk != "" {
+				effRouteKey = rk
 			}
-			if len(fp.ChainTags) > 0 && strings.Join(fp.ChainTags, "\x1f") != wantTags {
+			effRouteLayer := ai.routeLayer
+			if rl := strings.ToLower(strings.TrimSpace(fp.RouteLayer)); rl != "" {
+				effRouteLayer = rl
+			}
+			if effTags != wantTags || effRouteKey != wantRouteKey || effRouteLayer != wantRouteLayer {
 				continue
 			}
 			negIDs = append(negIDs, f.ID)
@@ -1385,45 +1395,6 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 			return priorIntents, false, aerr
 		}
 		for _, fid := range negIDs {
-			if int64SetKey(factAssets[fid]) == wantAnchors {
-				return priorIntents, true, nil
-			}
-		}
-	}
-	// Also recognize qualifying negative_result facts whose anchors/route were refined
-	// on the fact itself (e.g., recorded with logical asset_names/route_key on an outer-service intent).
-	allFacts, ferr := s.ListByKind(KindFact, 0)
-	if ferr != nil {
-		return priorIntents, false, ferr
-	}
-	refinedIDs := make([]int64, 0)
-	for _, f := range allFacts {
-		if f.State != "confirmed" || !qualifyingNegativeFact(f.Payload) {
-			continue
-		}
-		var fp struct {
-			ChainTags  []string `json:"chain_tags"`
-			RouteKey   string   `json:"route_key"`
-			RouteLayer string   `json:"route_layer"`
-		}
-		_ = json.Unmarshal(f.Payload, &fp)
-		if strings.TrimSpace(fp.RouteKey) != wantRouteKey {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(fp.RouteLayer)) != wantRouteLayer {
-			continue
-		}
-		if strings.Join(fp.ChainTags, "\x1f") != wantTags {
-			continue
-		}
-		refinedIDs = append(refinedIDs, f.ID)
-	}
-	if len(refinedIDs) > 0 {
-		factAssets, aerr := s.NodeAssets(refinedIDs)
-		if aerr != nil {
-			return priorIntents, false, aerr
-		}
-		for _, fid := range refinedIDs {
 			if int64SetKey(factAssets[fid]) == wantAnchors {
 				return priorIntents, true, nil
 			}
