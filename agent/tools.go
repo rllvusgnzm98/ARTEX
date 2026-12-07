@@ -2459,9 +2459,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	// Persist the new fact and dismiss any explicitly resolved scope_limit facts
-	// atomically in one transaction (without adding derived_from edges).
-	id, err := t.ts.AddFactResolvingCtx(ctx, payload, t.worker, factAssets, intent, resolveIDs)
+	// Resolution of scope_limit blockers is derived from live facts carrying
+	// resolves_fact_ids in payload, so no mutation of the blocker row is needed.
+	id, err := t.ts.AddFactCtx(ctx, payload, t.worker, factAssets, intent)
 	if err != nil {
 		if !isClientEvidenceInputError(err) {
 			t.countWrites(WriteCounts{Failures: 1})
@@ -2540,7 +2540,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
 		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
 		"invalidates_finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 category=negative_result 时可用）：被本否定事实推翻/证伪的本任务 finding 节点 id 列表；系统会将对应 finding 状态置为 dismissed 并关联否定证据。"},
-		"resolves_fact_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 confidence=observed 且非 scope_limit/cleanup_status 时可用）：被本条新观测解除的旧 scope_limit 阻塞事实节点 id 列表；系统会将对应阻塞事实置为 dismissed 并关联本事实。"},
+		"resolves_fact_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 confidence=observed 且非 scope_limit/cleanup_status 时可用）：被本条新观测解除的旧 scope_limit 阻塞事实节点 id 列表；只要本条新观测事实有效，对应阻塞即视为已解除。"},
 	}
 	props := make(map[string]any, len(itemProps)+1)
 	for key, value := range itemProps {

@@ -329,12 +329,20 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 			t.Fatalf("unresolved blocker must still block prove_goal with planner-actionable guidance: isErr=%v msg=%s", pr.IsError, pr.Flatten())
 		}
 
-		// Explicit resolves_fact_ids clears the blocker atomically without adding a
-		// derived_from edge that would tangle CancelIntent hard-delete cascades.
+		// Explicit resolves_fact_ids clears the blocker while the resolving fact is live;
+		// hard-deleting the recheck intent restores the blocker immediately.
+		recheckIntentID, err := store2.AddIntent(map[string]any{"summary": "recheck attestation"}, 5, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store2.SetNodeStateCtx(t.Context(), recheckIntentID, "done"); err != nil {
+			t.Fatal(err)
+		}
 		rawResolve, _ := json.Marshal(map[string]any{
 			"summary":           "attestation obtained and verified absent",
 			"category":          "negative_result",
 			"confidence":        "observed",
+			"intent_id":         recheckIntentID,
 			"asset_ids":         []int64{assetAID},
 			"resolves_fact_ids": []int64{blockerID},
 		})
@@ -352,7 +360,29 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 		if edgeCount != 0 {
 			t.Fatalf("unexpected derived_from edge between resolved blocker %d and new fact %d", blockerID, negResolveID)
 		}
-		proveRawResolve, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": negResolveID, "reason": "resolved"})
+		// Hard-deleting the recheck intent removes its resolving fact -> blocker is active again.
+		if _, err := store2.CancelIntent(recheckIntentID); err != nil {
+			t.Fatal(err)
+		}
+		if pr, _ := proveTool2.Call(t.Context(), proveRawA, nil); !pr.IsError || !strings.Contains(pr.Flatten(), "scope_limit") {
+			t.Fatalf("blocker should become active again after resolving intent is hard-deleted: isErr=%v msg=%s", pr.IsError, pr.Flatten())
+		}
+
+		// Recording a fresh resolving fact clears the blocker and allows prove_goal.
+		rawResolve2, _ := json.Marshal(map[string]any{
+			"summary":           "attestation re-verified absent",
+			"category":          "negative_result",
+			"confidence":        "observed",
+			"asset_ids":         []int64{assetAID},
+			"resolves_fact_ids": []int64{blockerID},
+		})
+		resResolve2, err := recordTool2.Call(t.Context(), rawResolve2, nil)
+		if err != nil || resResolve2.IsError {
+			t.Fatalf("record_fact resolve2 failed: err=%v res=%s", err, resResolve2.Flatten())
+		}
+		var negResolve2ID int64
+		_, _ = fmt.Sscanf(resResolve2.Flatten(), "fact recorded: %d", &negResolve2ID)
+		proveRawResolve, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": negResolve2ID, "reason": "resolved"})
 		if pr, err := proveTool2.Call(t.Context(), proveRawResolve, nil); err != nil || pr.IsError {
 			t.Fatalf("prove_goal should succeed after explicit resolves_fact_ids: err=%v res=%s", err, pr.Flatten())
 		}

@@ -200,21 +200,14 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 }
 
 func (s *ExplorationStore) AddNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	return s.addNodeCtx(ctx, kind, payload, priority, state, origin, anchors, 0, nil)
+	return s.addNodeCtx(ctx, kind, payload, priority, state, origin, anchors, 0)
 }
 
 func (s *ExplorationStore) AddFactCtx(ctx context.Context, payload map[string]any, origin string, anchors []int64, intentID int64) (int64, error) {
-	return s.AddFactResolvingCtx(ctx, payload, origin, anchors, intentID, nil)
+	return s.addNodeCtx(ctx, KindFact, payload, 5, "confirmed", origin, anchors, intentID)
 }
 
-// AddFactResolvingCtx atomically inserts a fact node and marks any listed
-// scope_limit fact IDs as dismissed in the same transaction, without adding
-// derived_from edges that would couple hard-delete cascades across intents.
-func (s *ExplorationStore) AddFactResolvingCtx(ctx context.Context, payload map[string]any, origin string, anchors []int64, intentID int64, resolveFactIDs []int64) (int64, error) {
-	return s.addNodeCtx(ctx, KindFact, payload, 5, "confirmed", origin, anchors, intentID, resolveFactIDs)
-}
-
-func (s *ExplorationStore) addNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64, intentID int64, dismissFactIDs []int64) (int64, error) {
+func (s *ExplorationStore) addNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64, intentID int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -241,13 +234,6 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 	if intentID > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)`, s.expID, intentID, RelYields, id); err != nil {
 			return 0, fmt.Errorf("link fact to intent %d: %w", intentID, err)
-		}
-	}
-	for _, fid := range dismissFactIDs {
-		if _, err := tx.ExecContext(ctx, `
-UPDATE exploration_nodes SET state='dismissed', updated_at=NOW()
-WHERE exploration_id=$1 AND id=$2 AND kind=$3`, s.expID, fid, KindFact); err != nil {
-			return 0, fmt.Errorf("dismiss resolved fact %d: %w", fid, err)
 		}
 	}
 	return id, tx.Commit()
@@ -842,11 +828,23 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 }
 
 // ActiveFactsByCategory returns all non-dismissed, non-origin fact nodes
-// matching payload->>'category' (case-insensitive), without a recency cap.
+// matching payload->>'category' (case-insensitive) that have not been resolved
+// by a live fact carrying their id in payload->'resolves_fact_ids', without a
+// recency cap. Because resolution is derived from live resolving facts rather
+// than mutating the original blocker row, hard-deleting a resolving intent
+// automatically restores the blocker and never leaves folded digests stale.
 func (s *ExplorationStore) ActiveFactsByCategory(category string) ([]*Node, error) {
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2 AND state NOT IN ('dismissed', $3)
   AND lower(COALESCE(payload->>'category','')) = lower($4)
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_nodes r
+    WHERE r.exploration_id = exploration_nodes.exploration_id
+      AND r.kind = $2
+      AND r.state NOT IN ('dismissed', $3)
+      AND jsonb_typeof(r.payload->'resolves_fact_ids') = 'array'
+      AND r.payload->'resolves_fact_ids' @> to_jsonb(exploration_nodes.id)
+  )
 ORDER BY id DESC`, s.expID, KindFact, StateOrigin, strings.TrimSpace(category))
 	if err != nil {
 		return nil, err
