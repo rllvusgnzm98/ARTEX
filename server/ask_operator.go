@@ -106,6 +106,16 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			derived := targetDerivedHosts(q, goalTargets(t.Goal))
+			text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+			var browserHolder string
+			if s.browser != nil {
+				// Point the operator directly at the shared browser when this worker
+				// was actively driving it (e.g. CAPTCHA / SSO / 2FA handoff).
+				browserHolder, _ = browserRunHolder(ri, "worker")
+				if s.browser.UsedRecentlyBy(browserHolder) {
+					text += " — 页面已在共享浏览器中打开：前往「功能 → 浏览器」点击「接管」处理，完成后点击「交还控制」"
+				}
+			}
 			if s.m != nil && s.m.pg != nil {
 				rec := &db.OperatorQuestion{
 					TaskID:             ri.TaskID,
@@ -122,7 +132,11 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 					return actool.Errorf("Error: failed to persist operator question: " + err.Error()), nil
 				}
 			}
-			text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
+			if s.browser != nil && browserHolder != "" {
+				// Record the handoff so this run's CAPTCHA gate clears once resumed and
+				// hold the shared browser lease so other runs cannot navigate away.
+				s.browser.NoteAsk(browserHolder)
+			}
 			act := askOperatorActivity(text, att, derived)
 			node := ri.IntentID
 			act.NodeID = &node

@@ -523,3 +523,104 @@ func TestAskOperatorHTTPAuthAndTaskScoping(t *testing.T) {
 		t.Fatalf("duplicate dismiss status=%d, want 409", dupDis.Code)
 	}
 }
+
+// TestAskOperatorHoldsSharedBrowserLease verifies the post-merge integration
+// between ask_operator and the opt-in shared browser: asking the operator during
+// a CAPTCHA/SSO handoff holds the browser lease across AgentDone/idle expiry,
+// clears the CAPTCHA acting-tool gate for the resumed worker, and appends the
+// shared-browser UI pointer to the emitted handoff activity.
+func TestAskOperatorHoldsSharedBrowserLease(t *testing.T) {
+	s, m, _ := newAskOperatorTestServer(t)
+	task, err := m.CreateTask("captcha handoff", "Audit https://app.example.com", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	iid, err := task.Store.AddIntent(map[string]any{"summary": "sso login"}, 0, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := task.Store.ClaimIntent(iid, "worker-1")
+	if err != nil || !claimed {
+		t.Fatalf("ClaimIntent: claimed=%v err=%v", claimed, err)
+	}
+
+	taskIDInt, _ := strconv.ParseInt(task.ID, 10, 64)
+	ri := agent.RunInfo{TaskID: taskIDInt, IntentID: iid}
+	holder, label := browserRunHolder(ri, "worker")
+	otherHolder, otherLabel := browserRunHolder(agent.RunInfo{TaskID: taskIDInt, IntentID: iid + 1}, "worker")
+
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	s.browser = fakeRunningWithConfig(sharedBrowserConfig{
+		OperatorLockTimeout: 10 * time.Minute,
+		Now:                 func() time.Time { return now },
+	})
+
+	// Worker acquires the shared browser lease and hits a CAPTCHA.
+	if r := s.browser.AgentGate(t.Context(), holder, label, "browser_navigate"); r != "" {
+		t.Fatalf("initial browser_navigate refused: %s", r)
+	}
+	s.browser.captcha["tab-1"] = sbCaptcha{
+		Kind:  "Cloudflare Turnstile",
+		URL:   "https://app.example.com/login",
+		Since: now,
+	}
+	if r := s.browser.AgentGate(t.Context(), holder, label, "browser_click"); !strings.Contains(r, "Cloudflare Turnstile") {
+		t.Fatalf("expected CAPTCHA refusal before ask_operator, got %q", r)
+	}
+
+	// Advance clock past captcha.Since and invoke ask_operator inside the worker run.
+	now = now.Add(time.Second)
+	workCtx, workCancel := context.WithCancelCause(context.Background())
+	s.engine.registerWork(iid, workCancel)
+	defer func() {
+		_, complete := s.engine.detachWork(iid)
+		complete(nil)
+	}()
+
+	callCtx := agent.WithRunInfo(workCtx, ri)
+	res, err := s.toolAskOperator().Call(callCtx, json.RawMessage(`{"question":"请完成 Cloudflare Turnstile 验证后回复 done"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("ask_operator failed: res=%+v err=%v", res, err)
+	}
+
+	// Emitted transcript activity should point the operator at 功能 → 浏览器.
+	acts, _, err := task.Store.ActivityList(&iid, 0, 20)
+	if err != nil {
+		t.Fatalf("ActivityList: %v", err)
+	}
+	foundHint := false
+	for _, a := range acts {
+		if strings.Contains(a.Detail, "功能 → 浏览器") || strings.Contains(a.Summary, "功能 → 浏览器") {
+			foundHint = true
+			break
+		}
+	}
+	if !foundHint {
+		t.Fatalf("expected shared browser UI hint in emitted activity, got %+v", acts)
+	}
+
+	// Paused worker finishes its turn (AgentDone) and idle window elapses,
+	// yet the lease must stay held for this worker until OperatorLockTimeout.
+	s.browser.AgentDone(holder)
+	now = now.Add(5 * time.Minute)
+	if r := s.browser.AgentGate(t.Context(), otherHolder, otherLabel, "browser_navigate"); !strings.Contains(r, "in use") {
+		t.Fatalf("other worker must be blocked while handoff lease holds, got %q", r)
+	}
+	// The resumed worker keeps the browser and passes the CAPTCHA gate.
+	if r := s.browser.AgentGate(t.Context(), holder, label, "browser_click"); r != "" {
+		t.Fatalf("resumed worker should pass CAPTCHA gate after ask_operator, got %q", r)
+	}
+
+	// After OperatorLockTimeout elapses (without further activity), another run
+	// can take over the lease (read-only snapshot succeeds while CAPTCHA gate
+	// remains active for acting tools of the un-acked worker).
+	now = now.Add(11 * time.Minute)
+	if r := s.browser.AgentGate(t.Context(), otherHolder, otherLabel, "browser_snapshot"); r != "" {
+		t.Fatalf("other worker should acquire browser once handoff hold expires, got %q", r)
+	}
+	if r := s.browser.AgentGate(t.Context(), otherHolder, otherLabel, "browser_navigate"); !strings.Contains(r, "Cloudflare Turnstile") {
+		t.Fatalf("un-acked other worker acting tool should still hit CAPTCHA gate, got %q", r)
+	}
+}
