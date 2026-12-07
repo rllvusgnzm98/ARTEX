@@ -349,4 +349,34 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	if len(unscopedDecisions) != 1 || unscopedDecisions[0].Decision == "authorized" {
 		t.Fatalf("unscoped task logical app decision = %+v, want non-authorized", unscopedDecisions)
 	}
+
+	// Sharing the same logical asset name across two unrelated tasks must NOT suppress the second task's finding.
+	if _, err := as.AddAgentScope(otherTask.ID, "root_domain", "other.route.test", "other scope", "manual"); err != nil {
+		t.Fatalf("AddAgentScope otherTask: %v", err)
+	}
+	otherStore := d.Exploration(otherTask.ExplorationID)
+	otherWorker := NewToolSet(otherStore, "worker")
+	otherWorker.as = as
+	otherWorker.taskID = otherTask.ID
+	otherReport := otherWorker.addFinding()
+	rawOther, _ := json.Marshal(map[string]any{
+		"vulnclass":   "PolicyMismatch",
+		"name":        "Ledger reconciled view exposes restricted record",
+		"severity":    "high",
+		"summary":     "reconciled ledger view leaks restricted entry on second host",
+		"evidence":    "GET /ledger/reconciled -> 200 restricted=true",
+		"asset_names": []string{ledgerName},
+		"route_key":   "reconciled",
+	})
+	resOther, err := otherReport.Call(context.Background(), rawOther, nil)
+	if err != nil || resOther.IsError {
+		t.Fatalf("otherTask report_finding failed: err=%v res=%+v", err, resOther)
+	}
+	otherFindings, err := d.ListFindingsForExport(db.FindingFilter{TaskID: strconv.FormatInt(otherTask.ID, 10)}, nil)
+	if err != nil {
+		t.Fatalf("ListFindingsForExport otherTask: %v", err)
+	}
+	if len(otherFindings) != 1 {
+		t.Fatalf("otherTask findings count = %d, want 1 (must not be suppressed by cross-task logical name)", len(otherFindings))
+	}
 }
