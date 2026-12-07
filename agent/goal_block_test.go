@@ -455,6 +455,28 @@ func TestRecordFactRejectsWithheldAsNegativeResultPG(t *testing.T) {
 		})
 	}
 
+	t.Run("resolving negative_result mentioning prior unavailability succeeds", func(t *testing.T) {
+		blockerID, err := store.AddFactCtx(t.Context(), map[string]any{
+			"summary":    "attestation temporarily unavailable",
+			"category":   "scope_limit",
+			"confidence": "observed",
+		}, "worker", nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"summary":           "previously unavailable attestation recovered and verified absent",
+			"detail":            "earlier outage resolved; 200 OK with no discrepancy",
+			"category":          "negative_result",
+			"confidence":        "observed",
+			"resolves_fact_ids": []int64{blockerID},
+		})
+		res, err := tool.Call(t.Context(), raw, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("resolving negative_result should succeed even when mentioning prior unavailability: err=%v msg=%s", err, res.Flatten())
+		}
+	})
+
 	t.Run("verified negative_result still succeeds", func(t *testing.T) {
 		raw, _ := json.Marshal(map[string]any{
 			"summary":    "current inventory checked and no discrepancy found",

@@ -2380,12 +2380,13 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	default:
 		return 0, fmt.Errorf("category 必须为 negative_result / scope_limit / cleanup_status / evidence，普通事实请省略")
 	}
-	if it.Category == "negative_result" && isWithheldOrUnavailableEvidence(it) {
-		return 0, fmt.Errorf("record_fact 拒绝：被扣留（withheld）、不可用（unavailable）或无法获取的证据/证明材料不能记为 category=\"negative_result\"（证据缺失不等于阴性排除）；请改用 category=\"scope_limit\" 记录该可用性阻塞")
-	}
 	invalIDs := uniqueIDs(pidList(it.InvalidatesFindingIDs))
 	if len(invalIDs) > 0 && it.Category != "negative_result" {
 		return 0, fmt.Errorf("invalidates_finding_ids 仅在 category=\"negative_result\" 时可用")
+	}
+	resolveIDs := uniqueIDs(pidList(it.ResolvesFactIDs))
+	if it.Category == "negative_result" && len(resolveIDs) == 0 && isWithheldOrUnavailableEvidence(it) {
+		return 0, fmt.Errorf("record_fact 拒绝：被扣留（withheld）、不可用（unavailable）或无法获取的证据/证明材料不能记为 category=\"negative_result\"（证据缺失不等于阴性排除）；请改用 category=\"scope_limit\" 记录该可用性阻塞")
 	}
 	for _, fid := range invalIDs {
 		fn, err := t.ts.GetNodeCtx(ctx, fid)
@@ -2397,7 +2398,6 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			return 0, fmt.Errorf("invalidates_finding_ids 中的 #%d 不是本任务的 finding 节点", fid)
 		}
 	}
-	resolveIDs := uniqueIDs(pidList(it.ResolvesFactIDs))
 	if len(resolveIDs) > 0 {
 		if it.Category == "scope_limit" || it.Category == "cleanup_status" {
 			return 0, fmt.Errorf("resolves_fact_ids 不能在 category=%q 时使用", it.Category)
