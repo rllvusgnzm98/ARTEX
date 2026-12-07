@@ -500,6 +500,8 @@ var builtinSkillVisibility = map[string][]string{
 	"postex-lateral-evidence":   {"worker", "mainagent", "pentest", "auto", "retester"},
 	"protected-binary-re":       {"worker", "mainagent", "pentest", "auto"},
 	"tunnel-recovery":           {"worker", "mainagent", "pentest", "auto"},
+	"edr-bypass-re":             {"worker", "mainagent", "pentest", "auto"},
+	"codeaudit":                 {"worker", "mainagent", "pentest", "auto"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default

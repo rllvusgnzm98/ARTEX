@@ -136,6 +136,11 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if s.m != nil && s.m.pg != nil {
+		if taskIDInt, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && taskIDInt > 0 {
+			_, _ = s.m.pg.MarkIntentOperatorQuestionsAnswered(r.Context(), taskIDInt, iid, message, s.operatorSubject(r))
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":         iid,

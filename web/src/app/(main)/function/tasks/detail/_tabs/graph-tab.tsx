@@ -5,6 +5,7 @@ import * as React from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { Edge, TaskNode } from "@/lib/types";
 
 export function GraphTab({ taskId }: { taskId: string }) {
@@ -38,10 +39,10 @@ export function GraphTab({ taskId }: { taskId: string }) {
         });
     };
     load();
-    const timer = setInterval(load, 20000);
+    const stop = setVisibleInterval(load, 20000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 

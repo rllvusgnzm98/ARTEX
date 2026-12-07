@@ -842,7 +842,11 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
+		bindings := autoAgents
+		if t.Name() == "ask_operator" {
+			bindings = json.RawMessage(`["worker","pentest"]`)
+		}
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, bindings); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

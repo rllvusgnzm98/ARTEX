@@ -731,6 +731,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
+	s.registerAskOperatorRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
@@ -1539,47 +1540,100 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 // testLLM makes a real minimal completion to verify the config works.
 func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider         string `json:"provider"`
-		Model            string `json:"model"`
-		BaseURL          string `json:"base_url"`
-		Proxy            string `json:"proxy"`
-		APIKey           string `json:"api_key"`
-		ThinkingType     string `json:"thinking_type"`
-		ReasoningEffort  string `json:"reasoning_effort"`
-		ProfileID        *int64 `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
-		Streaming        *bool  `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
-		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
+		Provider         string  `json:"provider"`
+		Model            string  `json:"model"`
+		BaseURL          string  `json:"base_url"`
+		Proxy            *string `json:"proxy"` // nil=沿用已存 profile；"__masked__"=沿用已存/全局代理；""=显式直连
+		APIKey           string  `json:"api_key"`
+		ThinkingType     *string `json:"thinking_type"`      // nil=沿用已存 profile；""=显式关闭
+		ReasoningEffort  *string `json:"reasoning_effort"`   // nil=沿用已存 profile；""=显式关闭
+		ProfileID        *int64  `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
+		Streaming        *bool   `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
+		SessionHeaderKey *string `json:"session_header_key"` // nil=沿用已存 profile；""=显式关闭；非空=带该自定义会话头
+		MaxTokensField   *string `json:"max_tokens_field"`   // ""=max_tokens | "max_completion_tokens"（仅 openai）；省略则沿用已存 profile
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
+	var stored *db.LLMProfile
+	if req.ProfileID != nil && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			stored = p
+		}
+	}
+	var proxy string
+	switch {
+	case req.Proxy == nil:
+		if stored != nil {
+			proxy = stored.Proxy
+		}
+	case strings.TrimSpace(*req.Proxy) == "__masked__":
+		if stored != nil {
+			proxy = stored.Proxy
+		} else {
+			s.cfgMu.Lock()
+			proxy = s.llmCfg.Proxy
+			s.cfgMu.Unlock()
+		}
+	default:
+		proxy = strings.TrimSpace(*req.Proxy)
+	}
+	if stored != nil {
+		if strings.TrimSpace(req.Provider) == "" {
+			req.Provider = stored.Format
+		}
+		if strings.TrimSpace(req.Model) == "" {
+			req.Model = stored.Model
+		}
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = stored.BaseURL
+		}
+		if req.Streaming == nil {
+			st := stored.Streaming
+			req.Streaming = &st
+		}
+	}
+	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, proxy)
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
-	cfg.ThinkingType = req.ThinkingType
-	cfg.ReasoningEffort = req.ReasoningEffort
+	// Explicit "" in the form clears a stored setting instead of inheriting stored.*.
+	if req.ThinkingType != nil {
+		cfg.ThinkingType = strings.TrimSpace(*req.ThinkingType)
+	} else if stored != nil {
+		cfg.ThinkingType = stored.ThinkingType
+	}
+	if req.ReasoningEffort != nil {
+		cfg.ReasoningEffort = strings.TrimSpace(*req.ReasoningEffort)
+	} else if stored != nil {
+		cfg.ReasoningEffort = stored.ReasoningEffort
+	}
 	// 同理，收发模式也照该 profile 的选择来：只支持其中一种通道的端点必须在这里就
 	// 暴露，而不是等会话里才发现"测试通过的配置根本跑不动"。
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
 	}
+	// 输出上限字段名也照该 profile 走：OpenAI 推理模型拒收 max_tokens（unsupported_parameter），
+	// 配了 max_completion_tokens 的配置测试时必须发送同名字段，且与保存时使用同一套归一化规则。
+	if req.MaxTokensField != nil {
+		cfg.MaxTokensField = strings.TrimSpace(*req.MaxTokensField)
+	} else if stored != nil {
+		cfg.MaxTokensField = stored.MaxTokensField
+	}
+	if cfg.Format != llm.FormatOpenAI || cfg.MaxTokensField != llm.MaxTokensFieldCompletion {
+		cfg.MaxTokensField = ""
+	}
 	// 自定义会话头名照该配置来：非空则测试请求也发这个头(值为一次性随机 session id，
-	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
-	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
-	cfg.SessionHeaderKey = req.SessionHeaderKey
+	// 见 TestConnection)。表单显式传 "" 时清空，省略(nil)时沿用已存 profile。
+	if req.SessionHeaderKey != nil {
+		cfg.SessionHeaderKey = strings.TrimSpace(*req.SessionHeaderKey)
+	} else if stored != nil {
+		cfg.SessionHeaderKey = stored.SessionHeaderKey
+	}
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名同理：表单未带时用已存 profile 的值兜底。
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
-			}
-			if cfg.SessionHeaderKey == "" {
-				cfg.SessionHeaderKey = p.SessionHeaderKey
-			}
-		}
+	if stored != nil && cfg.APIKey == "" {
+		cfg.APIKey = stored.APIKey
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()

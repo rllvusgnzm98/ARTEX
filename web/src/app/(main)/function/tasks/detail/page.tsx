@@ -36,9 +36,12 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useQueryState } from "@/hooks/use-query-state";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { OperatorQuestionsCard } from "./_components/operator-questions-card";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -63,7 +66,9 @@ const TABS = [
   { value: "crown", label: "靶标路径" },
   { value: "intercept", label: "拦截审批" },
   { value: "report", label: "报告" },
-];
+] as const;
+
+const TASK_DETAIL_TAB_KEYS = TABS.map((t) => t.value);
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -211,7 +216,7 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const [tab, setTab] = useQueryState("tab", "sessions", TASK_DETAIL_TAB_KEYS);
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
@@ -235,10 +240,10 @@ function TaskDetailInner() {
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const stop = setVisibleInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [id]);
 
@@ -273,8 +278,7 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    return setVisibleInterval(load, 5000);
   }, [load]);
 
   async function togglePause() {
@@ -419,6 +423,7 @@ function TaskDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+        <OperatorQuestionsCard taskId={id} />
         <TabsContent value="sessions" className="mt-0">
           <SessionsTab taskId={id} />
         </TabsContent>

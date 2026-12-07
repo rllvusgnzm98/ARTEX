@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 
 import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -174,8 +175,8 @@ function InterceptPendingBadge() {
       } catch { /* ignore */ }
     }
     poll();
-    const t = setInterval(poll, 5000);
-    return () => { live = false; clearInterval(t); };
+    const stop = setVisibleInterval(poll, 5000);
+    return () => { live = false; stop(); };
   }, []);
   if (count === 0) return null;
   return (

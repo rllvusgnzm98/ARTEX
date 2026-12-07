@@ -632,6 +632,12 @@ func (e *Engine) detachWorkAttributed(intentID int64) (action string, complete f
 // worker has fully stopped writing. Cancellation cleanup is performed by the API
 // handler after this returns; pause state is committed by runWorkerStep itself.
 func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string) error {
+	return e.ControlWorkWithCause(ctx, intentID, action, nil)
+}
+
+// ControlWorkWithCause requests a pause/cancel with an optional explicit AbortCause
+// (e.g. agent.AbortOperatorHandoff) and waits for the worker to settle.
+func (e *Engine) ControlWorkWithCause(ctx context.Context, intentID int64, action string, customCause error) error {
 	if action != "pause" && action != "cancel" {
 		return fmt.Errorf("unsupported work action %q", action)
 	}
@@ -650,9 +656,12 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	}
 	run.action = action
 	done := run.done
-	cause := error(agent.AbortWorkPausedByUser)
-	if action == "cancel" {
-		cause = agent.AbortWorkCancelledByUser
+	cause := customCause
+	if cause == nil {
+		cause = error(agent.AbortWorkPausedByUser)
+		if action == "cancel" {
+			cause = agent.AbortWorkCancelledByUser
+		}
 	}
 	run.cancel(cause)
 	e.workMu.Unlock()
@@ -669,6 +678,30 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 		e.releaseWorkControl(intentID, run, action)
 		return fmt.Errorf("等待意图 %d %s 收尾: %w", intentID, action, context.DeadlineExceeded)
 	}
+}
+
+// RequestWorkPause marks the running intent for pause and cancels its context
+// without waiting for runWorkerStep to unwind. Used by in-worker self-handoff
+// tools (ask_operator) so the tool call can return cleanly without deadlocking.
+func (e *Engine) RequestWorkPause(intentID int64, customCause error) error {
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run == nil {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: 意图 %d 当前没有运行中的 work（可能已结束或未被领取）", errWorkControlConflict, intentID)
+	}
+	if run.action != "" {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: 意图 %d 正在执行 %s 操作", errWorkControlConflict, intentID, run.action)
+	}
+	run.action = "pause"
+	cause := customCause
+	if cause == nil {
+		cause = agent.AbortWorkPausedByUser
+	}
+	run.cancel(cause)
+	e.workMu.Unlock()
+	return nil
 }
 
 // releaseWorkControl drops only this caller's reservation after its wait is
@@ -1672,7 +1705,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// still settles the stopped run into a recoverable state.
 	if action == "" {
 		switch {
-		case errors.Is(workCause, agent.AbortWorkPausedByUser):
+		case errors.Is(workCause, agent.AbortWorkPausedByUser), errors.Is(workCause, agent.AbortOperatorHandoff):
 			action = "pause"
 		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
 			action = "cancel"

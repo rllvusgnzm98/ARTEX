@@ -1791,3 +1791,29 @@ CREATE TABLE IF NOT EXISTS policy_change_requests (
     decided_at    TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_pcr_task_status ON policy_change_requests(task_id, status);
+
+-- =====================================================================
+-- 人工协同求助队列（ask_operator，只追加 IF NOT EXISTS）
+-- =====================================================================
+-- Worker 遇到验证码、OTP/2FA、环境阻断或需要人工决策时调用 ask_operator，
+-- 在此登记待答问题（可选附带截图与目标派生主机预警），并暂停对应意图；
+-- 操作员提交回复或直接在 Worker 对话框回复后，记录标为 answered 并恢复执行。
+CREATE TABLE IF NOT EXISTS operator_questions (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id            BIGINT NOT NULL,
+    question             TEXT NOT NULL,
+    attachment_name      TEXT NOT NULL DEFAULT '',
+    attachment_path      TEXT NOT NULL DEFAULT '',
+    attachment_size      BIGINT NOT NULL DEFAULT 0,
+    target_derived_hosts JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status               TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','answered','dismissed')),
+    answer               TEXT NOT NULL DEFAULT '',
+    answered_by          TEXT NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    answered_at          TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_operator_questions_task_status
+    ON operator_questions(task_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_questions_task_intent
+    ON operator_questions(task_id, intent_id);

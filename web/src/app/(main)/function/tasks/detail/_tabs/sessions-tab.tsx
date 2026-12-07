@@ -54,6 +54,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { setVisibleInterval } from "@/lib/polling";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -796,10 +797,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const stop = setVisibleInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 
@@ -819,10 +820,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         });
     };
     void load();
-    const timer = setInterval(load, 2000);
+    const stop = setVisibleInterval(load, 2000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 
@@ -838,10 +839,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const timer = setInterval(load, 10_000);
+    const stop = setVisibleInterval(load, 10_000);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 
@@ -857,10 +858,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const stop = setVisibleInterval(load, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 
@@ -1067,10 +1068,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // The next poll retries; Worker controls and transcripts remain available.
         });
     void load();
-    const timer = setInterval(load, 5000);
+    const stop = setVisibleInterval(load, 5000);
     return () => {
       active = false;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId]);
 
@@ -1107,10 +1108,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           // Polling is best-effort; the next interval retries automatically.
         });
     void load();
-    const t = setInterval(load, 5000);
+    const stop = setVisibleInterval(load, 5000);
     return () => {
       active = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 

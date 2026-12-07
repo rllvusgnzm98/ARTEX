@@ -4,6 +4,7 @@ import * as React from "react";
 
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { setVisibleInterval } from "@/lib/polling";
 import type { PendingScopeRow, PolicyChangeRequest } from "@/lib/types";
 
 import { fmtTime } from "./format";
@@ -25,8 +26,7 @@ function PolicyRequestSection({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     load();
-    const t = setInterval(load, 15000);
-    return () => clearInterval(t);
+    return setVisibleInterval(load, 15000);
   }, [load]);
 
   const decide = (id: number, action: "approve" | "reject" | "custom") => {

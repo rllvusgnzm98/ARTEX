@@ -38,4 +38,23 @@ func TestPollLoopDetector(t *testing.T) {
 	if d2.onToolResult("2", WrapUntrustedTargetFrame("bash-output", "v2"), false) {
 		t.Fatal("changed output must not trigger")
 	}
+
+	// Calling ask_operator resets the polling streak instead of tripping ErrPollLoopDetected.
+	d3 := newPollLoopDetector()
+	d3.onToolUse("1", "WebFetch", `{"url":"https://a.ctf/api/status"}`)
+	_ = d3.onToolResult("1", f1, false)
+	d3.onToolUse("s1", "Sleep", `{"seconds":15}`)
+	_ = d3.onToolResult("s1", "slept", false)
+	d3.onToolUse("2", "WebFetch", `{"url":"https://a.ctf/api/status"}`)
+	if d3.onToolResult("2", f2, false) {
+		t.Fatal("second poll must not trigger before threshold")
+	}
+	d3.onToolUse("ask1", "ask_operator", `{"question":"请完成验证码并回复 done"}`)
+	_ = d3.onToolResult("ask1", "Question delivered", false)
+	d3.onToolUse("s2", "Sleep", `{"seconds":15}`)
+	_ = d3.onToolResult("s2", "slept", false)
+	d3.onToolUse("3", "WebFetch", `{"url":"https://a.ctf/api/status"}`)
+	if d3.onToolResult("3", f3, false) {
+		t.Fatal("ask_operator must reset polling streak")
+	}
 }

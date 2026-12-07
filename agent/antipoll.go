@@ -75,6 +75,7 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 		d.pending[toolUseID] = "WebFetch:" + strings.TrimSpace(in.URL)
 		return
 	}
+	// Other tools (e.g. ask_operator, record_fact, watcher_register) break the pure read-only polling streak.
 	d.reset()
 }
 
