@@ -1360,9 +1360,25 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 		}
 		negIDs := make([]int64, 0, len(facts))
 		for _, f := range facts {
-			if f.State == "confirmed" && qualifyingNegativeFact(f.Payload) {
-				negIDs = append(negIDs, f.ID)
+			if f.State != "confirmed" || !qualifyingNegativeFact(f.Payload) {
+				continue
 			}
+			var fp struct {
+				ChainTags  []string `json:"chain_tags"`
+				RouteKey   string   `json:"route_key"`
+				RouteLayer string   `json:"route_layer"`
+			}
+			_ = json.Unmarshal(f.Payload, &fp)
+			if rk := strings.TrimSpace(fp.RouteKey); rk != "" && rk != wantRouteKey {
+				continue
+			}
+			if rl := strings.ToLower(strings.TrimSpace(fp.RouteLayer)); rl != "" && rl != wantRouteLayer {
+				continue
+			}
+			if len(fp.ChainTags) > 0 && strings.Join(fp.ChainTags, "\x1f") != wantTags {
+				continue
+			}
+			negIDs = append(negIDs, f.ID)
 		}
 		if len(negIDs) == 0 {
 			continue

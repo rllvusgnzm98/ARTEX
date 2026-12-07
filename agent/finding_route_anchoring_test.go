@@ -148,4 +148,34 @@ func TestRecordFactNegativeResultInheritsStructuredDirection(t *testing.T) {
 	if prior != 1 || !hasNeg {
 		t.Fatalf("DirectionNegativeRecheck = (prior=%d, hasNeg=%v), want (1, true)", prior, hasNeg)
 	}
+
+	// Overriding route_key on a negative_result fact must not count against the yielding intent's original direction.
+	otherAsset := mkAsset(t, d, "override.negative.test")
+	intent2, err := store.AddIntentCtx(context.Background(), map[string]any{
+		"summary":     "check summary route",
+		"asset_ids":   []int64{otherAsset},
+		"chain_tags":  []string{"audit"},
+		"route_key":   "summary",
+		"route_layer": "access_channel",
+	}, 5, []int64{otherAsset}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.recordOneFactCtx(context.Background(), factItem{
+		Summary:    "index route negative",
+		Category:   "negative_result",
+		Confidence: "observed",
+		Evidence:   "GET /index -> 200 ok",
+		IntentID:   mustJSON(intent2),
+		RouteKey:   "index",
+	}, 0); err != nil {
+		t.Fatalf("recordOneFactCtx override: %v", err)
+	}
+	prior2, hasNeg2, err := store.DirectionNegativeRecheck([]int64{otherAsset}, []string{"audit"}, "summary", "access_channel")
+	if err != nil {
+		t.Fatalf("DirectionNegativeRecheck override: %v", err)
+	}
+	if prior2 != 1 || hasNeg2 {
+		t.Fatalf("DirectionNegativeRecheck override = (prior=%d, hasNeg=%v), want (1, false)", prior2, hasNeg2)
+	}
 }

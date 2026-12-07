@@ -145,6 +145,13 @@ const structuredNegativeMatchSQL = `f.kind='fact' AND f.state='confirmed' AND f.
 	          AND (btrim(COALESCE(f.payload->>'evidence', ''), $2) <> ''
 	               OR CASE WHEN jsonb_typeof(f.payload->'evidence_ids')='array'
 	                       THEN jsonb_array_length(f.payload->'evidence_ids')>0 ELSE false END)
+	          AND (btrim(COALESCE(f.payload->>'route_key', ''), $2) = ''
+	               OR btrim(COALESCE(f.payload->>'route_key', ''), $2) = d.route_key)
+	          AND (lower(btrim(COALESCE(f.payload->>'route_layer', ''), $2)) = ''
+	               OR lower(btrim(COALESCE(f.payload->>'route_layer', ''), $2)) = d.route_layer)
+	          AND (COALESCE(jsonb_typeof(f.payload->'chain_tags'), 'null') <> 'array'
+	               OR jsonb_array_length(f.payload->'chain_tags') = 0
+	               OR f.payload->'chain_tags' = d.chain_tags)
 	          AND ARRAY(SELECT to_jsonb(a.asset_id) FROM exploration_anchors a
 	                    WHERE a.node_id=f.id ORDER BY a.asset_id) = d.targets`
 
