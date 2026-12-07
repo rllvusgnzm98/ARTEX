@@ -113,7 +113,11 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficHARExportMeta,
+  TrafficHARImportResult,
   TrafficHost,
+  TrafficReplayRequest,
+  TrafficReplayResult,
   TrafficResp,
   TTPEntry,
   TunnelRecord,
@@ -128,8 +132,16 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
-export async function http<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function apiFetch(path: string, init?: RequestInit, retried = false): Promise<Response> {
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
@@ -141,14 +153,23 @@ export async function http<T>(path: string, init?: RequestInit, retried = false)
   });
   if (r.status === 401) {
     if (!retried && (await refresh())) {
-      return http<T>(path, init, true);
+      return apiFetch(path, init, true);
     }
     if (typeof window !== "undefined") {
       auth.clearToken();
       window.location.href = "/login";
     }
-    throw new Error("未授权");
+    throw new ApiError("未授权", 401);
   }
+  if (r.headers.get("X-ARTEX-Refresh") === "1") {
+    void refresh();
+  }
+  return r;
+}
+
+export async function http<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
+  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const r = await apiFetch(path, init, retried);
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
@@ -160,10 +181,7 @@ export async function http<T>(path: string, init?: RequestInit, retried = false)
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
-  }
-  if (r.headers.get("X-ARTEX-Refresh") === "1") {
-    void refresh();
+    throw new ApiError(message, r.status);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -866,6 +884,69 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // Re-sends an edited request through the recording proxy. Errors carry HTTP status via ApiError.
+  trafficReplay: async (req: TrafficReplayRequest) => {
+    if (MOCK) throw new ApiError("演示模式不支持重放请求", 400);
+    return post<TrafficReplayResult>(`/traffic/replay`, req);
+  },
+  // Imports a raw HAR 1.2 JSON document into the traffic store.
+  trafficImportHAR: async (rawJSON: string): Promise<TrafficHARImportResult> => {
+    if (MOCK) throw new ApiError("演示模式不支持导入 HAR", 400);
+    return http<TrafficHARImportResult>(`/traffic/import/har`, {
+      method: "POST",
+      body: rawJSON,
+    });
+  },
+  // Exports filtered traffic as a HAR 1.2 file download and returns truncation metadata.
+  trafficExportHAR: async (
+    opts: {
+      host?: string;
+      method?: string;
+      q?: string;
+      body?: string;
+      path?: string;
+      status?: string;
+      respMin?: string;
+      respMax?: string;
+    } = {},
+  ): Promise<TrafficHARExportMeta> => {
+    if (MOCK) throw new ApiError("演示模式不支持导出 HAR", 400);
+    const qs = new URLSearchParams();
+    if (opts.host) qs.set("host", opts.host);
+    if (opts.method && opts.method !== "all") qs.set("method", opts.method);
+    if (opts.q) qs.set("q", opts.q);
+    if (opts.body) qs.set("body", opts.body);
+    if (opts.path) qs.set("path", opts.path);
+    if (opts.status && opts.status !== "all") qs.set("status", opts.status);
+    if (opts.respMin) qs.set("resp_min", opts.respMin);
+    if (opts.respMax) qs.set("resp_max", opts.respMax);
+    const suffix = qs.toString();
+    const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
+    if (!r.ok) {
+      let msg = String(r.status);
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) msg = payload.error.trim();
+      } catch {
+        // Keep status fallback.
+      }
+      throw new ApiError(`导出 HAR 失败：${msg}`, r.status);
+    }
+    const blob = await r.blob();
+    const exported = Number(r.headers.get("X-ARTEX-HAR-Exported") ?? "0") || 0;
+    const matched = Number(r.headers.get("X-ARTEX-HAR-Matched") ?? "0") || 0;
+    const truncated = r.headers.get("X-ARTEX-HAR-Truncated") === "true";
+    const truncatedReason = r.headers.get("X-ARTEX-HAR-Truncated-Reason") ?? undefined;
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = "artex-traffic.har";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objectUrl);
+    return { exported, matched, truncated, truncatedReason };
+  },
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
