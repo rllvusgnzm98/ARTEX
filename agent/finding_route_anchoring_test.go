@@ -189,6 +189,9 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	defer func() { _ = d.DeleteTask(task.ID) }()
 	store := d.Exploration(task.ExplorationID)
 	as := d.Assets()
+	if _, err := as.AddAgentScope(task.ID, "root_domain", "route.test", "test scope", "manual"); err != nil {
+		t.Fatalf("AddAgentScope: %v", err)
+	}
 
 	suffix := strconv.FormatInt(task.ID, 10)
 	ledgerName := "ledger-" + suffix
@@ -337,5 +340,13 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	}
 	if len(decisions) != 1 || decisions[0].Decision == "authorized" {
 		t.Fatalf("foreign app decision = %+v, want non-authorized", decisions)
+	}
+	// A task with no positive task_scope must not authorize a name-only logical app asset.
+	unscopedDecisions, err := as.CheckAssetsAuthorized(otherTask.ID, []int64{foreignAppID})
+	if err != nil {
+		t.Fatalf("CheckAssetsAuthorized unscoped: %v", err)
+	}
+	if len(unscopedDecisions) != 1 || unscopedDecisions[0].Decision == "authorized" {
+		t.Fatalf("unscoped task logical app decision = %+v, want non-authorized", unscopedDecisions)
 	}
 }
