@@ -82,6 +82,9 @@ import type {
   SessionTokenUsage,
   Settings,
   Severity,
+  SharedBrowserAction,
+  SharedBrowserInput,
+  SharedBrowserStatus,
   ShellSession,
   SkillCall,
   SkillItem,
@@ -1463,5 +1466,16 @@ export const api = {
       items: arr(r.items),
       skipped: typeof r.skipped === "number" && r.skipped > 0 ? r.skipped : 0,
     })),
+
+  // ---- 共享浏览器（功能 → 浏览器）----
+  browserStatus: () => get<SharedBrowserStatus>("/browser/status").then((s) => ({ ...s, tabs: arr(s.tabs) })),
+  browserStart: (scope?: { task_id?: number; session_id?: string }) =>
+    post<SharedBrowserStatus>("/browser/start", scope).then((s) => ({ ...s, tabs: arr(s.tabs) })),
+  browserControl: (action: SharedBrowserAction, target?: string) =>
+    post<SharedBrowserStatus>("/browser/control", { action, target: target ?? "" }).then((s) => ({
+      ...s,
+      tabs: arr(s.tabs),
+    })),
+  browserInput: (events: SharedBrowserInput[]) => post<void>("/browser/input", { events }),
 };
 

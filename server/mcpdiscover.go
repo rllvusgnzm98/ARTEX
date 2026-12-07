@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os/exec"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -27,7 +28,8 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		cmd, args := resolvePlaywrightMCPCommand(m.Command, jsonStrSlice(m.Args), exec.LookPath)
+		return mcp.NewStdioClient(ctx, m.Name, cmd, jsonStrMap(m.Env), args...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
