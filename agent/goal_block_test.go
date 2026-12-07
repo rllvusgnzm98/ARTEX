@@ -250,10 +250,6 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assetBID, err := as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: "control-b.example.test"})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	ts := NewToolSet(store, "planner")
 	ts.SetTaskID(taskID)
@@ -297,31 +293,27 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 		}
 	})
 
-	t.Run("asset-anchored observation auto-resolves same-asset blocker only", func(t *testing.T) {
-		_, store2 := retentionStore(t)
+	t.Run("unrelated observation on same asset does not auto-clear blocker", func(t *testing.T) {
+		d2, store2 := retentionStore(t)
 		ts2 := NewToolSet(store2, "planner")
 		recordTool2 := ts2.recordFact()
 		proveTool2 := ts2.proveGoal()
 
-		goalID, err := store2.AddGoal(map[string]any{"text": "Verify controls A and B"}, "test")
+		goalID, err := store2.AddGoal(map[string]any{"text": "Verify control A and attestation"}, "test")
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Record scope_limit on asset A and asset B.
-		if _, err := store2.AddFactCtx(t.Context(), map[string]any{
-			"summary": "control A temporarily 503", "category": "scope_limit", "confidence": "observed",
-		}, "worker", []int64{assetAID}, 0); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store2.AddFactCtx(t.Context(), map[string]any{
-			"summary": "control B temporarily 503", "category": "scope_limit", "confidence": "observed",
-		}, "worker", []int64{assetBID}, 0); err != nil {
+		blockerID, err := store2.AddFactCtx(t.Context(), map[string]any{
+			"summary": "attestation withheld on control A", "category": "scope_limit", "confidence": "observed",
+		}, "worker", []int64{assetAID}, 0)
+		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Observe asset A -> resolves A's blocker, but B's blocker remains active.
+		// Unrelated negative observation on the same asset without resolves_fact_ids
+		// must NOT silently clear the unresolved blocker.
 		rawA, _ := json.Marshal(map[string]any{
-			"summary":    "control A verified absent",
+			"summary":    "register view checked on control A",
 			"category":   "negative_result",
 			"confidence": "observed",
 			"asset_ids":  []int64{assetAID},
@@ -333,26 +325,36 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 		var negAID int64
 		_, _ = fmt.Sscanf(resA.Flatten(), "fact recorded: %d", &negAID)
 		proveRawA, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": negAID, "reason": "A clear"})
-		if pr, _ := proveTool2.Call(t.Context(), proveRawA, nil); !pr.IsError || !strings.Contains(pr.Flatten(), "scope_limit") {
-			t.Fatalf("B's blocker should still block prove_goal: isErr=%v msg=%s", pr.IsError, pr.Flatten())
+		if pr, _ := proveTool2.Call(t.Context(), proveRawA, nil); !pr.IsError || !strings.Contains(pr.Flatten(), "add_intent") {
+			t.Fatalf("unresolved blocker must still block prove_goal with planner-actionable guidance: isErr=%v msg=%s", pr.IsError, pr.Flatten())
 		}
 
-		// Now observe asset B -> resolves B's blocker too; prove_goal succeeds.
-		rawB, _ := json.Marshal(map[string]any{
-			"summary":    "control B verified absent",
-			"category":   "negative_result",
-			"confidence": "observed",
-			"asset_ids":  []int64{assetBID},
+		// Explicit resolves_fact_ids clears the blocker atomically without adding a
+		// derived_from edge that would tangle CancelIntent hard-delete cascades.
+		rawResolve, _ := json.Marshal(map[string]any{
+			"summary":           "attestation obtained and verified absent",
+			"category":          "negative_result",
+			"confidence":        "observed",
+			"asset_ids":         []int64{assetAID},
+			"resolves_fact_ids": []int64{blockerID},
 		})
-		resB, err := recordTool2.Call(t.Context(), rawB, nil)
-		if err != nil || resB.IsError {
-			t.Fatalf("record_fact B failed: err=%v res=%s", err, resB.Flatten())
+		resResolve, err := recordTool2.Call(t.Context(), rawResolve, nil)
+		if err != nil || resResolve.IsError {
+			t.Fatalf("record_fact resolve failed: err=%v res=%s", err, resResolve.Flatten())
 		}
-		var negBID int64
-		_, _ = fmt.Sscanf(resB.Flatten(), "fact recorded: %d", &negBID)
-		proveRawB, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": negBID, "reason": "A and B clear"})
-		if pr, err := proveTool2.Call(t.Context(), proveRawB, nil); err != nil || pr.IsError {
-			t.Fatalf("prove_goal should succeed once both blockers resolved: err=%v res=%s", err, pr.Flatten())
+		var negResolveID int64
+		_, _ = fmt.Sscanf(resResolve.Flatten(), "fact recorded: %d", &negResolveID)
+		var edgeCount int
+		if err := d2.QueryRow(`SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND dst_id=$3 AND rel=$4`,
+			store2.ID(), blockerID, negResolveID, db.RelDerivedFrom).Scan(&edgeCount); err != nil {
+			t.Fatal(err)
+		}
+		if edgeCount != 0 {
+			t.Fatalf("unexpected derived_from edge between resolved blocker %d and new fact %d", blockerID, negResolveID)
+		}
+		proveRawResolve, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": negResolveID, "reason": "resolved"})
+		if pr, err := proveTool2.Call(t.Context(), proveRawResolve, nil); err != nil || pr.IsError {
+			t.Fatalf("prove_goal should succeed after explicit resolves_fact_ids: err=%v res=%s", err, pr.Flatten())
 		}
 	})
 }

@@ -1975,7 +1975,7 @@ func (t *ToolSet) validateNegativeProveGoal(ev int64) error {
 			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，当前仍有未完成的 open/running 意图在执行或排队；局部或早期否定结果不能替代后续/依赖视角的核验，请等待在跑与排队意图完成后再判定", ev)
 		}
 		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
-			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除。若该阻塞现已解除，请用 record_fact(..., resolves_fact_ids=[%d]) 登记新的 observed 事实解除阻塞；若仍未解除，请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID, facts[0].ID)
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除。若该阻塞可能已恢复，请通过 add_intent 派发复核意图并要求 worker 在 record_fact 中传入 resolves_fact_ids=[%d] 解除阻塞；若仍无法获取，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID, facts[0].ID)
 		}
 	}
 	if t.as != nil && t.taskID > 0 {
@@ -2459,7 +2459,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddFactCtx(ctx, payload, t.worker, factAssets, intent)
+	// Persist the new fact and dismiss any explicitly resolved scope_limit facts
+	// atomically in one transaction (without adding derived_from edges).
+	id, err := t.ts.AddFactResolvingCtx(ctx, payload, t.worker, factAssets, intent, resolveIDs)
 	if err != nil {
 		if !isClientEvidenceInputError(err) {
 			t.countWrites(WriteCounts{Failures: 1})
@@ -2473,22 +2475,6 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		if err := t.ts.LinkCtx(ctx, fid, db.RelDerivedFrom, id); err != nil {
 			log.Printf("[record_fact] link invalidated finding #%d -> fact #%d failed: %v", fid, id, err)
 		}
-	}
-	resolvedSet := map[int64]bool{}
-	for _, fid := range resolveIDs {
-		resolvedSet[fid] = true
-		if err := t.ts.SetNodeStateCtx(ctx, fid, "dismissed"); err != nil {
-			log.Printf("[record_fact] resolve scope_limit fact #%d state update failed: %v", fid, err)
-		}
-		if err := t.ts.LinkCtx(ctx, fid, db.RelDerivedFrom, id); err != nil {
-			log.Printf("[record_fact] link resolved scope_limit fact #%d -> fact #%d failed: %v", fid, id, err)
-		}
-	}
-	// Auto-resolve earlier asset-anchored scope_limit facts whose anchored assets
-	// are completely covered by this newer observed non-blocker fact.
-	if strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") &&
-		it.Category != "scope_limit" && it.Category != "cleanup_status" && len(factAssets) > 0 {
-		t.autoResolveCoveredScopeLimits(ctx, id, factAssets, resolvedSet)
 	}
 	t.countWrites(WriteCounts{Facts: 1})
 	if it.Category == "evidence" && strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") && strings.TrimSpace(it.Evidence) != "" {
@@ -2525,56 +2511,6 @@ func cleanArtifactPaths(in []string) []string {
 		return nil
 	}
 	return out
-}
-
-func (t *ToolSet) autoResolveCoveredScopeLimits(ctx context.Context, newFactID int64, factAssets []int64, alreadyResolved map[int64]bool) {
-	if t.ts == nil || len(factAssets) == 0 {
-		return
-	}
-	activeLimits, err := t.ts.ActiveFactsByCategory("scope_limit")
-	if err != nil || len(activeLimits) == 0 {
-		return
-	}
-	covered := make(map[int64]bool, len(factAssets))
-	for _, aid := range factAssets {
-		covered[aid] = true
-	}
-	limitIDs := make([]int64, 0, len(activeLimits))
-	for _, lf := range activeLimits {
-		if lf == nil || lf.ID == newFactID || alreadyResolved[lf.ID] {
-			continue
-		}
-		limitIDs = append(limitIDs, lf.ID)
-	}
-	if len(limitIDs) == 0 {
-		return
-	}
-	assetMap, err := t.ts.NodeAssets(limitIDs)
-	if err != nil {
-		return
-	}
-	for _, lid := range limitIDs {
-		laids := assetMap[lid]
-		if len(laids) == 0 {
-			continue
-		}
-		allCovered := true
-		for _, aid := range laids {
-			if !covered[aid] {
-				allCovered = false
-				break
-			}
-		}
-		if !allCovered {
-			continue
-		}
-		if err := t.ts.SetNodeStateCtx(ctx, lid, "dismissed"); err != nil {
-			log.Printf("[record_fact] auto-resolve scope_limit fact #%d state update failed: %v", lid, err)
-		}
-		if err := t.ts.LinkCtx(ctx, lid, db.RelDerivedFrom, newFactID); err != nil {
-			log.Printf("[record_fact] link auto-resolved scope_limit fact #%d -> fact #%d failed: %v", lid, newFactID, err)
-		}
-	}
 }
 
 func isClientEvidenceInputError(err error) bool {

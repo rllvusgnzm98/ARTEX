@@ -200,14 +200,21 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 }
 
 func (s *ExplorationStore) AddNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	return s.addNodeCtx(ctx, kind, payload, priority, state, origin, anchors, 0)
+	return s.addNodeCtx(ctx, kind, payload, priority, state, origin, anchors, 0, nil)
 }
 
 func (s *ExplorationStore) AddFactCtx(ctx context.Context, payload map[string]any, origin string, anchors []int64, intentID int64) (int64, error) {
-	return s.addNodeCtx(ctx, KindFact, payload, 5, "confirmed", origin, anchors, intentID)
+	return s.AddFactResolvingCtx(ctx, payload, origin, anchors, intentID, nil)
 }
 
-func (s *ExplorationStore) addNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64, intentID int64) (int64, error) {
+// AddFactResolvingCtx atomically inserts a fact node and marks any listed
+// scope_limit fact IDs as dismissed in the same transaction, without adding
+// derived_from edges that would couple hard-delete cascades across intents.
+func (s *ExplorationStore) AddFactResolvingCtx(ctx context.Context, payload map[string]any, origin string, anchors []int64, intentID int64, resolveFactIDs []int64) (int64, error) {
+	return s.addNodeCtx(ctx, KindFact, payload, 5, "confirmed", origin, anchors, intentID, resolveFactIDs)
+}
+
+func (s *ExplorationStore) addNodeCtx(ctx context.Context, kind string, payload map[string]any, priority int, state, origin string, anchors []int64, intentID int64, dismissFactIDs []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -234,6 +241,13 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 	if intentID > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)`, s.expID, intentID, RelYields, id); err != nil {
 			return 0, fmt.Errorf("link fact to intent %d: %w", intentID, err)
+		}
+	}
+	for _, fid := range dismissFactIDs {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE exploration_nodes SET state='dismissed', updated_at=NOW()
+WHERE exploration_id=$1 AND id=$2 AND kind=$3`, s.expID, fid, KindFact); err != nil {
+			return 0, fmt.Errorf("dismiss resolved fact %d: %w", fid, err)
 		}
 	}
 	return id, tx.Commit()
