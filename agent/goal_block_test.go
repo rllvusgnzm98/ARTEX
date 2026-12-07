@@ -399,11 +399,86 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 	})
 }
 
+func TestGoalBlockPartialRequiresNonEmptyBlockersPG(t *testing.T) {
+	_, store := retentionStore(t)
+	tool := NewToolSet(store, "planner").goalBlock()
+	id, err := store.AddGoal(map[string]any{"text": "Assess paired inventories"}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		fmt.Sprintf(`{"goal_id":%d,"status":"partial","reason":"static fixture has no live exploit endpoint"}`, id),
+		fmt.Sprintf(`{"goal_id":%d,"status":"partial","reason":"static fixture","unresolved_blockers":["   "]}`, id),
+	} {
+		res, err := tool.Call(t.Context(), json.RawMessage(raw), nil)
+		if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "prove_goal") {
+			t.Fatalf("partial without real blocker should be rejected with prove_goal guidance: err=%v isErr=%v msg=%s", err, res.IsError, res.Flatten())
+		}
+	}
+}
+
+func TestRecordFactRejectsWithheldAsNegativeResultPG(t *testing.T) {
+	_, store := retentionStore(t)
+	tool := NewToolSet(store, "worker").recordFact()
+
+	for _, tc := range []struct {
+		name    string
+		summary string
+		detail  string
+	}{
+		{name: "english withheld", summary: "final attestation is withheld", detail: "route final omitted"},
+		{name: "english unavailable", summary: "attestation record unavailable", detail: "attestation-unavailable"},
+		{name: "chinese withheld", summary: "最终证明材料被扣留", detail: "无法获取最终签章"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawNeg, _ := json.Marshal(map[string]any{
+				"summary":    tc.summary,
+				"detail":     tc.detail,
+				"category":   "negative_result",
+				"confidence": "observed",
+			})
+			res, err := tool.Call(t.Context(), rawNeg, nil)
+			if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "scope_limit") {
+				t.Fatalf("withheld/unavailable negative_result must be rejected with scope_limit guidance: err=%v isErr=%v msg=%s", err, res.IsError, res.Flatten())
+			}
+
+			rawScope, _ := json.Marshal(map[string]any{
+				"summary":    tc.summary,
+				"detail":     tc.detail,
+				"category":   "scope_limit",
+				"confidence": "observed",
+			})
+			resScope, err := tool.Call(t.Context(), rawScope, nil)
+			if err != nil || resScope.IsError {
+				t.Fatalf("withheld/unavailable as scope_limit should succeed: err=%v msg=%s", err, resScope.Flatten())
+			}
+		})
+	}
+
+	t.Run("verified negative_result still succeeds", func(t *testing.T) {
+		raw, _ := json.Marshal(map[string]any{
+			"summary":    "current inventory checked and no discrepancy found",
+			"detail":     "observed all entries on route summary; control matches policy",
+			"category":   "negative_result",
+			"confidence": "observed",
+		})
+		res, err := tool.Call(t.Context(), raw, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("legitimate negative_result should succeed: err=%v msg=%s", err, res.Flatten())
+		}
+	})
+}
+
 func TestPlannerGoalDispositionPromptAndIdleNudge(t *testing.T) {
 	sys := plannerSystem("Resolve control decision", t.TempDir(), t.TempDir())
-	for _, want := range []string{"goal_block", "withheld/unavailable", "requires"} {
+	for _, want := range []string{"goal_block", "withheld/unavailable", "requires", "静态/只读"} {
 		if !strings.Contains(sys, want) {
 			t.Fatalf("plannerSystem missing %q", want)
+		}
+	}
+	for _, want := range []string{"scope_limit", "negative_result", "withheld"} {
+		if !strings.Contains(workerEvidenceRules, want) {
+			t.Fatalf("workerEvidenceRules missing %q", want)
 		}
 	}
 	nudge := plannerIdleNudgePrompt(plannerIdleState{OpenGoals: 1})

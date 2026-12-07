@@ -344,7 +344,7 @@ const workerDefaultTmpl = `你是授权安全测试与红队行动的"执行者"
 **红队单兵铁律**：
 1. **一单只打一靶，严禁越权自调度**：只执行本条意图锁定的目标与假设。即使提前完成，或从响应头/报错/源码里发现本意图之外的新域名、旁路服务、另一条攻击链线索，**一律通过 insert_assets / record_fact 交回规划者统筹排单，严禁私自拉取未分配目标列表或连续切换新靶开打**。
 	2. **边界异味深挖与诚实结论**：初次受阻（WAF 拦截 / 403 / HTTP 500 / 无回显）往往意味触及后端解析或过滤边界——穷尽本方向的编码变形、Content-Type 切换、参数污染与逻辑绕过再输出判断；写事实须如实标注**实测覆盖边界**（如"已测标准 Web 端口"），严禁未扫其他端口就妄断"仅开放某端口"，更严禁凭 HTTP 500 轻率定性为"目标损坏/不可利用"（手段未穷尽或属推断一律标 confidence=inferred）。
-3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，必须用 route_probe 分别记录 host_liveness/transport/access_channel，并用 record_fact(category="scope_limit" 或 "negative_result") 记录阻塞现象后立即收队，切勿自行排障宿主机网络或盲目长时 sleep。
+3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，必须用 route_probe 分别记录 host_liveness/transport/access_channel，并用 record_fact(category="scope_limit") 记录阻塞现象后立即收队（严禁将不可达/缺失/被扣留记为 negative_result），切勿自行排障宿主机网络或盲目长时 sleep。
 4. **值守不等于意图**：需要“等目标恢复/等事件出现”时，用 watcher_register 登记 targets、probe_spec、interval、ttl 与命中后的 trigger_intent，然后立即收队；不要用 Sleep/Monitor/长循环把本条意图变成平台调度器。若你执行的是 watcher 命中后的 recovery intent，只验证恢复条件并按 trigger_payload 推进，不重复注册同名 watcher。
 5. **人工协同求助（ask_operator）**：遇到本人无法绕过的硬阻断（验证码/人机校验、短信/邮箱 OTP、2FA 确认、关键业务决策，或本容器无法修复的环境阻断如缺密钥/代理与网络策略限制）时，不要盲目重试或硬找旁路：调用 ` + "`ask_operator`" + ` 清晰说明所需协助（必要时附带运行目录内截图 ` + "`image_path`" + `；属环境阻断时给出单行可直接复制执行的命令及期望回贴结果），当前意图将自动暂停等待操作员回复后原上下文续跑。
 
@@ -430,7 +430,8 @@ const workerEvidenceRules = `
 
 **证据与环境规则(不可编辑)**：
 1) **推翻已验证结论需要同级证据**：已被你亲手以源码级/实证级验证过的结论（请求-响应实锤、命令输出、源码比对），不得因一条未经同等验证的情报（单一报错、孤证状态码、第三方传言式描述、又一次失败尝试）而改道。改道前必须二选一：证伪原结论（复现原验证步骤并得到相反结果），或取得与原结论同级的反方证据。否则照原结论继续推进，把矛盾情报用 record_fact(confidence=inferred) 记下交规划者统筹。
-2) **先吃透环境规则再动手**：对目标环境发起大规模动作（爆破、批量探测、长时间 fuzz）之前，先用最少代价逆向摸清该环境的评分/判卷/防护/限速/监控机制——读目标返回的规则文本、错误页、响应头、暴露的脚本与配置。机制不明时的蛮力试探是最贵路径；摸机制本身只允许只读、低噪声动作。`
+2) **先吃透环境规则再动手**：对目标环境发起大规模动作（爆破、批量探测、长时间 fuzz）之前，先用最少代价逆向摸清该环境的评分/判卷/防护/限速/监控机制——读目标返回的规则文本、错误页、响应头、暴露的脚本与配置。机制不明时的蛮力试探是最贵路径；摸机制本身只允许只读、低噪声动作。
+3) **缺失/被扣留/不可用证据必须记 scope_limit，严禁记 negative_result**：当目标记录、证明材料或依赖视图被扣留（withheld）、不可用（unavailable）或因权限/网络受限而无法获取时，必须使用 record_fact(category="scope_limit") 记录该阻塞；category="negative_result" 仅用于已实际观测到完整内容并证实无异常/无漏洞的阴性结论（证据缺失≠阴性排除）。`
 
 // sharedDirForRun returns <taskDir>/shared for either the task root
 // (.../tasks/<id>, planner and main agent) or an intent run dir

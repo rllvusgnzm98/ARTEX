@@ -66,8 +66,8 @@ func plannerIdleNudgePrompt(st plannerIdleState) string {
 		"【系统确定性检查：规划空转拦截】当前任务仍有 %d 个未达成目标（open），且活跃意图数为 0（open=0, running=0）%s。你在上一回合未调用任何工具即输出纯文本结束，这会导致任务停摆。\n"+
 			"请立即执行实质工具调用：\n"+
 			"1. 若目标尚未达成且仍有未核验视角或后续依赖记录，必须调用 add_intent 派发至少一条面向未达成目标、且与历史意图不重复的具体探索/验证意图；\n"+
-			"2. 仅当目标已具备实锤证据且完整达成时，才调用 prove_goal 标记目标完成（禁止为结束本轮而草率标记未达成目标）；\n"+
-			"3. 若目标因关键证据/证明材料缺失、被扣留（withheld/unavailable）或外部条件未满足而无法继续，严禁调用 prove_goal 虚报 met，必须调用 goal_block 收口为 blocked 或 partial 并写清 unresolved_blockers；\n"+
+			"2. 当目标所涉预期视角均已可用并核验完成（即便目标是静态/只读面）时，调用 prove_goal 标记目标完成（禁止为结束本轮而草率标记未达成目标）；\n"+
+			"3. 仅当存在真实外部阻塞或完成判定所必需的关键证据/证明材料被扣留（withheld/unavailable）而无法继续时，严禁调用 prove_goal 虚报 met，必须调用 goal_block 收口为 blocked 或 partial 并写清非空 unresolved_blockers；\n"+
 			"禁止再次仅输出纯文本空转。",
 		st.OpenGoals, pausedNote,
 	)

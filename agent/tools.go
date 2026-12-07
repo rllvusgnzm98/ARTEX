@@ -2352,6 +2352,25 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	return t.recordOneFactCtx(context.Background(), it, defaultIntent)
 }
 
+func isWithheldOrUnavailableEvidence(it factItem) bool {
+	combined := strings.ToLower(strings.Join([]string{it.Summary, it.Detail, it.Evidence}, "\n"))
+	for _, marker := range []string{
+		"withheld",
+		"unavailable",
+		"被扣留",
+		"不可用",
+		"无法获取",
+		"证据缺失",
+		"证明缺失",
+		"材料缺失",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultIntent int64) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
@@ -2360,6 +2379,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	case "", "negative_result", "scope_limit", "cleanup_status", "evidence":
 	default:
 		return 0, fmt.Errorf("category 必须为 negative_result / scope_limit / cleanup_status / evidence，普通事实请省略")
+	}
+	if it.Category == "negative_result" && isWithheldOrUnavailableEvidence(it) {
+		return 0, fmt.Errorf("record_fact 拒绝：被扣留（withheld）、不可用（unavailable）或无法获取的证据/证明材料不能记为 category=\"negative_result\"（证据缺失不等于阴性排除）；请改用 category=\"scope_limit\" 记录该可用性阻塞")
 	}
 	invalIDs := uniqueIDs(pidList(it.InvalidatesFindingIDs))
 	if len(invalIDs) > 0 && it.Category != "negative_result" {
@@ -2524,7 +2546,8 @@ func isClientEvidenceInputError(err error) bool {
 	return strings.Contains(msg, "intent_id 必须是本任务的意图") ||
 		strings.Contains(msg, "漏洞所属任务与探索记录不匹配") ||
 		strings.Contains(msg, "invalidates_finding_ids") ||
-		strings.Contains(msg, "resolves_fact_ids")
+		strings.Contains(msg, "resolves_fact_ids") ||
+		strings.Contains(msg, "不能记为 category=\"negative_result\"")
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
@@ -2535,7 +2558,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"evidence":                str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 		"confidence":              str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 		"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
-		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：否定结果 / 授权范围限制 / 清理状态 / 关键证据。省略表示 general 普通事实；漏洞 finding 仍用 report_finding 单独记录。"},
+		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：negative_result=已实际观测并证实无异常/无漏洞的阴性结果（严禁用于被扣留/不可用/缺失证据）；scope_limit=授权/范围限制或必要证据/证明材料缺失、被扣留（withheld/unavailable）、不可达等可用性阻塞；cleanup_status=清理状态；evidence=关键证据。省略表示 general 普通事实；漏洞 finding 仍用 report_finding 单独记录。"},
 		"evidence_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：支撑结论的已有证据记录 ID 或工件引用，保留可恢复的准确标识；不要编造。"},
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
 		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
@@ -2550,7 +2573,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括指纹/枚举等【正向结论】，和'端口关闭'/'参数不可注入'/'未发现登录入口'等【否定结论】。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
-		"★关键事实用 category 标记：negative_result=否定结果，scope_limit=授权/范围限制，cleanup_status=清理完成或遗留状态，evidence=关键证据；省略为 general。evidence_ids 填已有证据 ID/工件引用，便于恢复原文。这些事实优先进入 worker 进场上下文；漏洞发现始终是独立 finding 节点，请用 report_finding，不要用 category 替代。\n"+
+		"★关键事实用 category 标记：negative_result=已实际观测并证实无异常/无漏洞的否定结果（严禁把被扣留 withheld / 不可用 unavailable / 缺失证据记为 negative_result），scope_limit=授权/范围限制或证据被扣留/不可用/不可达等可用性阻塞，cleanup_status=清理完成或遗留状态，evidence=关键证据；省略为 general。evidence_ids 填已有证据 ID/工件引用，便于恢复原文。这些事实优先进入 worker 进场上下文；漏洞发现始终是独立 finding 节点，请用 report_finding，不要用 category 替代。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
 		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
