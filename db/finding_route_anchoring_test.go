@@ -208,3 +208,26 @@ func TestInsertArchiveRowsLegacyFindingsDefaultsRouteColumns(t *testing.T) {
 		t.Fatalf("legacy restored route = (%q, %q), want empty strings", rk, rl)
 	}
 }
+
+func TestFindingFingerprintRouteKeySemantics(t *testing.T) {
+	// Without a parseable endpoint/param, a shared route_key must not synthesize a fingerprint.
+	if fp := FindingFingerprint(RecordFindingInput{
+		VulnClass: "IDOR", Name: "Broad mismatch", Summary: "unparseable summary", Evidence: "no path here",
+		AssetIDs: []int64{42}, RouteKey: "index",
+	}); fp != "" {
+		t.Fatalf("expected empty fingerprint without endpoint, got %q", fp)
+	}
+
+	// Route keys differing only in case must produce distinct fingerprints.
+	fpLower := FindingFingerprint(RecordFindingInput{
+		VulnClass: "IDOR", Name: "Mismatch", Summary: "GET /records", Evidence: "200",
+		AssetIDs: []int64{42}, RouteKey: "index",
+	})
+	fpUpper := FindingFingerprint(RecordFindingInput{
+		VulnClass: "IDOR", Name: "Mismatch", Summary: "GET /records", Evidence: "200",
+		AssetIDs: []int64{42}, RouteKey: "Index",
+	})
+	if fpLower == "" || fpUpper == "" || fpLower == fpUpper {
+		t.Fatalf("expected distinct non-empty fingerprints for case-distinct route keys, got %q and %q", fpLower, fpUpper)
+	}
+}

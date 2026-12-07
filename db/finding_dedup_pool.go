@@ -42,15 +42,11 @@ func FindingFingerprint(in RecordFindingInput) string {
 		return ""
 	}
 	endpointKey := canonicalFindingEndpointKey(corpus)
-	if rk := strings.ToLower(strings.TrimSpace(in.RouteKey)); rk != "" {
-		if endpointKey == "" {
-			endpointKey = "route:" + rk
-		} else {
-			endpointKey += "|route:" + rk
-		}
-	}
 	if endpointKey == "" {
 		return ""
+	}
+	if rk := strings.TrimSpace(in.RouteKey); rk != "" {
+		endpointKey += "|route:" + rk
 	}
 	h := sha256.Sum256([]byte(vulnClass + "\x00" + assetKey + "\x00" + endpointKey))
 	return "fp:" + hex.EncodeToString(h[:16])
