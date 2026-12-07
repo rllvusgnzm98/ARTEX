@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,8 @@ const (
 	maxArchiveFiles = 1_000_000
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
+
+var taskArchiveBeforeOpenHook func(name string)
 
 type archiveFileMove struct {
 	Source   string `json:"source"`
@@ -580,23 +583,25 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err != nil {
 		return 0, 0, "", err
 	}
+	root, err := os.OpenRoot(payloadDir)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer root.Close()
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+	walkErr := walkTaskArchiveRoot(root, ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
+		if relative == "." {
+			return nil
 		}
+		current := filepath.Join(payloadDir, filepath.FromSlash(relative))
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
-			// 无法还原符号链接。跳过而非整包失败：不读取链接目标(lstat，不越出目录树)，
-			// 也不写入 symlink 条目；链接指向树内时目标文件本身仍会被单独遍历归档。
 			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
 			return nil
 		}
@@ -604,7 +609,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
+		header.Name = relative
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return err
 		}
@@ -612,8 +617,19 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			return nil
 		}
 		originalSize += info.Size()
-		input, err := os.Open(current)
+		if taskArchiveBeforeOpenHook != nil {
+			taskArchiveBeforeOpenHook(relative)
+		}
+		input, err := root.Open(filepath.FromSlash(relative))
 		if err != nil {
+			return err
+		}
+		opened, err := input.Stat()
+		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(info, opened)) {
+			err = fmt.Errorf("task archive entry %s changed while it was packed", relative)
+		}
+		if err != nil {
+			_ = input.Close()
 			return err
 		}
 		_, copyErr := io.Copy(tarWriter, input)
@@ -652,6 +668,34 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	}
 	committed = true
 	return originalSize, compressedSize, checksum, nil
+}
+
+func walkTaskArchiveRoot(root *os.Root, dir string, fn fs.WalkDirFunc) error {
+	handle, err := root.Open(filepath.FromSlash(dir))
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	entries, err := handle.ReadDir(-1)
+	_ = handle.Close()
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, entry := range entries {
+		name := entry.Name()
+		if dir != "." {
+			name = dir + "/" + name
+		}
+		if err := fn(name, entry, nil); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if err := walkTaskArchiveRoot(root, name, fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {

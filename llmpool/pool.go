@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -139,9 +140,11 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				return
 			}
 			lastErr = failed
-			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
+			if !isContentPolicyRefusal(failed) {
+				hard := isHardFailure(failed)
+				if p.health.Trip(m.ID, trimErr(failed), hard) {
+					log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
+				}
 			}
 			if failoverStopped(ctx) {
 				yield(llm.StreamEvent{}, stoppedErr(failed, i+1 < len(order)))
@@ -185,9 +188,11 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
-		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+		if !isContentPolicyRefusal(err) {
+			hard := isHardFailure(err)
+			if p.health.Trip(m.ID, trimErr(err), hard) {
+				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+			}
 		}
 		if failoverStopped(ctx) {
 			return llm.Message{}, "", llm.Usage{}, stoppedErr(err, i+1 < len(order))
@@ -292,11 +297,29 @@ func shouldFailover(ctx context.Context, err error) bool {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return false // bad or over-long request: identical everywhere
+		return isContentPolicyRefusal(err)
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
 		return true
 	case code >= 500:
 		return true
+	}
+	return false
+}
+
+func isContentPolicyRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, code := range []string{
+		"cyber_policy",
+		"content_policy_violation",
+		"invalid_prompt",
+		"content_filter",
+	} {
+		if strings.Contains(s, code) {
+			return true
+		}
 	}
 	return false
 }
@@ -316,7 +339,11 @@ func isHardFailure(err error) bool {
 func trimErr(err error) string {
 	s := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " "))
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		cut := 300
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }
@@ -336,6 +363,9 @@ func estimateTokens(req llm.CompletionRequest) int {
 		// InputSchema is a decoded map, so its serialized size isn't available
 		// cheaply — charge a flat ~120 chars per top-level property instead.
 		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
+	}
+	if req.MaxTokens > 0 {
+		n += req.MaxTokens * 7 / 2
 	}
 	return n * 2 / 7 // ≈ len/3.5
 }

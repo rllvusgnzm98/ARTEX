@@ -1,6 +1,9 @@
 package traffic
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateProxyURL(t *testing.T) {
 	ok := []string{
@@ -23,6 +26,24 @@ func TestValidateProxyURL(t *testing.T) {
 	for _, raw := range bad {
 		if _, err := ValidateProxyURL(raw); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+func TestValidateProxyURLErrorsOmitAddress(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:pw-secret@",
+		"user:pw-secret@proxy.example:3128",
+		"http://user:pw-secret@bad host:3128",
+		"ftp://user:pw-secret@proxy.example:21",
+		"//user:pw-secret@proxy.example:3128",
+	} {
+		_, err := ValidateProxyURL(raw)
+		if err == nil {
+			t.Fatalf("ValidateProxyURL(%q) expected error", raw)
+		}
+		if strings.Contains(err.Error(), "pw-secret") || strings.Contains(err.Error(), "user") {
+			t.Fatalf("ValidateProxyURL(%q) error quotes credentials: %v", raw, err)
 		}
 	}
 }

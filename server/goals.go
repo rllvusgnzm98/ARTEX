@@ -245,6 +245,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
+	if wasPaused {
+		s.engine.refreshTaskDeadline(t)
+	}
 	if lifecycle.Status == "timeout" && status == "running" {
 		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
 		// matching Engine gates before either parking it in FIFO or starting work;

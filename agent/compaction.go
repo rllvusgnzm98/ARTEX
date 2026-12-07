@@ -767,15 +767,20 @@ func syncGraphIncompleteSignal(ts graphIncompleteStore, compressionFailed, compr
 	return nil
 }
 
-// compress runs the §4 body LLM call on one block. Uses the same model the agent
-// runs on; thinking disabled (a pure summarization step). Empty response, empty
-// body, and no choices are retried up to compressEmptyRetries extra times.
+func isThinkingBetweenToolsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "between_tools") && strings.Contains(msg, "thinking")
+}
+
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
 	if c == nil || c.prov == nil {
 		return "", fmt.Errorf("compactor provider missing")
 	}
 	req := llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt},
+		System:    []string{compressionSystemPrompt + untrustedDataRule + compactorDataRule},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: 1500,
 		Thinking:  "disabled",
@@ -783,6 +788,10 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	var lastErr error
 	for attempt := 0; attempt <= compressEmptyRetries; attempt++ {
 		msg, _, _, err := c.prov.Complete(ctx, req)
+		if err != nil && isThinkingBetweenToolsError(err) {
+			req.Thinking = "between_tools"
+			msg, _, _, err = c.prov.Complete(ctx, req)
+		}
 		if err == nil {
 			if body := strings.TrimSpace(msg.Text()); body != "" {
 				return body, nil

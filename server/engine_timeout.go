@@ -198,6 +198,14 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return // already finished (goals met / failed) — nothing to time out
 		}
+		if t.lifecycleSnapshot().Paused {
+			planned = deadlinePollInterval
+			lastWake = time.Now()
+			if sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue
+		}
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
 			planned = deadlinePollInterval
@@ -217,6 +225,10 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			if sleepCtx(ctx, nap) {
 				return
 			}
+			continue
+		}
+		if live := t.lifecycleSnapshot().DeadlineAt; live > dl {
+			e.deadline.Store(t.ID, live)
 			continue
 		}
 		e.settleTask(ctx, t)
@@ -330,4 +342,10 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		log.Printf("[deadline] task %s 终局判定目标达成: %s", t.ID, reason)
 	}
 	return met
+}
+
+func (e *Engine) refreshTaskDeadline(t *Task) {
+	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 {
+		e.deadline.Store(t.ID, dl)
+	}
 }

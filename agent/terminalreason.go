@@ -46,6 +46,8 @@ var reasonHint = map[harness.TerminalReason]string{
 	harness.ReasonAbortedTools:      "运行在工具执行阶段被取消",
 }
 
+const refusalHint = "上游模型供应商的安全策略拒绝了本次请求，未生成任何输出；当前意图尚未完成，原样重发同一上下文预计仍会被拒答（开启 LLM 录制可在原始响应中查看供应商拒答详情）"
+
 func normalizeTerminalForActivity(term *harness.Terminal) (harness.Terminal, bool) {
 	if term == nil {
 		return harness.Terminal{}, false
@@ -70,6 +72,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	if reason == "" && ctx.Err() != nil {
 		aborted = true
 	}
+	stop := LastStopReason(ctx)
+	refused := reason == harness.ReasonCompleted && IsRefusalStop(stop)
 
 	var sum string
 	reasonLabel := terminalReasonLabel(reason)
@@ -96,6 +100,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		sum = "（运行被中断：" + short + "；停在" + stage + progressSuffix(term, tr) + "，未完成）"
 	} else if reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout {
 		sum = "（达到运行预算上限(" + string(reason) + ")，已收尾写回事实" + progressSuffix(term, tr) + "；本次无文字总结）"
+	} else if refused {
+		sum = "（无文字总结；模型安全策略拒答 (stop_reason " + stop + ")：" + firstLine(refusalHint, 80) + "）"
 	} else {
 		sum = "（无文字总结，终态 " + reasonLabel + "：" + firstLine(reasonHintText, 80) + "）"
 	}
@@ -103,7 +109,11 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	var b strings.Builder
 	b.WriteString(sum)
 	b.WriteString("\n\n")
-	fmt.Fprintf(&b, "- **终态**: `%s` - %s\n", reasonLabel, reasonHintText)
+	if refused {
+		fmt.Fprintf(&b, "- **终态**: `%s`，但最后一轮模型调用以 stop_reason `%s` 结束 - %s\n", reasonLabel, stop, refusalHint)
+	} else {
+		fmt.Fprintf(&b, "- **终态**: `%s` - %s\n", reasonLabel, reasonHintText)
+	}
 	if aborted {
 		code, _, why, ok := AbortReason(ctx)
 		if ok {

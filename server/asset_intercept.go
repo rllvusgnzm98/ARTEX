@@ -141,6 +141,12 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	switch req.Kind {
 	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
 		// free-form, no format check
+	case "domain_suffix":
+		canon, err := db.ValidDomainSuffixPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("domain_suffix 不是有效域名后缀：%v", err)
+		}
+		req.Pattern = canon
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
 			return fmt.Errorf("exact_ip 不是有效 IP 地址：%s", req.Pattern)

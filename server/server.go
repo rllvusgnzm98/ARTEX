@@ -3303,9 +3303,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	enabled := s.m.TrafficEnabled()
+	proxy := maskedSecret(s.m.GlobalProxy())
+	if enabled {
+		proxy = tr.ProxyAddr()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"enabled":   enabled, // reflect the capture toggle
+		"proxy":     proxy,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
@@ -3480,13 +3485,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"host_pace_rps":            s.m.HostPace(),              // 每主机礼貌限速(req/s);0=关闭,所有目标主机共享
-		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
+		"web_search_proxy":         maskedSecret(proxy),             // 独立出口代理(http/https/socks5)，掩码回显防泄密，空=直连
+		"global_proxy":             maskedSecret(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，掩码回显防泄密，空=直连
+		"host_pace_rps":            s.m.HostPace(),                  // 每主机礼貌限速(req/s);0=关闭,所有目标主机共享
+		"python_interpreter":       strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
+		"workers":                  s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled": concOn,                          // 任务并发上限开关(默认关)
+		"task_concurrency_limit":   concLimit,                       // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -3506,6 +3511,13 @@ func (s *Server) settingsPayload() map[string]any {
 }
 
 // notifyPublicBaseURL 读推送回链用的外部地址。
+func maskedSecret(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	return "__masked__"
+}
+
 func notifyPublicBaseURL(pg *db.DB) string {
 	v, _, _ := pg.GetSetting(settingNotifyPublicBaseURL)
 	return v
@@ -3702,7 +3714,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
-	if req.GlobalProxy != nil {
+	if req.GlobalProxy != nil && strings.TrimSpace(*req.GlobalProxy) != "__masked__" {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
 			writeErr(w, 400, err.Error())
@@ -3730,7 +3742,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.WebSearchBackend != nil {
 			backend = *req.WebSearchBackend
 		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+		wsProxy := req.WebSearchProxy
+		if wsProxy != nil && strings.TrimSpace(*wsProxy) == "__masked__" {
+			wsProxy = nil
+		}
+		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, wsProxy); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3768,13 +3784,14 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
-	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
-	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
+	if proxy == "__masked__" {
+		proxy = storedProxy
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {

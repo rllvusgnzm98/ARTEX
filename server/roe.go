@@ -103,7 +103,7 @@ func resolveTaskScopeRules(pg *db.DB, rows []db.TaskScope, mode string) ([]guard
 		if r.Kind != "collection" || r.CollectionID == nil || *r.CollectionID <= 0 {
 			continue
 		}
-		if strict && !isTrustedStrictScopeSource(r.Source) {
+		if strict && !(db.IsAuthorizedTaskScopeRow(r) || isTrustedStrictScopeSource(r.Source)) {
 			continue
 		}
 		if _, dup := seenCol[*r.CollectionID]; dup {

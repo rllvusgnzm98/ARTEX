@@ -85,7 +85,8 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 // compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re   *regexp.Regexp
+	argv []string
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -182,12 +183,22 @@ func (i *Interceptor) loadLocked() error {
 			continue
 		}
 		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
+		switch r.MatchType {
+		case "regex":
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+				continue
 			}
 			cr.re = re
+		case "argv":
+			tokens, err := ParseArgvPattern(r.Pattern)
+			if err != nil {
+				continue
+			}
+			if r.Action == "allow" && CheckArgvAllow(tokens) != nil {
+				continue
+			}
+			cr.argv = tokens
 		}
 		out = append(out, cr)
 	}
@@ -541,6 +552,18 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	if r.MatchType == "argv" {
+		if r.Action == "allow" {
+			if CheckArgvAllow(r.argv) != nil {
+				return false
+			}
+			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input)
+		}
+		if r.Action == "deny" || r.Action == "ask" {
+			return r.MatchTarget == "tool_input" && argvCompoundMatches(r.argv, toolName, input)
+		}
+		return false
+	}
 	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
@@ -550,6 +573,17 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 	default:
 		return false
 	}
+	if textRuleMatches(r, subject) {
+		return true
+	}
+	if r.MatchTarget != "tool_input" || (r.Action != "deny" && r.Action != "ask") {
+		return false
+	}
+	decoded, ok := bashDecodedInput(toolName, input)
+	return ok && textRuleMatches(r, decoded)
+}
+
+func textRuleMatches(r compiledRule, subject string) bool {
 	if r.MatchType == "regex" {
 		return r.re != nil && r.re.MatchString(subject)
 	}

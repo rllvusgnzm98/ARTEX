@@ -1054,6 +1054,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
 const TASK_RULE_KIND_OPTIONS: { value: AssetInterceptKind; label: string; placeholder: string }[] = [
   { value: "exact_domain", label: "域名(全等)", placeholder: "example.gov.cn" },
+  { value: "domain_suffix", label: "域名(后缀)", placeholder: "example.gov.cn" },
   { value: "exact_ip", label: "IP(全等)", placeholder: "203.0.113.10" },
   { value: "exact_url", label: "URL(全等)", placeholder: "https://example.com/login" },
   { value: "fuzzy_domain", label: "域名(模糊)", placeholder: ".gov.cn" },

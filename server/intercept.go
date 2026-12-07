@@ -501,9 +501,9 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 		return fmt.Errorf("match_target 必须是 tool_name 或 tool_input")
 	}
 	switch req.MatchType {
-	case "string", "regex":
+	case "string", "regex", "argv":
 	default:
-		return fmt.Errorf("match_type 必须是 string 或 regex")
+		return fmt.Errorf("match_type 必须是 string、regex 或 argv")
 	}
 	if req.Pattern == "" {
 		return fmt.Errorf("pattern 不能为空")
@@ -516,6 +516,20 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 	if req.MatchType == "regex" {
 		if _, err := regexp.Compile(req.Pattern); err != nil {
 			return fmt.Errorf("pattern 不是有效正则：%w", err)
+		}
+	}
+	if req.MatchType == "argv" {
+		if req.MatchTarget != "tool_input" {
+			return fmt.Errorf("argv 规则的 match_target 必须是 tool_input")
+		}
+		tokens, err := intercept.ParseArgvPattern(req.Pattern)
+		if err != nil {
+			return fmt.Errorf("argv pattern 无效：%w", err)
+		}
+		if req.Action == "allow" {
+			if err := intercept.CheckArgvAllow(tokens); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

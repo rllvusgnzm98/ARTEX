@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 )
 
 func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	var mu sync.Mutex
 	var stream http.ResponseWriter
 	var flusher http.Flusher
@@ -103,5 +105,39 @@ func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
 	got, err := c.Call(ctx, "echo", map[string]any{"value": "x"})
 	if err != nil || got != "ok" {
 		t.Fatalf("Call() = %q, %v", got, err)
+	}
+}
+
+func TestMCPSSRFGuardAndBodyCap(t *testing.T) {
+	// Loopback is blocked by default unless ARTEX_MCP_ALLOW_LOCAL=1; cloud metadata stays blocked even with allowLocal=true.
+	for _, ipStr := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "100.100.100.200", "168.63.129.16", "fd00:ec2::254", "64:ff9b::169.254.169.254"} {
+		ip := net.ParseIP(ipStr)
+		if dialAllowed(ip, false) {
+			t.Fatalf("expected %s to be blocked by default", ipStr)
+		}
+	}
+	for _, meta := range []string{"169.254.169.254", "100.100.100.200", "168.63.129.16", "fd00:ec2::254"} {
+		if dialAllowed(net.ParseIP(meta), true) {
+			t.Fatalf("metadata IP %s must stay blocked even when ARTEX_MCP_ALLOW_LOCAL=1", meta)
+		}
+	}
+	if !dialAllowed(net.ParseIP("127.0.0.1"), true) {
+		t.Fatal("loopback must be allowed when ARTEX_MCP_ALLOW_LOCAL=1")
+	}
+
+	// End-to-end dial refusal on loopback without ARTEX_MCP_ALLOW_LOCAL.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	t.Setenv(AllowLocalTargetsEnv, "")
+	if _, err := New(context.Background(), "s", srv.URL, nil, false); err == nil || !strings.Contains(err.Error(), "refusing to dial") {
+		t.Fatalf("expected SSRF dial refusal, got %v", err)
+	}
+
+	// Oversized JSON response (>8 MiB) must be rejected by decodeRPC.
+	big := `{"jsonrpc":"2.0","id":1,"result":{"pad":"` + strings.Repeat("a", mcpMaxRPCBytes+64) + `"}}`
+	if _, err := decodeRPC(strings.NewReader(big)); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized RPC body error, got %v", err)
 	}
 }

@@ -833,6 +833,10 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, msg
 	}
+	if stop := agent.LastStopReason(ctx); agent.IsRefusalStop(stop) {
+		log.Printf("[work %s] 供应商安全策略拒答本轮请求 (stop_reason=%s)，不注入空转续跑指令", h.label, stop)
+		return prevent, blocking, msg
+	}
 	n := h.nudges.Add(1)
 	if n > int64(h.limit) {
 		log.Printf("[work %s] 空转回合(仅思考、无正文无工具)已达续跑上限 %d，放行收场", h.label, h.limit)
@@ -1831,6 +1835,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 
 func workerTerminationOutcome(reason harness.TerminalReason, runErr error, wrote agent.WriteCounts, cause error) (string, string) {
 	switch {
+	case errors.Is(runErr, agent.ErrPollLoopDetected) || errors.Is(cause, agent.ErrPollLoopDetected):
+		return "policy_blocked", "poll_loop_detected"
 	case errors.Is(runErr, context.Canceled) || cause != nil && !errors.Is(cause, context.DeadlineExceeded):
 		return "cancelled", "context_cancelled"
 	case wrote.Failures > 0:

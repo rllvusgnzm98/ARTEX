@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,12 +27,13 @@ type TaskScope struct {
 	CollectionID *int64 `json:"collection_id,omitempty"`
 	// CollectionName is resolved for kind=collection so callers can label a scope
 	// row without a second lookup. Empty when the row is not a collection reference.
-	CollectionName string `json:"collection_name,omitempty"`
-	Domain         string `json:"domain,omitempty"`
-	Net            string `json:"net,omitempty"`
-	Value          string `json:"value,omitempty"`
-	Source         string `json:"source"`
-	Reason         string `json:"reason,omitempty"`
+	CollectionName     string `json:"collection_name,omitempty"`
+	Domain             string `json:"domain,omitempty"`
+	Net                string `json:"net,omitempty"`
+	Value              string `json:"value,omitempty"`
+	Source             string `json:"source"`
+	ApprovedByOperator bool   `json:"approved_by_operator"`
+	Reason             string `json:"reason,omitempty"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port
@@ -86,23 +88,30 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
+	approved := ts.ApprovedByOperator || isTrustedTaskScopeSource(src)
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, collection_id, domain, net, value, source, reason)
-VALUES ($1,$2,$3,$4,$5,$6::cidr,$7,$8,NULLIF($9,''))
+INSERT INTO task_scope(task_id, kind, company_id, collection_id, domain, net, value, source, approved_by_operator, reason)
+VALUES ($1,$2,$3,$4,$5,$6::cidr,$7,$8,$9,NULLIF($10,''))
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(collection_id,0), COALESCE(value,''))
 DO UPDATE SET
-    source = EXCLUDED.source,
+    source = CASE
+        WHEN EXCLUDED.source = 'manual' THEN 'manual'
+        WHEN EXCLUDED.source = 'seed' AND task_scope.source NOT IN ('manual', 'seed') THEN 'seed'
+        ELSE task_scope.source
+    END,
+    approved_by_operator = task_scope.approved_by_operator OR EXCLUDED.approved_by_operator,
     reason = COALESCE(NULLIF(EXCLUDED.reason,''), task_scope.reason)
 WHERE (EXCLUDED.source = 'manual' AND task_scope.source <> 'manual')
-   OR (EXCLUDED.source = 'seed' AND task_scope.source NOT IN ('manual', 'seed'))`
+   OR (EXCLUDED.source = 'seed' AND task_scope.source NOT IN ('manual', 'seed'))
+   OR (EXCLUDED.approved_by_operator AND NOT task_scope.approved_by_operator)`
 	var (
 		result sql.Result
 		err    error
 	)
 	if s.tx != nil {
-		result, err = s.tx.ExecContext(s.ctx, query, ts.TaskID, ts.Kind, companyVal, collectionVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.tx.ExecContext(s.ctx, query, ts.TaskID, ts.Kind, companyVal, collectionVal, domainVal, netVal, valueVal, src, approved, ts.Reason)
 	} else {
-		result, err = s.db.ExecContext(s.ctx, query, ts.TaskID, ts.Kind, companyVal, collectionVal, domainVal, netVal, valueVal, src, ts.Reason)
+		result, err = s.db.ExecContext(s.ctx, query, ts.TaskID, ts.Kind, companyVal, collectionVal, domainVal, netVal, valueVal, src, approved, ts.Reason)
 	}
 	if err != nil {
 		return false, err
@@ -177,6 +186,10 @@ func isTrustedTaskScopeSource(src string) bool {
 	default:
 		return false
 	}
+}
+
+func IsAuthorizedTaskScopeRow(r TaskScope) bool {
+	return r.ApprovedByOperator || isTrustedTaskScopeSource(r.Source)
 }
 
 func normalizeScopeDomain(d string) string {
@@ -321,8 +334,12 @@ func evaluateAutoScope(existing []TaskScope, cand TaskScope) (autoScopeDecision,
 					return autoScopeSkip, "", ""
 				}
 			}
+		case "company", "collection", "icp", "keyword":
+			if IsAuthorizedTaskScopeRow(r) {
+				hasTrustedInclusions = true
+			}
 		case "root_domain":
-			if !isTrustedTaskScopeSource(r.Source) {
+			if !IsAuthorizedTaskScopeRow(r) {
 				continue
 			}
 			rd := normalizeScopeDomain(r.Domain)
@@ -334,7 +351,7 @@ func evaluateAutoScope(existing []TaskScope, cand TaskScope) (autoScopeDecision,
 				matchedTrusted = true
 			}
 		case "subdomain":
-			if !isTrustedTaskScopeSource(r.Source) {
+			if !IsAuthorizedTaskScopeRow(r) {
 				continue
 			}
 			rd := normalizeScopeDomain(r.Domain)
@@ -347,7 +364,7 @@ func evaluateAutoScope(existing []TaskScope, cand TaskScope) (autoScopeDecision,
 				matchedTrusted = true
 			}
 		case "ip", "cidr":
-			if !isTrustedTaskScopeSource(r.Source) {
+			if !IsAuthorizedTaskScopeRow(r) {
 				continue
 			}
 			n := parseScopeCIDR(r.Net)
@@ -411,6 +428,7 @@ func (s *AssetStore) AddAutoScopeCtx(ctx context.Context, taskID int64, assetTyp
 	if err != nil {
 		return err
 	}
+	existing = s.expandAuthorizedDerivedScope(existing)
 	decision, pendingKind, pendingVal := evaluateAutoScope(existing, cand)
 	if decision == autoScopePending {
 		if policy, err := s.db.TaskPolicy(taskID); err == nil && policy.ScopeExpansion == "auto" {
@@ -582,7 +600,8 @@ func (s *AssetStore) listTaskScopeCtx(ctx context.Context, taskID int64) ([]Task
 	query := `
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''),
        COALESCE(ts.collection_id,0), COALESCE(ac.name,''),
-       COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''),
+       ts.source, COALESCE(ts.approved_by_operator, false), COALESCE(ts.reason,'')
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
 LEFT JOIN asset_collections ac ON ac.id=ts.collection_id
@@ -604,7 +623,7 @@ WHERE ts.task_id=$1 ORDER BY ts.id`
 	for rows.Next() {
 		var t TaskScope
 		var cid, colID int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &colID, &t.CollectionName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &colID, &t.CollectionName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.ApprovedByOperator, &t.Reason); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
@@ -617,6 +636,73 @@ WHERE ts.task_id=$1 ORDER BY ts.id`
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (s *AssetStore) CollectionScopeAssets(collectionIDs []int64) ([]CollectionScopeAsset, error) {
+	if s == nil || s.db == nil || len(collectionIDs) == 0 {
+		return nil, nil
+	}
+	return s.db.ListCollectionScopeAssets(collectionIDs)
+}
+
+func (s *AssetStore) expandAuthorizedDerivedScope(existing []TaskScope) []TaskScope {
+	if s == nil || s.tx != nil || len(existing) == 0 {
+		return existing
+	}
+	out := append([]TaskScope(nil), existing...)
+	var colIDs []int64
+	seenCol := map[int64]bool{}
+	cs := s.company
+	if cs == nil && s.db != nil {
+		cs = s.db.Companies()
+	}
+	for _, r := range existing {
+		if !IsAuthorizedTaskScopeRow(r) {
+			continue
+		}
+		if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 && cs != nil {
+			if rules, err := cs.GetScope(*r.CompanyID); err == nil {
+				for _, cr := range rules {
+					switch cr.Kind {
+					case "domain", "root_domain":
+						out = append(out, TaskScope{Kind: "root_domain", Domain: cr.Domain, Source: r.Source, ApprovedByOperator: true})
+					case "subdomain":
+						out = append(out, TaskScope{Kind: "subdomain", Domain: cr.Domain, Source: r.Source, ApprovedByOperator: true})
+					case "ip", "cidr":
+						out = append(out, TaskScope{Kind: cr.Kind, Net: cr.Net, Source: r.Source, ApprovedByOperator: true})
+					}
+				}
+			}
+		}
+		if r.Kind == "collection" && r.CollectionID != nil && *r.CollectionID > 0 && !seenCol[*r.CollectionID] {
+			seenCol[*r.CollectionID] = true
+			colIDs = append(colIDs, *r.CollectionID)
+		}
+	}
+	if len(colIDs) > 0 && s.db != nil {
+		if assets, err := s.db.ListCollectionScopeAssets(colIDs); err == nil {
+			for _, a := range assets {
+				if a.Type == "root_domain" && a.Domain != "" {
+					out = append(out, TaskScope{Kind: "root_domain", Domain: a.Domain, Source: "manual", ApprovedByOperator: true})
+				} else if a.Domain != "" {
+					out = append(out, TaskScope{Kind: "subdomain", Domain: a.Domain, Source: "manual", ApprovedByOperator: true})
+				}
+				if c := ipToHostCIDR(a.IP); c != "" {
+					out = append(out, TaskScope{Kind: "ip", Net: c, Source: "manual", ApprovedByOperator: true})
+				}
+				if a.URL != "" {
+					if u, err := url.Parse(a.URL); err == nil && u.Hostname() != "" {
+						if c := ipToHostCIDR(u.Hostname()); c != "" {
+							out = append(out, TaskScope{Kind: "ip", Net: c, Source: "manual", ApprovedByOperator: true})
+						} else {
+							out = append(out, TaskScope{Kind: "subdomain", Domain: u.Hostname(), Source: "manual", ApprovedByOperator: true})
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // CoverageAsset is one in-scope asset (used for the untested backlog sample).

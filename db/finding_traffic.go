@@ -343,6 +343,7 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	ForceRegister                                        bool
 }
 
 type RecordedFinding struct {
@@ -375,22 +376,24 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, health *PersistenceHealth,
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	if dupID, dupNodeID, matched, err := findDuplicateConfirmedFindingTx(ctx, tx, in); err != nil {
-		return nil, err
-	} else if matched {
-		if in.IntentID > 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, in.ExplorationID, in.IntentID, RelYields, dupNodeID); err != nil {
+	if !in.ForceRegister {
+		if dupID, dupNodeID, matched, err := findDuplicateConfirmedFindingTx(ctx, tx, in); err != nil {
+			return nil, err
+		} else if matched {
+			if in.IntentID > 0 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, in.ExplorationID, in.IntentID, RelYields, dupNodeID); err != nil {
+					return nil, err
+				}
+			}
+			if err := AddFindingTrafficTxCtx(ctx, tx, dupID, prepared); err != nil {
 				return nil, err
 			}
+			tf, err := FindingTrafficTx(tx, dupID)
+			if err != nil {
+				return nil, err
+			}
+			return &RecordedFinding{FindingID: dupID, NodeID: dupNodeID, Traffic: tf}, nil
 		}
-		if err := AddFindingTrafficTxCtx(ctx, tx, dupID, prepared); err != nil {
-			return nil, err
-		}
-		tf, err := FindingTrafficTx(tx, dupID)
-		if err != nil {
-			return nil, err
-		}
-		return &RecordedFinding{FindingID: dupID, NodeID: dupNodeID, Traffic: tf}, nil
 	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
@@ -475,11 +478,12 @@ func sameSortedInt64Set(a, b []int64) bool {
 }
 
 func findDuplicateConfirmedFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput) (int64, int64, bool, error) {
-	if in.TaskID <= 0 || len(in.AssetIDs) == 0 {
+	candFP := FindingFingerprint(in)
+	if in.TaskID <= 0 || (len(in.AssetIDs) == 0 && candFP == "") {
 		return 0, 0, false, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.asset_ids::text,'[]')
+SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.status,'pending'), COALESCE(f.asset_ids::text,'[]')
 FROM findings f
 JOIN exploration_nodes n ON n.id = f.node_id
 WHERE f.task_id = $1 AND n.state = 'confirmed'
@@ -495,12 +499,24 @@ ORDER BY f.id ASC`, in.TaskID)
 
 	for rows.Next() {
 		var fid, nid int64
-		var vc, name, rawAssets string
-		if err := rows.Scan(&fid, &nid, &vc, &name, &rawAssets); err != nil {
+		var vc, name, summary, evidence, status, rawAssets string
+		if err := rows.Scan(&fid, &nid, &vc, &name, &summary, &evidence, &status, &rawAssets); err != nil {
 			return 0, 0, false, err
 		}
+		if IsDismissedFindingStatus(status) {
+			continue
+		}
 		var existingAssets []int64
-		if json.Unmarshal([]byte(rawAssets), &existingAssets) != nil || !sameSortedInt64Set(existingAssets, in.AssetIDs) {
+		_ = json.Unmarshal([]byte(rawAssets), &existingAssets)
+		if candFP != "" {
+			exFP := FindingFingerprint(RecordFindingInput{
+				VulnClass: vc, Name: name, Summary: summary, Evidence: evidence, AssetIDs: existingAssets,
+			})
+			if exFP != "" && exFP == candFP {
+				return fid, nid, true, nil
+			}
+		}
+		if !sameSortedInt64Set(existingAssets, in.AssetIDs) {
 			continue
 		}
 		exCVEs := extractFindingCVEs(vc + " " + name)

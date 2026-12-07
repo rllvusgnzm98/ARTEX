@@ -47,5 +47,12 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	}
 	// Compactor 覆盖 Compaction,但两者并存时 agentcore 每次会告警;明确清掉。
 	opts.Compaction = nil
+	limit := session.Config().ModelContextLimit
+	if limit <= 0 {
+		limit = window
+	}
+	if opts.Provider != nil && limit > 0 {
+		opts.Provider = &noaBudgetProvider{Provider: opts.Provider, window: limit}
+	}
 	return session
 }

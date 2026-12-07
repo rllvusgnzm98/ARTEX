@@ -54,7 +54,7 @@ func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary
 	sysText += def.FindingGuidance
 	block := RenderDeferredBlock(def.GlobalNames, def.Descs)
 	if block == "" {
-		return []string{sysText}, 0
+		return []string{sysText}, 1
 	}
 	system = []string{sysText, block}
 	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)

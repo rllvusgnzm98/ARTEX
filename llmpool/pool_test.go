@@ -397,3 +397,41 @@ func TestStoppedFailoverMarksBackup(t *testing.T) {
 		}
 	}
 }
+
+func TestContentPolicyRefusalFailsOverHealthNeutral(t *testing.T) {
+	for _, code := range []string{"cyber_policy", "content_policy_violation", "invalid_prompt", "content_filter"} {
+		err400 := fmt.Errorf("openai: status 400: {\"error\":{\"code\":%q}}", code)
+		if !shouldFailover(context.Background(), err400) {
+			t.Fatalf("code %s: expected shouldFailover=true", code)
+		}
+	}
+	for _, bad := range []string{"safety_identifier", "safety_settings"} {
+		err400 := fmt.Errorf("openai: status 400: unknown field %s", bad)
+		if shouldFailover(context.Background(), err400) {
+			t.Fatalf("bad param %s: expected shouldFailover=false", bad)
+		}
+	}
+	refusalErr := fmt.Errorf("openai: status 400: cyber_policy refusal")
+	a := &fakeProv{name: "a", errs: []error{refusalErr}}
+	b := okProv("b", "fallback-ok")
+	reg := NewRegistry(nil, nil)
+	reg.Trip(1, "429", false)
+	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+	for range softTripAfter + 2 {
+		got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		if err != nil || got != "fallback-ok" {
+			t.Fatalf("got %q / %v, want fallback-ok / nil", got, err)
+		}
+	}
+	if reg.IsOpen(1) || reg.Get(1).Fails != 1 {
+		t.Fatalf("refusal must be health-neutral: open=%v fails=%d", reg.IsOpen(1), reg.Get(1).Fails)
+	}
+}
+
+func TestEstimateTokensIncludesMaxTokens(t *testing.T) {
+	base := estimateTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}})
+	withBudget := estimateTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}, MaxTokens: 16000})
+	if withBudget < base+15999 {
+		t.Fatalf("estimateTokens with MaxTokens=%d, base=%d", withBudget, base)
+	}
+}

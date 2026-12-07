@@ -1708,6 +1708,7 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 	rules = make([]guard.ScopeRule, 0, len(rows))
 	for _, r := range rows {
 		src := strings.ToLower(strings.TrimSpace(r.Source))
+		allowedRow := db.IsAuthorizedTaskScopeRow(r) || (src == "agent" && includeAgent) || (src == "auto" && includeAuto)
 		switch r.Kind {
 		case "exclude_root_domain":
 			if r.Domain != "" {
@@ -1722,7 +1723,7 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 				rules = append(rules, guard.ScopeRule{Kind: "cidr", Value: r.Net, Exclude: true})
 			}
 		case "company":
-			if src == "auto" && !includeAuto || src == "agent" && !includeAgent {
+			if !allowedRow {
 				continue
 			}
 			if r.CompanyID != nil && *r.CompanyID > 0 {
@@ -1732,8 +1733,15 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 				companyIDs[*r.CompanyID] = true
 				hasInclusion = true
 			}
+		case "collection":
+			if !allowedRow {
+				continue
+			}
+			if r.CollectionID != nil && *r.CollectionID > 0 {
+				hasInclusion = true
+			}
 		case "root_domain":
-			if src == "auto" && !includeAuto || src == "agent" && !includeAgent {
+			if !allowedRow {
 				continue
 			}
 			if r.Domain != "" {
@@ -1741,7 +1749,7 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 				hasInclusion = true
 			}
 		case "subdomain":
-			if src == "auto" && !includeAuto || src == "agent" && !includeAgent {
+			if !allowedRow {
 				continue
 			}
 			if r.Domain != "" {
@@ -1749,7 +1757,7 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 				hasInclusion = true
 			}
 		case "ip", "cidr":
-			if src == "auto" && !includeAuto || src == "agent" && !includeAgent {
+			if !allowedRow {
 				continue
 			}
 			if r.Net != "" {
@@ -1757,7 +1765,7 @@ func scopeRulesFromTaskRows(rows []db.TaskScope, includeAgent, includeAuto bool)
 				hasInclusion = true
 			}
 		case "icp":
-			if src == "auto" && !includeAuto || src == "agent" && !includeAgent {
+			if !allowedRow {
 				continue
 			}
 			if r.Value != "" {
@@ -1778,6 +1786,26 @@ func trustedScopeForTask(as *db.AssetStore, taskID int64) (*guard.ScopeMatcher, 
 		return nil, nil, false
 	}
 	rules, companies, hasInclusion := scopeRulesFromTaskRows(rows, false, false)
+	var colIDs []int64
+	for _, r := range rows {
+		if r.Kind == "collection" && r.CollectionID != nil && *r.CollectionID > 0 && db.IsAuthorizedTaskScopeRow(r) {
+			colIDs = append(colIDs, *r.CollectionID)
+		}
+	}
+	if len(colIDs) > 0 {
+		if assets, err := as.CollectionScopeAssets(colIDs); err == nil {
+			for _, a := range assets {
+				if a.Type == "root_domain" && a.Domain != "" {
+					rules = append(rules, guard.ScopeRule{Kind: "domain", Value: a.Domain})
+				} else if a.Domain != "" {
+					rules = append(rules, guard.ScopeRule{Kind: "exact_domain", Value: a.Domain})
+				}
+				if a.IP != "" {
+					rules = append(rules, guard.ScopeRule{Kind: "ip", Value: a.IP})
+				}
+			}
+		}
+	}
 	if !hasInclusion {
 		return nil, nil, false
 	}
@@ -2124,6 +2152,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
+		"force_register":   map[string]any{"type": "boolean", "description": "可选：若确认为独立根因/不同参数漏洞但命中指纹查重时，传 true 强制单独登记"},
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
 	}, "vulnclass", "name", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2133,6 +2162,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			ForceRegister                                bool              `json:"force_register"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -2159,7 +2189,26 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if name == "" {
 			name = deriveFindingName(a.VulnClass, a.Summary)
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), ForceRegister: a.ForceRegister}
+		if !a.ForceRegister {
+			if dup, ok := t.fingerprintDuplicate(input); ok && (dup.CrossTask || len(refs) == 0) {
+				if !dup.CrossTask && input.IntentID > 0 {
+					_ = t.ts.LinkCtx(ctx, input.IntentID, db.RelYields, dup.NodeID)
+				}
+				res := map[string]any{
+					"duplicate_of_finding_id":      dup.FindingID,
+					"duplicate_of_finding_node_id": dup.NodeID,
+					"dedup_source":                 "fingerprint",
+					"fingerprint":                  dup.Fingerprint,
+					"cross_task":                   dup.CrossTask,
+					"evidence_status":              "duplicate_not_registered",
+					"note": fmt.Sprintf("确定性指纹 (%s) 已命中已登记漏洞 finding_id=%d (探索节点 node_id=%d)，未重复创建漏洞。若需补充新流量证据可调 bind_finding_traffic(finding_id=%d)；若确认为不同根因/不同参数漏洞，请传 force_register=true 重新调用 report_finding。",
+						dup.Fingerprint, dup.FindingID, dup.NodeID, dup.FindingID),
+				}
+				raw, _ := json.Marshal(res)
+				return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
+			}
+		}
 		if !t.beginEvidenceWrite(ctx) {
 			return actool.Errorf("evidence write interrupted"), nil
 		}

@@ -44,6 +44,11 @@ trap forward INT TERM
 
 delay=1
 while :; do
+	if [ "$stopping" -eq 1 ]; then
+		echo "[artex] 已停止"
+		exit 0
+	fi
+
 	"$BIN" "$@" &
 	child=$!
 
@@ -74,7 +79,10 @@ while :; do
 			;;
 		*)
 			echo "[artex] 异常退出 (code=$code)，${delay}s 后重启" >&2
-			sleep "$delay"
+			sleep "$delay" &
+			child=$!
+			wait "$child"
+			child=0
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY
 			;;

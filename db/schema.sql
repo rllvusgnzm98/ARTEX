@@ -547,6 +547,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
+    paused_at      TIMESTAMPTZ,
     archived_at    TIMESTAMPTZ,
     deleted_at     TIMESTAMPTZ,
     completed_at   TIMESTAMPTZ,
@@ -579,6 +580,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_no_harm_others BOOLEAN NOT 
 -- exploration that already owns goals/history.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queue_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
 -- 可选的任务名称;补旧库。空串=未命名,前端展示时回退到描述。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
@@ -819,6 +821,7 @@ CREATE TABLE IF NOT EXISTS task_scope (
     net           CIDR,          -- ip / cidr
     value         TEXT,          -- icp / keyword
     source        TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','seed','manual')),
+    approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE,
     reason        TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -831,6 +834,8 @@ ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_source_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_source_check
     CHECK (source IN ('auto','agent','seed','manual'));
+ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE task_scope SET approved_by_operator = TRUE WHERE source IN ('manual','seed') AND NOT approved_by_operator;
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等），纳入 collection_id。
 DROP INDEX IF EXISTS uq_task_scope;
 DROP INDEX IF EXISTS uq_task_scope_v2;
@@ -1118,7 +1123,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     enabled         BOOLEAN NOT NULL DEFAULT true,
     priority        INTEGER NOT NULL DEFAULT 0,
     match_target    TEXT NOT NULL CHECK (match_target IN ('tool_name', 'tool_input')),
-    match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex')),
+    match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex', 'argv')),
     pattern         TEXT NOT NULL,
     action          TEXT NOT NULL CHECK (action IN ('allow', 'deny', 'ask')),
     message         TEXT NOT NULL DEFAULT '',
@@ -1324,7 +1329,7 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1352,7 +1357,7 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     enabled     BOOLEAN NOT NULL DEFAULT true,
     action      TEXT NOT NULL DEFAULT 'block' CHECK (action IN ('block','allow')),
     kind        TEXT NOT NULL CHECK (kind IN (
-                    'exact_domain', 'exact_ip', 'exact_url',
+                    'exact_domain', 'exact_ip', 'exact_url', 'domain_suffix',
                     'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url',
                     'cidr')),
     pattern     TEXT NOT NULL,
@@ -1366,6 +1371,15 @@ ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL D
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+ALTER TABLE intercept_rules DROP CONSTRAINT IF EXISTS intercept_rules_match_type_check;
+ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_match_type_check
+    CHECK (match_type IN ('string', 'regex', 'argv'));
+ALTER TABLE asset_intercept_rules DROP CONSTRAINT IF EXISTS asset_intercept_rules_kind_check;
+ALTER TABLE asset_intercept_rules ADD CONSTRAINT asset_intercept_rules_kind_check
+    CHECK (kind IN ('exact_domain', 'exact_ip', 'exact_url', 'domain_suffix', 'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url', 'cidr'));
+ALTER TABLE task_intercept_rules DROP CONSTRAINT IF EXISTS task_intercept_rules_kind_check;
+ALTER TABLE task_intercept_rules ADD CONSTRAINT task_intercept_rules_kind_check
+    CHECK (kind IN ('exact_domain', 'exact_ip', 'exact_url', 'domain_suffix', 'fuzzy_domain', 'fuzzy_ip', 'fuzzy_url', 'cidr'));
 
 -- =====================================================================
 -- M. 漏洞 IM 推送

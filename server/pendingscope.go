@@ -61,28 +61,28 @@ func scopeRulesFromRowsForMode(rows []db.TaskScope, mode string) []guard.ScopeRu
 				out = append(out, guard.ScopeRule{Kind: "cidr", Value: r.Net, Exclude: true})
 			}
 		case "root_domain":
-			if strict && !isTrustedStrictScopeSource(r.Source) {
+			if strict && !(db.IsAuthorizedTaskScopeRow(r) || isTrustedStrictScopeSource(r.Source)) {
 				continue
 			}
 			if r.Domain != "" {
 				out = append(out, guard.ScopeRule{Kind: "domain", Value: r.Domain})
 			}
 		case "subdomain":
-			if strict && !isTrustedStrictScopeSource(r.Source) {
+			if strict && !(db.IsAuthorizedTaskScopeRow(r) || isTrustedStrictScopeSource(r.Source)) {
 				continue
 			}
 			if r.Domain != "" {
 				out = append(out, guard.ScopeRule{Kind: "exact_domain", Value: r.Domain})
 			}
 		case "ip", "cidr":
-			if strict && !isTrustedStrictScopeSource(r.Source) {
+			if strict && !(db.IsAuthorizedTaskScopeRow(r) || isTrustedStrictScopeSource(r.Source)) {
 				continue
 			}
 			if r.Net != "" {
 				out = append(out, guard.ScopeRule{Kind: "cidr", Value: r.Net})
 			}
 		case "icp":
-			if strict && !isTrustedStrictScopeSource(r.Source) {
+			if strict && !(db.IsAuthorizedTaskScopeRow(r) || isTrustedStrictScopeSource(r.Source)) {
 				continue
 			}
 			if r.Value != "" {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"strings"
 
@@ -21,7 +22,7 @@ func envBoolFlag(key string, fallback bool) bool {
 
 func isWriteBackTool(name string) bool {
 	switch name {
-	case "record_fact", "insert_assets", "report_finding", "add_finding":
+	case "record_fact", "insert_assets", "report_finding", "add_finding", "ingest_scan_output":
 		return true
 	default:
 		return false
@@ -33,7 +34,7 @@ func isWriteBackTool(name string) bool {
 // (partial progress, never a target/goal failure, and never done).
 func IntentStateAfterRun(reason harness.TerminalReason, runErr error) string {
 	switch {
-	case isRunBudgetError(runErr):
+	case isRunBudgetError(runErr), errors.Is(runErr, ErrPollLoopDetected):
 		return "exhausted"
 	case IsCallTimeout(runErr):
 		return "open" // 墙钟超时 ≠ 目标失败,也不标 blocked;用户取消不走这条
