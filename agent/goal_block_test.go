@@ -386,6 +386,16 @@ func TestRecordFactResolvesScopeLimitBlockersPG(t *testing.T) {
 		if pr, err := proveTool2.Call(t.Context(), proveRawResolve, nil); err != nil || pr.IsError {
 			t.Fatalf("prove_goal should succeed after explicit resolves_fact_ids: err=%v res=%s", err, pr.Flatten())
 		}
+		// Resolved blocker must also be excluded from worker entry seed key facts.
+		seedFacts, err := store2.EntrySeedFacts(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sf := range seedFacts {
+			if sf.ID == blockerID {
+				t.Fatalf("resolved scope_limit blocker #%d should be excluded from EntrySeedFacts", blockerID)
+			}
+		}
 	})
 }
 

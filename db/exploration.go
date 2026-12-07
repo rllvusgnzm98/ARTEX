@@ -864,15 +864,26 @@ WHERE exploration_id=$1 AND kind='fact' AND (
   OR CASE WHEN jsonb_typeof(payload->'evidence_ids')='array'
      THEN jsonb_array_length(payload->'evidence_ids')>0 ELSE false END
 )=$2
-AND NOT EXISTS (
-  SELECT 1 FROM exploration_edges e
-  JOIN exploration_nodes d ON d.id = e.src_id AND d.exploration_id = e.exploration_id
-  WHERE e.exploration_id = exploration_nodes.exploration_id
-    AND e.rel = 'covers'
-    AND e.dst_id = exploration_nodes.id
-    AND d.kind = 'digest'
-    AND d.state = 'active'
-)
+	AND NOT EXISTS (
+	  SELECT 1 FROM exploration_edges e
+	  JOIN exploration_nodes d ON d.id = e.src_id AND d.exploration_id = e.exploration_id
+	  WHERE e.exploration_id = exploration_nodes.exploration_id
+	    AND e.rel = 'covers'
+	    AND e.dst_id = exploration_nodes.id
+	    AND d.kind = 'digest'
+	    AND d.state = 'active'
+	)
+	AND NOT (
+	  lower(COALESCE(payload->>'category','')) = 'scope_limit'
+	  AND EXISTS (
+	    SELECT 1 FROM exploration_nodes r
+	    WHERE r.exploration_id = exploration_nodes.exploration_id
+	      AND r.kind = 'fact'
+	      AND r.state NOT IN ('dismissed', 'origin')
+	      AND jsonb_typeof(r.payload->'resolves_fact_ids') = 'array'
+	      AND r.payload->'resolves_fact_ids' @> to_jsonb(exploration_nodes.id)
+	  )
+	)
 ORDER BY id ASC`, s.expID, key)
 	if err != nil {
 		return nil, err
