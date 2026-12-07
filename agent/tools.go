@@ -1975,7 +1975,7 @@ func (t *ToolSet) validateNegativeProveGoal(ev int64) error {
 			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，当前仍有未完成的 open/running 意图在执行或排队；局部或早期否定结果不能替代后续/依赖视角的核验，请等待在跑与排队意图完成后再判定", ev)
 		}
 		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
-			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除，若该阻塞仍未解除请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID)
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除。若该阻塞现已解除，请用 record_fact(..., resolves_fact_ids=[%d]) 登记新的 observed 事实解除阻塞；若仍未解除，请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID, facts[0].ID)
 		}
 	}
 	if t.as != nil && t.taskID > 0 {
@@ -2341,6 +2341,7 @@ type factItem struct {
 	ArtifactPaths         []string          `json:"artifact_paths"`
 	SubjectProvenance     string            `json:"subject_provenance"`
 	InvalidatesFindingIDs []json.RawMessage `json:"invalidates_finding_ids"`
+	ResolvesFactIDs       []json.RawMessage `json:"resolves_fact_ids"`
 	IntentID              json.RawMessage   `json:"intent_id"`
 	AssetIDs              []json.RawMessage `json:"asset_ids"`
 }
@@ -2374,6 +2375,31 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			return 0, fmt.Errorf("invalidates_finding_ids 中的 #%d 不是本任务的 finding 节点", fid)
 		}
 	}
+	resolveIDs := uniqueIDs(pidList(it.ResolvesFactIDs))
+	if len(resolveIDs) > 0 {
+		if it.Category == "scope_limit" || it.Category == "cleanup_status" {
+			return 0, fmt.Errorf("resolves_fact_ids 不能在 category=%q 时使用", it.Category)
+		}
+		if !strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") {
+			return 0, fmt.Errorf("resolves_fact_ids 仅在 confidence=\"observed\" 时可用")
+		}
+		for _, fid := range resolveIDs {
+			fn, err := t.ts.GetNodeCtx(ctx, fid)
+			if err != nil {
+				t.countWrites(WriteCounts{Failures: 1})
+				return 0, fmt.Errorf("lookup fact %d to resolve: %w", fid, err)
+			}
+			if fn == nil || fn.Kind != db.KindFact {
+				return 0, fmt.Errorf("resolves_fact_ids 中的 #%d 不是本任务的 fact 节点", fid)
+			}
+			var p struct {
+				Category string `json:"category"`
+			}
+			if json.Unmarshal(fn.Payload, &p) != nil || !strings.EqualFold(strings.TrimSpace(p.Category), "scope_limit") {
+				return 0, fmt.Errorf("resolves_fact_ids 中的 #%d 不是 scope_limit 阻塞事实", fid)
+			}
+		}
+	}
 	payload := map[string]any{"summary": it.Summary}
 	if it.Category != "" {
 		payload["category"] = it.Category
@@ -2405,6 +2431,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	}
 	if len(invalIDs) > 0 {
 		payload["invalidates_finding_ids"] = invalIDs
+	}
+	if len(resolveIDs) > 0 {
+		payload["resolves_fact_ids"] = resolveIDs
 	}
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
@@ -2445,6 +2474,22 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			log.Printf("[record_fact] link invalidated finding #%d -> fact #%d failed: %v", fid, id, err)
 		}
 	}
+	resolvedSet := map[int64]bool{}
+	for _, fid := range resolveIDs {
+		resolvedSet[fid] = true
+		if err := t.ts.SetNodeStateCtx(ctx, fid, "dismissed"); err != nil {
+			log.Printf("[record_fact] resolve scope_limit fact #%d state update failed: %v", fid, err)
+		}
+		if err := t.ts.LinkCtx(ctx, fid, db.RelDerivedFrom, id); err != nil {
+			log.Printf("[record_fact] link resolved scope_limit fact #%d -> fact #%d failed: %v", fid, id, err)
+		}
+	}
+	// Auto-resolve earlier asset-anchored scope_limit facts whose anchored assets
+	// are completely covered by this newer observed non-blocker fact.
+	if strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") &&
+		it.Category != "scope_limit" && it.Category != "cleanup_status" && len(factAssets) > 0 {
+		t.autoResolveCoveredScopeLimits(ctx, id, factAssets, resolvedSet)
+	}
 	t.countWrites(WriteCounts{Facts: 1})
 	if it.Category == "evidence" && strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") && strings.TrimSpace(it.Evidence) != "" {
 		if added, total := ExtendWorkerProgressFromContext(ctx, 5*time.Minute); added > 0 {
@@ -2482,6 +2527,56 @@ func cleanArtifactPaths(in []string) []string {
 	return out
 }
 
+func (t *ToolSet) autoResolveCoveredScopeLimits(ctx context.Context, newFactID int64, factAssets []int64, alreadyResolved map[int64]bool) {
+	if t.ts == nil || len(factAssets) == 0 {
+		return
+	}
+	activeLimits, err := t.ts.ActiveFactsByCategory("scope_limit")
+	if err != nil || len(activeLimits) == 0 {
+		return
+	}
+	covered := make(map[int64]bool, len(factAssets))
+	for _, aid := range factAssets {
+		covered[aid] = true
+	}
+	limitIDs := make([]int64, 0, len(activeLimits))
+	for _, lf := range activeLimits {
+		if lf == nil || lf.ID == newFactID || alreadyResolved[lf.ID] {
+			continue
+		}
+		limitIDs = append(limitIDs, lf.ID)
+	}
+	if len(limitIDs) == 0 {
+		return
+	}
+	assetMap, err := t.ts.NodeAssets(limitIDs)
+	if err != nil {
+		return
+	}
+	for _, lid := range limitIDs {
+		laids := assetMap[lid]
+		if len(laids) == 0 {
+			continue
+		}
+		allCovered := true
+		for _, aid := range laids {
+			if !covered[aid] {
+				allCovered = false
+				break
+			}
+		}
+		if !allCovered {
+			continue
+		}
+		if err := t.ts.SetNodeStateCtx(ctx, lid, "dismissed"); err != nil {
+			log.Printf("[record_fact] auto-resolve scope_limit fact #%d state update failed: %v", lid, err)
+		}
+		if err := t.ts.LinkCtx(ctx, lid, db.RelDerivedFrom, newFactID); err != nil {
+			log.Printf("[record_fact] link auto-resolved scope_limit fact #%d -> fact #%d failed: %v", lid, newFactID, err)
+		}
+	}
+}
+
 func isClientEvidenceInputError(err error) bool {
 	if err == nil {
 		return false
@@ -2492,7 +2587,8 @@ func isClientEvidenceInputError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "intent_id 必须是本任务的意图") ||
 		strings.Contains(msg, "漏洞所属任务与探索记录不匹配") ||
-		strings.Contains(msg, "invalidates_finding_ids")
+		strings.Contains(msg, "invalidates_finding_ids") ||
+		strings.Contains(msg, "resolves_fact_ids")
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
@@ -2508,6 +2604,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
 		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
 		"invalidates_finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 category=negative_result 时可用）：被本否定事实推翻/证伪的本任务 finding 节点 id 列表；系统会将对应 finding 状态置为 dismissed 并关联否定证据。"},
+		"resolves_fact_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 confidence=observed 且非 scope_limit/cleanup_status 时可用）：被本条新观测解除的旧 scope_limit 阻塞事实节点 id 列表；系统会将对应阻塞事实置为 dismissed 并关联本事实。"},
 	}
 	props := make(map[string]any, len(itemProps)+1)
 	for key, value := range itemProps {
