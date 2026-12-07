@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 )
@@ -152,5 +153,58 @@ func TestRecordFindingDistinctRouteKeysNotDeduplicated(t *testing.T) {
 	}
 	if dup.FindingID != second.FindingID {
 		t.Fatalf("same route_key should deduplicate to %d, got %d", second.FindingID, dup.FindingID)
+	}
+}
+
+func TestInsertArchiveRowsLegacyFindingsDefaultsRouteColumns(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	var taskID int64
+	var expID int64
+	if err := tx.QueryRow(`INSERT INTO explorations(goal) VALUES ('legacy restore') RETURNING id`).Scan(&expID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(`INSERT INTO tasks(description, goal, exploration_id) VALUES ('legacy', 'legacy', $1) RETURNING id`, expID).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := json.Marshal([]map[string]any{{
+		"id":                      999001,
+		"task_id":                 taskID,
+		"vulnclass":               "IDOR",
+		"name":                    "Legacy finding",
+		"severity":                "high",
+		"summary":                 "restored from pre-route archive",
+		"evidence":                "poc",
+		"worker":                  "w1",
+		"asset_ids":               []int64{},
+		"status":                  "pending",
+		"report":                  "",
+		"created_at":              "2026-01-01T00:00:00Z",
+		"evidence_version":        0,
+		"report_evidence_version": 0,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertArchiveRows(tx, "findings", raw); err != nil {
+		t.Fatalf("insertArchiveRows legacy findings failed: %v", err)
+	}
+	var rk, rl string
+	if err := tx.QueryRow(`SELECT route_key, route_layer FROM findings WHERE id=999001`).Scan(&rk, &rl); err != nil {
+		t.Fatal(err)
+	}
+	if rk != "" || rl != "" {
+		t.Fatalf("legacy restored route = (%q, %q), want empty strings", rk, rl)
 	}
 }

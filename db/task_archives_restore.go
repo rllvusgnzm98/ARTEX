@@ -380,19 +380,31 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with v3 archives predating side memory.
-	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
+	// defaults. Preserve compatibility with v3 archives predating side memory
+	// and finding route columns.
+	if (table == "side_question_sessions" || table == "side_question_requests" || table == "findings") && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
 			return err
 		}
-		field := "memory"
-		if table == "side_question_requests" {
-			field = "context_info"
-		}
-		for _, row := range rows {
-			if len(row[field]) == 0 || string(row[field]) == "null" {
-				row[field] = json.RawMessage(`{}`)
+		if table == "findings" {
+			for _, row := range rows {
+				if len(row["route_key"]) == 0 || string(row["route_key"]) == "null" {
+					row["route_key"] = json.RawMessage(`""`)
+				}
+				if len(row["route_layer"]) == 0 || string(row["route_layer"]) == "null" {
+					row["route_layer"] = json.RawMessage(`""`)
+				}
+			}
+		} else {
+			field := "memory"
+			if table == "side_question_requests" {
+				field = "context_info"
+			}
+			for _, row := range rows {
+				if len(row[field]) == 0 || string(row[field]) == "null" {
+					row[field] = json.RawMessage(`{}`)
+				}
 			}
 		}
 		var err error
