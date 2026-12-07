@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -334,6 +335,9 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	var hits []AssetInterceptHit
 	for _, a := range assets {
 		domains, ips, urls := a.interceptCandidates()
+		if a.Type == "app" && len(domains) == 0 && len(ips) == 0 && len(urls) == 0 && taskID > 0 && slices.Contains(a.TaskIDs, taskID) {
+			continue
+		}
 		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}

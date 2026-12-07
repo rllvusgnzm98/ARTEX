@@ -379,4 +379,30 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	if len(otherFindings) != 1 {
 		t.Fatalf("otherTask findings count = %d, want 1 (must not be suppressed by cross-task logical name)", len(otherFindings))
 	}
+
+	// Task allowlists must not block task-scoped logical app assets paired with an allowlisted service,
+	// while still blocking non-allowlisted network assets.
+	if _, err := as.CreateTaskInterceptRule(task.ID, "allow", "domain_suffix", "route.test", "allow route.test", true); err != nil {
+		t.Fatalf("CreateTaskInterceptRule: %v", err)
+	}
+	if _, err := plannerTS.addOneIntentCtx(context.Background(), intentItem{
+		Summary:    "Audit allowlisted service with logical asset label",
+		AssetIDs:   []json.RawMessage{mustJSON(outerService)},
+		AssetNames: []string{ledgerName},
+		ChainTags:  []string{"audit"},
+		RouteKey:   "allowlist-check",
+		RouteLayer: "access_channel",
+	}); err != nil {
+		t.Fatalf("allowlisted task rejected logical app asset: %v", err)
+	}
+	disallowedAsset := mkAsset(t, d, "blocked-"+suffix+".otherdomain.invalid")
+	if _, err := plannerTS.addOneIntentCtx(context.Background(), intentItem{
+		Summary:    "Attempt disallowed host with logical asset label",
+		AssetIDs:   []json.RawMessage{mustJSON(disallowedAsset)},
+		AssetNames: []string{ledgerName},
+		ChainTags:  []string{"audit"},
+		RouteKey:   "allowlist-block-check",
+	}); err == nil {
+		t.Fatalf("allowlisted task should still reject disallowed network asset")
+	}
 }
