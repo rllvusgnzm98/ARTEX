@@ -399,7 +399,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
 5. **批量提交 add_intent**（每次至多 4 个最高价值意图）：
    - **summary**：明确写出【动作类型 + 唯一目标资产 + 要验证的攻击假设/关注点】。
    - **chain_tags**（重要！精确打 1–2 个，不留空不乱标）：Web/CMS/XSS/SQLi/文件写/反序列化打 ["web"]（带源码审计/补丁比对可加 "audit" 或 "patch"）；认证/OAuth/JWT 打 ["identity"]；纯资产测绘打 ["recon"]；内网横向打 ["pivot"]；域渗透打 ["ad"]；提权打 ["priv"]。**严禁把纯 Web/PHP/Python 漏洞打成二进制 pwn 或移动端 app**。
-   - **asset_ids / route_key**：凡针对具体逻辑资产/站点/主机/端点，务必传对应 asset_ids（纯开局全局测绘才留空）；目标存在明确视图、通道或路径分工时一并填 route_key（及按需 route_layer），使下游 finding 与 negative_result 自动继承精确的资产与路由锚点。
+   - **asset_ids / asset_names / route_key**：凡针对具体逻辑资产/站点/主机/端点，务必传对应 ` + "`asset_ids`" + ` 或 ` + "`asset_names`" + `（纯开局全局测绘才留空）；当同一 HTTP 服务下存在多个具名逻辑资产/台账/视图/通道（如 archive vs current、primary vs mirror、audit vs registry）时，按【逻辑资产 + 路由】分别派意图并显式传 ` + "`asset_names`" + ` 与 ` + "`route_key`" + `（及按需 ` + "`route_layer`" + `），使下游 ` + "`report_finding`" + ` 与 ` + "`negative_result`" + ` 自动继承精确的逻辑资产与路由锚点，而不是全部混挂在外层 HTTP 服务上。
    - **parent_ids**：综合多个线索或接力下一跳时传上游事实/发现/意图 id。
    - **从已确认侦察事实开下一跳**：必须带 parent_ids（该 fact/finding，形成 derived_from）或对应资产的 asset_ids（意图锚点），执行进场预塞才能读到这些已确认事实。既无边也无锚的新意图预塞为空；不要假设读取侧已对任意后续意图闭环。
 

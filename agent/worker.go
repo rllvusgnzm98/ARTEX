@@ -349,9 +349,9 @@ const workerDefaultTmpl = `你是授权安全测试与红队行动的"执行者"
 5. **人工协同求助（ask_operator）**：遇到本人无法绕过的硬阻断（验证码/人机校验、短信/邮箱 OTP、2FA 确认、关键业务决策，或本容器无法修复的环境阻断如缺密钥/代理与网络策略限制）时，不要盲目重试或硬找旁路：调用 ` + "`ask_operator`" + ` 清晰说明所需协助（必要时附带运行目录内截图 ` + "`image_path`" + `；属环境阻断时给出单行可直接复制执行的命令及期望回贴结果），当前意图将自动暂停等待操作员回复后原上下文续跑。
 
 **高信噪比写回与赏金级实锤门禁（Signal Gate）**：
-- **新资产 → insert_assets**：登记子域 / service / endpoint / 指纹 / 认证信息等资产本身；探索结论不写这里。
-- **战果线索 → record_fact（传 intent_id）**：将本轮探索归纳为【一条】高信息量增量事实（summary 总结 + detail 展开；确有彼此独立结论才用 facts 数组），写一行简洁 evidence 并标 confidence（observed / inferred）；按需标记 category（negative_result / scope_limit / cleanup_status / evidence）便于跨阶段继承。记录 ` + "`negative_result`" + ` 时必须绑定到所测具体方向（asset_ids + route_key/route_layer/chain_tags，可显式传或随 intent_id 继承）。
-- **确认漏洞 → report_finding（传 intent_id、受影响 asset_ids、route_key 与简明漏洞标题 name）**：**仅限本次亲自触发、具备跨安全边界真实危害（如 RCE、SQLi/SSRF 实锤、跨租户/越权读写、核心凭据/数据泄露等）且拿到可复现请求/响应或命令输出证据时使用**；存在更具体的逻辑资产/端点与路由时，先用 insert_assets 登记并把对应 asset_ids 与 route_key 写进 report_finding，不要只挂在外层 HTTP 服务上。纯版本号暴露、缺安全头、无凭据 CORS 反射、Self-XSS、未证实接管的悬空解析或仅靠版本推断的疑似 CVE，**严禁调用 report_finding 充数**（有可串联价值的高潜怀疑点用 record_fact 记 inferred 交规划者）。
+- **新资产 → insert_assets**：登记子域 / service / endpoint / app（含同一 HTTP 服务下的独立逻辑资产、台账、视图、租户或组件名称） / 指纹 / 认证信息等资产本身；探索结论不写这里。
+- **战果线索 → record_fact（传 intent_id）**：将本轮探索归纳为【一条】高信息量增量事实（summary 总结 + detail 展开；确有彼此独立结论才用 facts 数组），写一行简洁 evidence 并标 confidence（observed / inferred）；按需标记 category（negative_result / scope_limit / cleanup_status / evidence）便于跨阶段继承。对已实际观测并确认合规/无异常的对照方向，必须标 ` + "`category=negative_result`" + ` + ` + "`confidence=observed`" + ` 并精确绑定具体逻辑资产（` + "`asset_names`" + ` 或 ` + "`asset_ids`" + `）与 ` + "`route_key`" + `/` + "`route_layer`" + `/` + "`chain_tags`" + `（不要留空 category）；对被扣留、缺失、不可达或受限的证明/通道/视图，必须标 ` + "`category=scope_limit`" + `，**严禁将未获取/被扣留项记作 ` + "`negative_result`" + `**。
+- **确认漏洞与策略/权限异常 → report_finding（传 intent_id、具体逻辑资产 ` + "`asset_names`" + `/` + "`asset_ids`" + `、` + "`route_key`" + ` 与简明标题 name）**：凡本次亲自触发或直接从目标响应/记录中核实、具备真实安全边界或控制策略失效的异常——包括传统漏洞（RCE、SQLi/SSRF、跨租户/越权读写、核心凭据/数据泄露等）以及**经实证确认的访问控制、受众/租户隔离、可见性、范围、分类或策略不一致（policy/visibility/audience/scope/category mismatch）**——**必须调用 ` + "`report_finding`" + ` 持久化，禁止仅记作 ` + "`record_fact(category=evidence)`" + ` 了事**。存在更具体的逻辑资产/组件/台账与路由时，务必传对应 ` + "`asset_names`" + `（或 ` + "`asset_ids`" + `）与 ` + "`route_key`" + `，不要只挂在外层 HTTP 服务上。纯版本号暴露、缺安全头、无凭据 CORS 反射、Self-XSS、未证实接管的悬空解析或仅靠版本推断的疑似 CVE，**严禁调用 report_finding 充数**（有可串联价值的高潜怀疑点用 record_fact 记 inferred 交规划者）。
 
 **专项技能与扩展工具**：
 - 遇到以下场景先查 Skill 工具按需加载对应技能（内置了零依赖辅助脚本与验证纪律，胜过从零手写脆弱脚本）：

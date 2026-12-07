@@ -179,3 +179,163 @@ func TestRecordFactNegativeResultInheritsStructuredDirection(t *testing.T) {
 		t.Fatalf("DirectionNegativeRecheck override = (prior=%d, hasNeg=%v), want (1, false)", prior2, hasNeg2)
 	}
 }
+
+func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
+	d, _ := retentionStore(t)
+	task, err := d.CreateTask("logical asset anchoring", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+	store := d.Exploration(task.ExplorationID)
+	as := d.Assets()
+
+	suffix := strconv.FormatInt(task.ID, 10)
+	ledgerName := "ledger-" + suffix
+	auditName := "audit-" + suffix
+	currentName := "current-" + suffix
+	outerService := mkAsset(t, d, "http-outer-"+suffix+".route.test")
+
+	plannerTS := NewToolSet(store, "planner")
+	plannerTS.as = as
+	plannerTS.taskID = task.ID
+	intentID, err := plannerTS.addOneIntentCtx(context.Background(), intentItem{
+		Summary:    "Audit ledger reconciled view for policy mismatch",
+		AssetNames: []string{ledgerName},
+		ChainTags:  []string{"audit"},
+		RouteKey:   "reconciled",
+		RouteLayer: "access_channel",
+	})
+	if err != nil {
+		t.Fatalf("addOneIntentCtx with asset_names: %v", err)
+	}
+
+	// Worker inherits the logical asset ID from the intent when calling report_finding.
+	workerTS := NewToolSet(store, "worker")
+	workerTS.as = as
+	workerTS.taskID = task.ID
+	reportTool := workerTS.addFinding()
+	rawFinding, _ := json.Marshal(map[string]any{
+		"vulnclass": "PolicyMismatch",
+		"name":      "Ledger reconciled view exposes restricted record",
+		"severity":  "high",
+		"summary":   "reconciled ledger view leaks restricted entry",
+		"evidence":  "GET /ledger/reconciled -> 200 restricted=true",
+		"intent_id": intentID,
+	})
+	res, err := reportTool.Call(context.Background(), rawFinding, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("report_finding inherited logical asset failed: err=%v res=%+v", err, res)
+	}
+
+	// Intent anchored only to outer HTTP service can still be refined on report_finding / record_fact via asset_names.
+	outerIntentID, err := store.AddIntentCtx(context.Background(), map[string]any{
+		"summary":     "Check audit channel and current control",
+		"asset_ids":   []int64{outerService},
+		"chain_tags":  []string{"audit"},
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+	}, 5, []int64{outerService}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawFinding2, _ := json.Marshal(map[string]any{
+		"vulnclass":   "PolicyMismatch",
+		"name":        "Audit receipt mismatch",
+		"severity":    "medium",
+		"summary":     "audit receipt omits required restriction",
+		"evidence":    "GET /audit/receipt -> 200",
+		"intent_id":   outerIntentID,
+		"asset_names": []string{auditName},
+		"route_key":   "audit-receipt",
+	})
+	res2, err := reportTool.Call(context.Background(), rawFinding2, nil)
+	if err != nil || res2.IsError {
+		t.Fatalf("report_finding explicit asset_names failed: err=%v res=%+v", err, res2)
+	}
+
+	negFactID, err := workerTS.recordOneFactCtx(context.Background(), factItem{
+		Summary:    "current entries verified clean",
+		Category:   "negative_result",
+		Confidence: "observed",
+		Evidence:   "GET /current/entries -> 200 control ok",
+		IntentID:   mustJSON(outerIntentID),
+		AssetNames: []string{currentName},
+		RouteKey:   "entries",
+		RouteLayer: "access_channel",
+		ChainTags:  []string{"audit"},
+	}, 0)
+	if err != nil {
+		t.Fatalf("recordOneFactCtx negative_result with asset_names: %v", err)
+	}
+
+	// Re-using the same logical name resolves to the exact same asset ID idempotently.
+	resolvedAgain, err := workerTS.resolveLogicalAssetNamesCtx(context.Background(), []string{ledgerName, " " + ledgerName + " "})
+	if err != nil {
+		t.Fatalf("resolveLogicalAssetNamesCtx: %v", err)
+	}
+	if len(resolvedAgain) != 1 {
+		t.Fatalf("resolvedAgain = %v, want 1 deduplicated ID", resolvedAgain)
+	}
+
+	// Verify persisted findings and negative fact anchor to the logical app assets, not outerService.
+	findings, err := d.ListFindingsForExport(db.FindingFilter{TaskID: suffix}, nil)
+	if err != nil {
+		t.Fatalf("ListFindingsForExport: %v", err)
+	}
+	if len(findings) != 2 {
+		t.Fatalf("findings count = %d, want 2", len(findings))
+	}
+	negAnchors, err := store.NodeAssets([]int64{negFactID})
+	if err != nil {
+		t.Fatalf("NodeAssets: %v", err)
+	}
+	if len(negAnchors[negFactID]) != 1 {
+		t.Fatalf("negFact anchors = %v, want 1 logical asset", negAnchors[negFactID])
+	}
+
+	allLogicalIDs := []int64{findings[0].AssetIDs[0], findings[1].AssetIDs[0], negAnchors[negFactID][0]}
+	assets, err := as.GetByIDs(allLogicalIDs)
+	if err != nil {
+		t.Fatalf("GetByIDs: %v", err)
+	}
+	appNameByID := make(map[int64]string, len(assets))
+	for _, a := range assets {
+		if a.Type != "app" {
+			t.Fatalf("logical asset %d type = %q, want app", a.ID, a.Type)
+		}
+		appNameByID[a.ID] = a.AppName
+	}
+
+	if findings[0].AssetIDs[0] != resolvedAgain[0] || appNameByID[findings[0].AssetIDs[0]] != ledgerName || findings[0].RouteKey != "reconciled" {
+		t.Fatalf("finding[0] = (assets=%v app=%q route=%q), want (%d, %q, reconciled)", findings[0].AssetIDs, appNameByID[findings[0].AssetIDs[0]], findings[0].RouteKey, resolvedAgain[0], ledgerName)
+	}
+	if appNameByID[findings[1].AssetIDs[0]] != auditName || findings[1].RouteKey != "audit-receipt" {
+		t.Fatalf("finding[1] = (assets=%v app=%q route=%q), want (%q, audit-receipt)", findings[1].AssetIDs, appNameByID[findings[1].AssetIDs[0]], findings[1].RouteKey, auditName)
+	}
+	if appNameByID[negAnchors[negFactID][0]] != currentName {
+		t.Fatalf("negFact asset app_name = %q, want %q", appNameByID[negAnchors[negFactID][0]], currentName)
+	}
+
+	// An app asset belonging only to another task must remain unauthorized for this task.
+	otherTask, err := d.CreateTask("other logical task", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(otherTask.ID) }()
+	foreignAppID, err := as.UpsertApp(db.UpsertAppReq{
+		TaskID: otherTask.ID,
+		Name:   "foreign-app-" + strconv.FormatInt(otherTask.ID, 10),
+	})
+	if err != nil {
+		t.Fatalf("UpsertApp foreign: %v", err)
+	}
+	decisions, err := as.CheckAssetsAuthorized(task.ID, []int64{foreignAppID})
+	if err != nil {
+		t.Fatalf("CheckAssetsAuthorized foreign: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].Decision == "authorized" {
+		t.Fatalf("foreign app decision = %+v, want non-authorized", decisions)
+	}
+}

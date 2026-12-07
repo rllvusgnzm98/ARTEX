@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -154,6 +155,10 @@ func (s *AssetStore) CheckAssetsAuthorized(taskID int64, assetIDs []int64) ([]As
 		}
 		if a.CompanyID != nil && companyScope[*a.CompanyID] {
 			out = append(out, AssetScopeDecision{AssetID: id, Decision: "authorized", Kind: "company", Reason: "公司范围授权"})
+			continue
+		}
+		if a.Type == "app" && a.IP == "" && a.Domain == "" && a.URL == "" && slices.Contains(a.TaskIDs, taskID) {
+			out = append(out, AssetScopeDecision{AssetID: id, Decision: "authorized", Kind: "app", Value: a.AppName, Reason: "任务内逻辑资产"})
 			continue
 		}
 		cand := assetScopeCandidate(taskID, a)

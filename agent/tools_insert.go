@@ -200,7 +200,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						}, "port"),
 					},
 					// app
-					"app_name":    str("应用名称（app 类型必填）"),
+					"app_name":    str("应用或逻辑资产名称（app 类型必填；除独立应用外，同一 HTTP 服务下可区分的逻辑系统/台账/视图/租户/组件如 archive/ledger/audit/south 也可按 app 登记，以便 intent/finding/fact 精确锚定）"),
 					"bundle_id":   str("Bundle ID（app 类型可选）"),
 					"category":    str("应用分类（可选）"),
 					"description": str("应用描述（可选）"),

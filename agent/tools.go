@@ -1349,6 +1349,7 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 type intentItem struct {
 	Summary       string            `json:"summary"`
 	AssetIDs      []json.RawMessage `json:"asset_ids"`
+	AssetNames    []string          `json:"asset_names"`
 	ParentIDs     []json.RawMessage `json:"parent_ids"`
 	Priority      int               `json:"priority"`
 	ChainTags     []string          `json:"chain_tags"`
@@ -1356,6 +1357,32 @@ type intentItem struct {
 	RouteKey      string            `json:"route_key"`
 	RouteLayer    string            `json:"route_layer"`
 	NestedIntents json.RawMessage   `json:"intents"`
+}
+
+func (t *ToolSet) resolveLogicalAssetNamesCtx(ctx context.Context, names []string) ([]int64, error) {
+	if len(names) == 0 || t.as == nil {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(names))
+	ids := make([]int64, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		id, err := t.as.UpsertAppCtx(ctx, db.UpsertAppReq{
+			TaskID: t.taskID,
+			Name:   name,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("register logical asset %q: %w", name, err)
+		}
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return uniqueIDs(ids), nil
 }
 
 func normalizeIntentExecutionMode(raw string) (string, error) {
@@ -1451,7 +1478,12 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 	if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
 		return 0, err
 	}
-	anchors := pidList(it.AssetIDs)
+	anchors := uniqueIDs(pidList(it.AssetIDs))
+	if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, it.AssetNames); err != nil {
+		return 0, err
+	} else if len(resolved) > 0 {
+		anchors = uniqueIDs(append(anchors, resolved...))
+	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
@@ -1614,6 +1646,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	itemProps := map[string]any{
 		"summary":        str("一句话描述本条意图（动作类型 + 唯一目标资产 + 要验证的具体假设/关注点）；禁止只写“批量派单”之类空壳标题或让 worker 自行挑选目标。"),
 		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（凡针对已知具体资产必传，0/1/多个；是 graph_overview.task_assets 或 list_assets 返回的资产 id，不是探索节点 id）：只要方向围绕某些具体资产就务必传上——用于覆盖去重、把意图连入资产链路，并让执行结论自动回锚到对应资产。仅当纯开局全局侦察、确实没有具体目标资产时才留空。"},
+		"asset_names":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本方向针对的具体逻辑资产/组件/台账/视图名称（如 [\"archive\"]、[\"ledger\"]、[\"south\"]）。系统会自动按 app 资产幂等登记并解析为 asset_ids 绑定到本意图，供下游 report_finding 与 record_fact 精确继承；当同一 HTTP 服务下存在多个逻辑资产时优先传具体逻辑名称，不要仅挂外层 HTTP 服务。"},
 		"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 		"priority":       intp("优先级 0-10，默认5"),
 		"chain_tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "【强烈建议传】本方向的主要攻击面标签，决定 worker 进场注入哪套反问决策链骨架（" + strings.Join(chainskel.Categories, "/") + "）。**至多 2 个**，合法标签按序注入对应骨架（单类约 4K 封顶），主要攻击面放首位；取值非法或超过 2 个会直接报错。只描述攻击面，不是优先级。"},
@@ -2147,10 +2180,11 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id，并尽量锚定到具体的受影响资产 asset_ids 与路由 route_key（省略时自动从 intent_id 继承）。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
-		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
+	return writeTool("report_finding", "记录确认的安全漏洞或策略/权限/可见性/分类/范围/受众越界不一致（只要在目标响应或记录中直接观察到并持有可验证 evidence，就必须用 report_finding 持久化，不要只记在 record_fact）。任务上下文传当前 intent_id，并尽量锚定到具体受影响逻辑资产（asset_names 或 asset_ids）与路由 route_key（省略时自动从 intent_id 继承）。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+		"vulnclass": str("漏洞或安全不一致类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id":        idp("当前任务的意图 id"),
 		"asset_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id（优先传具体逻辑资产/端点而非仅外层 HTTP 服务；省略时若传了 intent_id 自动继承该意图的 asset_ids）"},
+		"asset_names":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：受影响的具体逻辑资产/组件/台账/视图名称（如 [\"archive\"]、[\"ledger\"]、[\"mirror\"]）；自动幂等登记并锚定到对应逻辑 asset_id，避免仅挂在外层 HTTP 服务上"},
 		"route_key":        str("可选：受影响路径/路由标识（route_key）；省略时若传了 intent_id 自动继承该意图的 route_key"),
 		"route_layer":      str("可选：host_liveness|transport|access_channel；省略时若传了 intent_id 自动继承该意图的 route_layer"),
 		"evidence":         str("证据/PoC 文本"),
@@ -2163,6 +2197,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
+			AssetNames                                   []string          `json:"asset_names"`
 			RouteKey                                     string            `json:"route_key"`
 			RouteLayer                                   string            `json:"route_layer"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
@@ -2205,6 +2240,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		intentID := pid(a.IntentID)
 		assetIDs := uniqueIDs(pidList(a.AssetIDs))
+		if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, a.AssetNames); err != nil {
+			return actool.Errorf(err.Error()), nil
+		} else if len(resolved) > 0 {
+			assetIDs = uniqueIDs(append(assetIDs, resolved...))
+		}
 		if intentID > 0 {
 			if node, err := t.ts.GetNodeCtx(ctx, intentID); err == nil && node != nil && node.Kind == db.KindIntent {
 				var ip struct {
@@ -2337,6 +2377,7 @@ type factItem struct {
 	InvalidatesFindingIDs []json.RawMessage `json:"invalidates_finding_ids"`
 	IntentID              json.RawMessage   `json:"intent_id"`
 	AssetIDs              []json.RawMessage `json:"asset_ids"`
+	AssetNames            []string          `json:"asset_names"`
 	RouteKey              string            `json:"route_key"`
 	RouteLayer            string            `json:"route_layer"`
 	ChainTags             []string          `json:"chain_tags"`
@@ -2457,6 +2498,11 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		payload["chain_tags"] = chainTags
 	}
 	factAssets := uniqueIDs(pidList(it.AssetIDs))
+	if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, it.AssetNames); err != nil {
+		return 0, err
+	} else if len(resolved) > 0 {
+		factAssets = uniqueIDs(append(factAssets, resolved...))
+	}
 	if len(factAssets) == 0 && intent > 0 && t.ts != nil {
 		if declared := uniqueIDs(intentDir.AssetIDs); len(declared) > 0 {
 			factAssets = declared
@@ -2558,10 +2604,11 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"evidence":                str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 		"confidence":              str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 		"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产；省略时若传了 intent_id 自动继承该意图的 asset_ids"},
+		"asset_names":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：相关逻辑资产/组件/台账/视图名称（如 [\"current\"]、[\"audit\"]、[\"registry\"]）；自动幂等登记并解析为 asset_ids 绑定到本事实，记录 category=negative_result 时优先精确绑定逻辑资产名称"},
 		"route_key":               str("可选：本结论对应的路由/路径标识（route_key）；省略时若传了 intent_id 自动继承该意图的 route_key。记录 category=negative_result 时请明确锚定到所测方向"),
 		"route_layer":             str("可选：host_liveness|transport|access_channel；省略时若传了 intent_id 自动继承该意图的 route_layer"),
 		"chain_tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本结论对应的方向标签（chain_tags）；省略时若传了 intent_id 自动继承该意图的 chain_tags"},
-		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：否定结果 / 授权范围限制 / 清理状态 / 关键证据。省略表示 general 普通事实；漏洞 finding 仍用 report_finding 单独记录。"},
+		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：negative_result=对已实际观测到的方向/控制项确认无异常（洁净对照务必标 negative_result 而非留空）；scope_limit=所需证明/通道/视图被扣留、不可达或缺失（不可达/被扣留项严禁标 negative_result）；cleanup_status=清理状态；evidence=支撑证据。确认存在漏洞或策略/权限/可见性/分类不一致时必须用 report_finding 单独登记，不可仅记为 evidence。"},
 		"evidence_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：支撑结论的已有证据记录 ID 或工件引用，保留可恢复的准确标识；不要编造。"},
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
 		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
