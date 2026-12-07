@@ -197,7 +197,8 @@ func TestProveGoalNegativeResultGuardsPG(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Unresolved scope_limit fact (e.g. withheld attestation) -> negative_result must not mark met.
+	// 2. Unresolved scope_limit fact (e.g. withheld attestation) -> negative_result must not mark met,
+	// even after >200 newer facts arrive (no recency cap).
 	scopeLimitID, err := store.AddFactCtx(t.Context(), map[string]any{
 		"summary":    "final attestation withheld/unavailable",
 		"category":   "scope_limit",
@@ -206,8 +207,16 @@ func TestProveGoalNegativeResultGuardsPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for i := 0; i < 205; i++ {
+		if _, err := store.AddFactCtx(t.Context(), map[string]any{
+			"summary":    fmt.Sprintf("newer routine observation %d", i),
+			"confidence": "observed",
+		}, "worker", nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if msg, isErr := callProve(); !isErr || !strings.Contains(msg, "scope_limit") {
-		t.Fatalf("negative_result with active scope_limit must be rejected: isErr=%v msg=%s", isErr, msg)
+		t.Fatalf("negative_result with older active scope_limit must be rejected: isErr=%v msg=%s", isErr, msg)
 	}
 	if err := store.SetNodeStateCtx(t.Context(), scopeLimitID, "dismissed"); err != nil {
 		t.Fatal(err)

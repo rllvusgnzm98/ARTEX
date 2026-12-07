@@ -1974,18 +1974,8 @@ func (t *ToolSet) validateNegativeProveGoal(ev int64) error {
 		if active, err := t.ts.HasActiveIntent(); err == nil && active {
 			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，当前仍有未完成的 open/running 意图在执行或排队；局部或早期否定结果不能替代后续/依赖视角的核验，请等待在跑与排队意图完成后再判定", ev)
 		}
-		if facts, err := t.ts.ListByKind(db.KindFact, 200); err == nil {
-			for _, fn := range facts {
-				if fn == nil || fn.State == "dismissed" || fn.State == db.StateOrigin {
-					continue
-				}
-				var p struct {
-					Category string `json:"category"`
-				}
-				if json.Unmarshal(fn.Payload, &p) == nil && strings.EqualFold(strings.TrimSpace(p.Category), "scope_limit") {
-					return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除，请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, fn.ID)
-				}
-			}
+		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除，若该阻塞仍未解除请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID)
 		}
 	}
 	if t.as != nil && t.taskID > 0 {

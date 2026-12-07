@@ -827,6 +827,20 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// ActiveFactsByCategory returns all non-dismissed, non-origin fact nodes
+// matching payload->>'category' (case-insensitive), without a recency cap.
+func (s *ExplorationStore) ActiveFactsByCategory(category string) ([]*Node, error) {
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 AND state NOT IN ('dismissed', $3)
+  AND lower(COALESCE(payload->>'category','')) = lower($4)
+ORDER BY id DESC`, s.expID, KindFact, StateOrigin, strings.TrimSpace(category))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // EntrySeedFacts reads one fact class without a recency cap. Key facts are read
 // independently so old restrictions and evidence cannot fall out of the seed.
 // Facts already covered by an active digest (digest --covers--> fact) are
