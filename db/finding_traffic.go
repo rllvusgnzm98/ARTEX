@@ -343,6 +343,7 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	RouteKey, RouteLayer                                 string
 	ForceRegister                                        bool
 }
 
@@ -367,13 +368,64 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, health *PersistenceHealth,
 			return nil, errors.New("漏洞所属任务与探索记录不匹配")
 		}
 	}
-	if in.IntentID > 0 {
-		var ok bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent')`, in.IntentID, in.ExplorationID).Scan(&ok); err != nil {
+	in.RouteKey = strings.TrimSpace(in.RouteKey)
+	if strings.TrimSpace(in.RouteLayer) != "" {
+		layer, err := NormalizeRouteLayer(in.RouteLayer)
+		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
+		in.RouteLayer = layer
+	} else {
+		in.RouteLayer = ""
+	}
+	in.AssetIDs = dedupePositiveInt64(in.AssetIDs)
+	if in.IntentID > 0 {
+		var intentPayloadRaw []byte
+		if err := tx.QueryRowContext(ctx, `SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, in.IntentID, in.ExplorationID).Scan(&intentPayloadRaw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
+			}
+			return nil, err
+		}
+		var intentPayload struct {
+			AssetIDs   []int64 `json:"asset_ids"`
+			RouteKey   string  `json:"route_key"`
+			RouteLayer string  `json:"route_layer"`
+		}
+		_ = json.Unmarshal(intentPayloadRaw, &intentPayload)
+		if len(in.AssetIDs) == 0 {
+			if declared := dedupePositiveInt64(intentPayload.AssetIDs); len(declared) > 0 {
+				in.AssetIDs = declared
+			} else {
+				rows, err := tx.QueryContext(ctx, `SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, in.IntentID)
+				if err != nil {
+					return nil, err
+				}
+				var anchored []int64
+				for rows.Next() {
+					var aid int64
+					if err := rows.Scan(&aid); err != nil {
+						rows.Close()
+						return nil, err
+					}
+					anchored = append(anchored, aid)
+				}
+				if err := rows.Close(); err != nil {
+					return nil, err
+				}
+				if err := rows.Err(); err != nil {
+					return nil, err
+				}
+				in.AssetIDs = dedupePositiveInt64(anchored)
+			}
+		}
+		if in.RouteKey == "" {
+			in.RouteKey = strings.TrimSpace(intentPayload.RouteKey)
+		}
+		if in.RouteLayer == "" && strings.TrimSpace(intentPayload.RouteLayer) != "" {
+			if layer, err := NormalizeRouteLayer(intentPayload.RouteLayer); err == nil {
+				in.RouteLayer = layer
+			}
 		}
 	}
 	if !in.ForceRegister {
@@ -395,7 +447,20 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, health *PersistenceHealth,
 			return &RecordedFinding{FindingID: dupID, NodeID: dupNodeID, Traffic: tf}, nil
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	nodePayload := map[string]any{
+		"vulnclass": in.VulnClass,
+		"name":      in.Name,
+		"severity":  in.Severity,
+		"summary":   in.Summary,
+		"evidence":  map[string]any{"by": in.Worker, "poc": in.Evidence},
+	}
+	if in.RouteKey != "" {
+		nodePayload["route_key"] = in.RouteKey
+	}
+	if in.RouteLayer != "" {
+		nodePayload["route_layer"] = in.RouteLayer
+	}
+	payload, _ := json.Marshal(nodePayload)
 	out := &RecordedFinding{}
 	if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -421,8 +486,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRowContext(ctx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,route_key,route_layer)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), in.RouteKey, in.RouteLayer).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -477,13 +542,32 @@ func sameSortedInt64Set(a, b []int64) bool {
 	return slices.Equal(sa, sb)
 }
 
+func dedupePositiveInt64(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func findDuplicateConfirmedFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput) (int64, int64, bool, error) {
 	candFP := FindingFingerprint(in)
 	if in.TaskID <= 0 || (len(in.AssetIDs) == 0 && candFP == "") {
 		return 0, 0, false, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.status,'pending'), COALESCE(f.asset_ids::text,'[]')
+SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.status,'pending'), COALESCE(f.asset_ids::text,'[]'), COALESCE(f.route_key,'')
 FROM findings f
 JOIN exploration_nodes n ON n.id = f.node_id
 WHERE f.task_id = $1 AND n.state = 'confirmed'
@@ -496,11 +580,12 @@ ORDER BY f.id ASC`, in.TaskID)
 	inCVEs := extractFindingCVEs(in.VulnClass + " " + in.Name)
 	inVC := strings.TrimSpace(in.VulnClass)
 	inName := strings.TrimSpace(in.Name)
+	inRouteKey := strings.TrimSpace(in.RouteKey)
 
 	for rows.Next() {
 		var fid, nid int64
-		var vc, name, summary, evidence, status, rawAssets string
-		if err := rows.Scan(&fid, &nid, &vc, &name, &summary, &evidence, &status, &rawAssets); err != nil {
+		var vc, name, summary, evidence, status, rawAssets, exRouteKey string
+		if err := rows.Scan(&fid, &nid, &vc, &name, &summary, &evidence, &status, &rawAssets, &exRouteKey); err != nil {
 			return 0, 0, false, err
 		}
 		if IsDismissedFindingStatus(status) {
@@ -510,13 +595,16 @@ ORDER BY f.id ASC`, in.TaskID)
 		_ = json.Unmarshal([]byte(rawAssets), &existingAssets)
 		if candFP != "" {
 			exFP := FindingFingerprint(RecordFindingInput{
-				VulnClass: vc, Name: name, Summary: summary, Evidence: evidence, AssetIDs: existingAssets,
+				VulnClass: vc, Name: name, Summary: summary, Evidence: evidence, AssetIDs: existingAssets, RouteKey: exRouteKey,
 			})
 			if exFP != "" && exFP == candFP {
 				return fid, nid, true, nil
 			}
 		}
 		if !sameSortedInt64Set(existingAssets, in.AssetIDs) {
+			continue
+		}
+		if inRouteKey != "" && strings.TrimSpace(exRouteKey) != "" && inRouteKey != strings.TrimSpace(exRouteKey) {
 			continue
 		}
 		exCVEs := extractFindingCVEs(vc + " " + name)

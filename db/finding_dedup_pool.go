@@ -42,6 +42,13 @@ func FindingFingerprint(in RecordFindingInput) string {
 		return ""
 	}
 	endpointKey := canonicalFindingEndpointKey(corpus)
+	if rk := strings.ToLower(strings.TrimSpace(in.RouteKey)); rk != "" {
+		if endpointKey == "" {
+			endpointKey = "route:" + rk
+		} else {
+			endpointKey += "|route:" + rk
+		}
+	}
 	if endpointKey == "" {
 		return ""
 	}
@@ -293,6 +300,7 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 
 type FindingDedupMeta struct {
 	AssetIDs []int64
+	RouteKey string
 	Status   string
 }
 
@@ -319,7 +327,7 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 		return out, nil
 	}
 	rows, err := s.db.Query(
-		`SELECT id, COALESCE(asset_ids, '[]'::jsonb), COALESCE(status, 'pending') FROM findings WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+		`SELECT id, COALESCE(asset_ids, '[]'::jsonb), COALESCE(route_key, ''), COALESCE(status, 'pending') FROM findings WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
 		args...,
 	)
 	if err != nil {
@@ -329,13 +337,13 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 	for rows.Next() {
 		var id int64
 		var rawAssets []byte
-		var status string
-		if err := rows.Scan(&id, &rawAssets, &status); err != nil {
+		var routeKey, status string
+		if err := rows.Scan(&id, &rawAssets, &routeKey, &status); err != nil {
 			return nil, err
 		}
 		var aids []int64
 		_ = json.Unmarshal(rawAssets, &aids)
-		out[id] = FindingDedupMeta{AssetIDs: aids, Status: status}
+		out[id] = FindingDedupMeta{AssetIDs: aids, RouteKey: routeKey, Status: status}
 	}
 	return out, rows.Err()
 }
