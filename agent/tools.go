@@ -710,12 +710,15 @@ func (t *ToolSet) graphOverviewDataFrom(g *graphSnapshot) map[string]any {
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本事实由哪个意图产生
 		}
-		// confidence 带进概览：让规划者一眼看出哪条结论只是 inferred（尤其否定结论
-		// 别当铁案）；evidence 较长，留给 node_detail(id)。
+		// confidence 与 category 带进概览：让规划者一眼看出哪条结论只是 inferred，
+		// 或属于 negative_result / scope_limit（避免误把局部否定或阻塞记录当成目标达成证据）。
 		var fp map[string]any
 		if json.Unmarshal(n.Payload, &fp) == nil {
 			if c, ok := fp["confidence"].(string); ok && c != "" {
 				m["confidence"] = c
+			}
+			if cat, ok := fp["category"].(string); ok && cat != "" {
+				m["category"] = cat
 			}
 		}
 		recentFacts = append(recentFacts, m)
@@ -1966,6 +1969,49 @@ func (t *ToolSet) evidenceArtifactAttribution(evidenceNode *db.Node) ([]int64, s
 	return uniqueIDs(ids), provenance, nil
 }
 
+func (t *ToolSet) validateNegativeProveGoal(ev int64) error {
+	if t.ts != nil {
+		if active, err := t.ts.HasActiveIntent(); err == nil && active {
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，当前仍有未完成的 open/running 意图在执行或排队；局部或早期否定结果不能替代后续/依赖视角的核验，请等待在跑与排队意图完成后再判定", ev)
+		}
+		if facts, err := t.ts.ListByKind(db.KindFact, 200); err == nil {
+			for _, fn := range facts {
+				if fn == nil || fn.State == "dismissed" || fn.State == db.StateOrigin {
+					continue
+				}
+				var p struct {
+					Category string `json:"category"`
+				}
+				if json.Unmarshal(fn.Payload, &p) == nil && strings.EqualFold(strings.TrimSpace(p.Category), "scope_limit") {
+					return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除，请改用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, fn.ID)
+				}
+			}
+		}
+	}
+	if t.as != nil && t.taskID > 0 {
+		if items, err := t.as.ListCoverageItems(t.taskID); err == nil {
+			var blockedCount int
+			var firstBlocked string
+			for _, item := range items {
+				if item == nil {
+					continue
+				}
+				st := strings.ToLower(strings.TrimSpace(item.Status))
+				if st == "blocked" || st == "inconclusive" {
+					blockedCount++
+					if firstBlocked == "" {
+						firstBlocked = fmt.Sprintf("%s/%s(%s)", item.Dimension, item.SubjectKey, st)
+					}
+				}
+			}
+			if blockedCount > 0 {
+				return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务仍有 %d 条 blocked/inconclusive 覆盖项（如 %s）；受阻或未决视角不能视同已排除，请先完成核验或调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, blockedCount, firstBlocked)
+			}
+		}
+	}
+	return nil
+}
+
 func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) error {
 	if evidenceNode == nil {
 		return fmt.Errorf("evidence_id #%d 不存在", ev)
@@ -1979,10 +2025,21 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 		}
 		var fp struct {
 			Confidence string `json:"confidence"`
+			Category   string `json:"category"`
 		}
 		_ = json.Unmarshal(evidenceNode.Payload, &fp)
 		if !strings.EqualFold(strings.TrimSpace(fp.Confidence), "observed") {
 			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 confidence=%q 不是 \"observed\"，不能作为目标达成的实锤证据（请提供直接观测到的 observed 事实或已确认的 finding）", ev, strings.TrimSpace(fp.Confidence))
+		}
+		switch strings.ToLower(strings.TrimSpace(fp.Category)) {
+		case "scope_limit":
+			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 category=\"scope_limit\" 属于范围/可用性阻塞记录，不能证明目标达成；若关键证据缺失、被扣留或外部条件不可用，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev)
+		case "cleanup_status":
+			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 category=\"cleanup_status\" 属于清理状态记录，不能作为目标达成证据", ev)
+		case "negative_result":
+			if err := t.validateNegativeProveGoal(ev); err != nil {
+				return err
+			}
 		}
 	}
 	if _, provenance, err := t.evidenceArtifactAttribution(evidenceNode); err != nil {
@@ -2069,7 +2126,7 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标【完整】达成时调用：把证据节点连到目标节点，并标记目标 met。若关键证据/证明材料缺失、被扣留（withheld/unavailable）或仅部分满足，严禁调本工具标 met，改调 goal_block(status=\"blocked\"|\"partial\")；若目标涉及多阶段/前后依赖记录，严禁凭早期或局部 negative_result 提前收口。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
