@@ -107,6 +107,10 @@ func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64
 }
 
 func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string) bool {
+	mode := strings.ToLower(strings.TrimSpace(it.ExecutionMode))
+	if mode == "cleanup" || mode == "recovery" {
+		return false
+	}
 	return strings.TrimSpace(it.RouteKey) != "" ||
 		strings.TrimSpace(logicalAsset) != "" ||
 		strings.TrimSpace(it.Question) != ""
