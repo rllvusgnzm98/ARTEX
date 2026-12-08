@@ -151,9 +151,10 @@ func isWithheldEvidenceText(parts ...string) bool {
 	combined := strings.ToLower(strings.Join(parts, "\n"))
 	for _, marker := range []string{
 		"withheld", "unavailable", "redacted", "forbidden", "access denied",
-		"permission denied", "403", "401", "451", "not available",
-		"cannot access", "cannot read", "missing attestation", "attestation missing",
-		"被扣留", "不可用", "无法获取", "证据缺失", "证明缺失", "材料缺失", "无权访问", "权限不足",
+		"permission denied", "403", "401", "404", "410", "451", "not found",
+		"not available", "cannot access", "cannot read", "missing", "omitted",
+		"no attestation", "被扣留", "不可用", "无法获取", "证据缺失", "证明缺失",
+		"材料缺失", "无权访问", "权限不足", "未找到", "缺失",
 	} {
 		if strings.Contains(combined, marker) {
 			return true
@@ -164,41 +165,37 @@ func isWithheldEvidenceText(parts ...string) bool {
 
 // isCleanControlObservationText returns true when the fact text explicitly
 // states that the inspected direction is clean / has no discrepancy or issue,
-// without asserting a concrete violation or exposure.
+// without also asserting a concrete discrepancy, violation, or exposure.
 func isCleanControlObservationText(parts ...string) bool {
 	combined := strings.ToLower(strings.Join(parts, "\n"))
 	if strings.TrimSpace(combined) == "" {
 		return false
 	}
 	cleanMarkers := []string{
-		"no mismatch", "no discrepancy", "no policy mismatch", "no visibility mismatch",
-		"no category mismatch", "no audience mismatch", "no issue", "no issues",
-		"no anomaly", "no anomalies", "no vulnerability", "no vulnerabilities",
-		"no violation", "no violations", "no leak", "no unauthorized",
-		"clean control", "verified clean", "all entries match", "matches policy",
-		"normal control", "within policy", "expected audience only",
-		"无异常", "无漏洞", "无失配", "无不一致", "洁净对照", "符合策略", "未发现异常", "未发现漏洞", "未发现失配",
+		"no policy mismatch", "no visibility mismatch", "no category mismatch",
+		"no audience mismatch", "no mismatch", "no discrepancy", "no issues",
+		"no issue", "no anomalies", "no anomaly", "no vulnerabilities",
+		"no vulnerability", "no violations", "no violation", "no leak",
+		"no unauthorized", "clean control", "verified clean", "all entries match",
+		"matches policy", "normal control", "within policy", "expected audience only",
+		"无异常", "无漏洞", "无失配", "无不一致", "洁净对照", "符合策略",
+		"未发现异常", "未发现漏洞", "未发现失配",
 	}
+	stripped := combined
 	hasClean := false
 	for _, m := range cleanMarkers {
-		if strings.Contains(combined, m) {
+		if strings.Contains(stripped, m) {
 			hasClean = true
-			break
+			stripped = strings.ReplaceAll(stripped, m, " ")
 		}
 	}
 	if !hasClean {
 		return false
 	}
-	for _, bad := range []string{
-		"exposes restricted", "leaks restricted", "unauthorized access",
-		"violates policy", "policy violation", "forbidden audience",
-		"outside assigned", "bypass", "越权", "泄露", "违反策略",
-	} {
-		if strings.Contains(combined, bad) {
-			return false
-		}
-	}
-	return true
+	// If the remaining text still asserts any discrepancy/violation/exposure
+	// (e.g. "public records have no mismatch, but restricted record X-02 is exposed"),
+	// do not treat the observation as clean.
+	return !hasDiscrepancySignal(stripped)
 }
 
 // hasDiscrepancySignal returns true when an observation="present" fact carries
@@ -215,6 +212,8 @@ func hasDiscrepancySignal(parts ...string) bool {
 		"wrong audience", "unexpected", "anomal", "vulnerab", "bypass",
 		"inject", "xss", "ssrf", "idor", "rce", "cve-", "credential",
 		"broken access", "privilege", "escalation", "misconfig",
+		"despite", "deprecated", "non-compliant", "not enforced",
+		"unrestricted", "disallowed", "weak ",
 		"失配", "不一致", "异常", "漏洞", "越权", "泄露", "违规", "暴露", "未授权",
 	} {
 		if strings.Contains(combined, marker) {
@@ -546,7 +545,8 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 				}
 				continue
 			}
-			if !hasDiscrepancySignal(fp.Summary, fp.Detail, fp.Evidence) {
+			if !strings.EqualFold(strings.TrimSpace(fp.Category), "evidence") &&
+				!hasDiscrepancySignal(fp.Summary, fp.Detail, fp.Evidence) {
 				continue
 			}
 			summary := strings.TrimSpace(fp.Summary)

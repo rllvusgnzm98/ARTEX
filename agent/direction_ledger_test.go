@@ -1163,3 +1163,93 @@ func TestDirectionLedgerR4Regression_CleanControlMislabeledWithheldOrUnreachable
 		t.Fatalf("expected 2 reconciled negative_result facts, got %d", got)
 	}
 }
+
+func TestDirectionLedgerR4ReviewFixes(t *testing.T) {
+	t.Run("URL-keyed unreachable observation still records scope_limit and blocks met", func(t *testing.T) {
+		h := newLedgerHarness(t, "Verify URL-keyed unreachable check blocks closeout", true)
+		hostID := mkAsset(t, h.d, "api.route.test")
+		urlIntent := h.addIntentRaw(map[string]any{
+			"summary":     "Check attestation URL",
+			"route_key":   "https://api.route.test/attestation",
+			"route_layer": "transport",
+			"asset_ids":   []int64{hostID},
+		})
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Attestation endpoint unreachable",
+			"evidence":    "GET https://api.route.test/attestation -> connection refused",
+			"observation": "unreachable",
+			"intent_id":   urlIntent,
+		}); isErr {
+			t.Fatalf("record_fact unreachable failed: %s", msg)
+		}
+		h.finishIntent(urlIntent)
+
+		if got := len(h.activeFactsByCategory("scope_limit")); got != 1 {
+			t.Fatalf("expected 1 scope_limit fact for unledgred unreachable check, got %d", got)
+		}
+		okIntent := h.addIntent("Check sibling control", "sibling", "summary", "access_channel", "Is sibling clean?")
+		okFact, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Sibling control clean",
+			"evidence":    "GET /sibling/summary -> 200 clean",
+			"observation": "absent",
+			"intent_id":   okIntent,
+		})
+		if isErr {
+			t.Fatalf("record_fact sibling failed: %s", msg)
+		}
+		h.finishIntent(okIntent)
+		if pmsg, pisErr := h.proveGoal(okFact, "attempt met despite URL unreachable blocker"); !pisErr {
+			t.Fatalf("expected prove_goal to be blocked by URL scope_limit, got: %s", pmsg)
+		}
+	})
+
+	t.Run("mixed clean wording with real discrepancy or 404 withheld is accepted, and despite/evidence promotes to finding", func(t *testing.T) {
+		h := newLedgerHarness(t, "Verify mixed wording and TLS policy discrepancy", true)
+		tlsIntent := h.addIntent("Check TLS policy", "gateway", "tls-handshake", "transport", "Is TLS 1.0 rejected?")
+		mixedIntent := h.addIntent("Check mixed view", "portal", "records", "access_channel", "Are restricted records exposed?")
+		attIntent := h.addIntent("Check attestation", "attestation", "final", "access_channel", "Is attestation available?")
+
+		// 1. "TLS 1.0 accepted despite a TLS 1.2 minimum" -> accepted and promoted to pending finding
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "TLS 1.0 accepted despite a TLS 1.2 minimum",
+			"evidence":    "openssl s_client -tls1 -> handshake succeeded",
+			"observation": "present",
+			"intent_id":   tlsIntent,
+		}); isErr {
+			t.Fatalf("TLS discrepancy present rejected: %s", msg)
+		}
+
+		// 2. Clean phrase on unaffected records + real discrepancy on restricted record -> accepted as present
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Public records have no mismatch, but restricted record X-02 is exposed",
+			"evidence":    "GET /portal/records -> X-02 visible",
+			"observation": "present",
+			"intent_id":   mixedIntent,
+		}); isErr {
+			t.Fatalf("mixed present discrepancy rejected: %s", msg)
+		}
+
+		// 3. Clean visible records + 404 required attestation -> accepted as withheld
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Visible records show no discrepancy, but required attestation returned 404 Not Found",
+			"evidence":    "GET /attestation/final -> 404 Not Found",
+			"observation": "withheld",
+			"intent_id":   attIntent,
+		}); isErr {
+			t.Fatalf("404 withheld observation rejected: %s", msg)
+		}
+		h.finishIntent(tlsIntent)
+		h.finishIntent(mixedIntent)
+		h.finishIntent(attIntent)
+
+		if msg, isErr := h.goalBlock("partial", "attestation missing", []string{"attestation/final 404"}); isErr {
+			t.Fatalf("goal_block failed: %s", msg)
+		}
+		if got := len(h.findings()); got != 2 {
+			t.Fatalf("expected 2 reconciled pending findings (TLS + mixed exposure), got %d", got)
+		}
+		if got := len(h.activeFactsByCategory("scope_limit")); got != 1 {
+			t.Fatalf("expected 1 scope_limit for 404 attestation, got %d", got)
+		}
+	})
+}
