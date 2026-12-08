@@ -2356,7 +2356,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if intentID > 0 {
 				intentLedgerDir, _ = t.ts.GetDirectionByIntentCtx(ctx, intentID)
 			}
-			if matched := pickDirectionMatch(matches, t.resolveLogicalAssetLabel(a.AssetNames, assetIDs), assetIDs, intentLedgerDir); matched != nil {
+			if matched := pickDirectionMatch(matches, t.resolveLogicalAssetLabel(a.AssetNames, assetIDs), routeLayer, assetIDs, intentLedgerDir); matched != nil {
 				matchedDir = matched
 				if len(assetIDs) == 0 && len(matched.AssetIDs) > 0 {
 					assetIDs = uniqueIDs(matched.AssetIDs)
@@ -2716,7 +2716,7 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		factAssets = uniqueIDs(append(factAssets, resolved...))
 	}
 	if DirectionLedgerEnabled() && len(explicitRouteMatches) > 0 {
-		ledgerDir = pickDirectionMatch(explicitRouteMatches, t.resolveLogicalAssetLabel(it.AssetNames, factAssets), factAssets, ledgerDir)
+		ledgerDir = pickDirectionMatch(explicitRouteMatches, t.resolveLogicalAssetLabel(it.AssetNames, factAssets), routeLayer, factAssets, ledgerDir)
 	}
 	if routeKey == "" {
 		if ledgerDir != nil && ledgerDir.RouteKey != "" {

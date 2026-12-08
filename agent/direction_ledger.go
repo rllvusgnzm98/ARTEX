@@ -155,9 +155,20 @@ func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRoute
 	return matches, nil
 }
 
-func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset string, assetIDs []int64, intentDir *db.DirectionEntry) *db.DirectionEntry {
+func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer string, assetIDs []int64, intentDir *db.DirectionEntry) *db.DirectionEntry {
 	if len(matches) == 0 {
 		return nil
+	}
+	if rl := strings.ToLower(strings.TrimSpace(routeLayer)); rl != "" {
+		var layerMatches []*db.DirectionEntry
+		for _, m := range matches {
+			if strings.ToLower(strings.TrimSpace(m.RouteLayer)) == rl {
+				layerMatches = append(layerMatches, m)
+			}
+		}
+		if len(layerMatches) > 0 {
+			matches = layerMatches
+		}
 	}
 	if intentDir != nil {
 		for _, m := range matches {
