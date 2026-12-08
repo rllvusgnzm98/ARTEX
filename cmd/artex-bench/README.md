@@ -95,12 +95,16 @@ docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml exec -T db 
   "CREATE ROLE bench_reader LOGIN PASSWORD 'bench_ro_pass'; GRANT USAGE ON SCHEMA public TO bench_reader; GRANT SELECT ON ALL TABLES IN SCHEMA public TO bench_reader;"
 
 docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml --profile export build exporter
+tmp=$(mktemp "$BENCH_MANIFEST_DIR/.snapshot.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
 docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml --profile export run --rm -T \
   -e BENCH_EXPORT_PG_DSN="postgres://bench_reader:bench_ro_pass@db:5432/artex_bench?sslmode=disable" \
   exporter export -scenario "$BENCH_SCENARIO" \
     -boundary /manifest/boundary.json \
     -isolation-probe /manifest/isolation-probe.json \
-  > "$BENCH_MANIFEST_DIR/snapshot.json"
+  > "$tmp"
+mv -n "$tmp" "$BENCH_MANIFEST_DIR/snapshot.json"
+test ! -e "$tmp"
 
 (cd "$BENCH_MANIFEST_DIR" && set -C && sha256sum boundary.json isolation-probe.json snapshot.json > SHA256SUMS)
 
