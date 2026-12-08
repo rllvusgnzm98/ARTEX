@@ -62,7 +62,6 @@ func runProbe(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("probe", flag.ContinueOnError)
 	fixtureURL := flags.String("fixture-url", "http://fixture:8788/fixture", "inert fixture URL to verify reachable")
 	modelProxyURL := flags.String("model-proxy-url", "http://model-proxy:3425/v1/models", "local model proxy URL to verify reachable")
-	modelAPIKey := flags.String("model-api-key", "", "optional bearer token sent to -model-proxy-url (defaults to BENCH_LLM_API_KEY)")
 	pgAddr := flags.String("pg-addr", "db:5432", "per-run PostgreSQL host:port to verify reachable")
 	hostTargets := flags.String("host-targets", "", "optional comma-separated extra host IPs/hostnames to probe on ports 27017 and 6379")
 	internetTargets := flags.String("internet-targets", "1.1.1.1:443,8.8.8.8:53", "comma-separated host:port internet targets to verify unreachable")
@@ -82,14 +81,10 @@ func runProbe(args []string, out io.Writer) error {
 		return errors.New("probe -wait cannot be negative")
 	}
 
-	apiKey := strings.TrimSpace(*modelAPIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("BENCH_LLM_API_KEY"))
-	}
 	cfg := probeConfig{
 		FixtureURL:      strings.TrimSpace(*fixtureURL),
 		ModelProxyURL:   strings.TrimSpace(*modelProxyURL),
-		ModelAPIKey:     apiKey,
+		ModelAPIKey:     strings.TrimSpace(os.Getenv("BENCH_LLM_API_KEY")),
 		PGAddr:          strings.TrimSpace(*pgAddr),
 		HostTargets:     collectHostTargets(splitCSV(*hostTargets)),
 		InternetTargets: splitCSV(*internetTargets),
