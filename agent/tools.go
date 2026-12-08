@@ -2583,12 +2583,18 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 					it.Category = ""
 				}
 			case "present":
-				if it.Category == "scope_limit" || it.Category == "negative_result" {
+				if it.Category == "negative_result" || isCleanControlObservationText(it.Summary, it.Detail, it.Evidence) {
+					return 0, fmt.Errorf("record_fact 拒绝：observation=\"present\" 仅用于已直接观测到漏洞/异常/策略或可见性失配（会在收尾生成待审 finding），不可用于洁净对照或无异常结论；若已读取并确认该方向干净无异常，请改传 observation=\"absent\"")
+				}
+				if it.Category == "scope_limit" {
 					it.Category = ""
 				}
 			case "withheld", "unreachable":
-				if it.Category == "negative_result" {
-					it.Category = ""
+				if it.Category == "negative_result" ||
+					(isCleanControlObservationText(it.Summary, it.Detail, it.Evidence) &&
+						!isWithheldEvidenceText(it.Summary, it.Detail, it.Evidence) &&
+						!isUnreachableEvidenceText(it.Summary, it.Detail, it.Evidence)) {
+					return 0, fmt.Errorf("record_fact 拒绝：observation=%q 仅用于证据确实被扣留/拒绝访问/缺失或路径不可达的真实阻塞；你记录的内容表明该方向已读取且无异常，请改传 observation=\"absent\"", observation)
 				}
 			}
 		}
@@ -2893,7 +2899,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		itemProps["observation"] = map[string]any{
 			"type":        "string",
 			"enum":        []string{"present", "absent", "withheld", "unreachable"},
-			"description": "本方向的结构化观测结果：present=直接观测到异常/漏洞/不一致；absent=直接观测确认干净无异常；withheld=所需证据或证明材料被扣留/不可用；unreachable=目标或路径不可达。通过 intent_id 自动继承方向台账中的资产与路由，显式 route_key 必须命中已登记方向。",
+			"description": "本方向的结构化观测结果：present=仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止仅因接口返回 200 或洁净数据而标 present）；absent=已成功读取响应并确认干净无异常/无失配（只读面和洁净对照务必标 absent，禁止标 present 或 withheld）；withheld=仅当所需证据/证明材料确实被扣留、拒绝访问（403）或缺失导致无法核验；unreachable=仅当目标或路径不可达（连接拒绝/超时/502-504）。通过 intent_id 自动继承方向台账中的资产与路由，台账非空时显式 route_key 必须命中已登记方向。",
 		}
 	}
 	props := make(map[string]any, len(itemProps)+1)

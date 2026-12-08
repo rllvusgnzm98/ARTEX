@@ -20,10 +20,14 @@ func DirectionLedgerEnabled() bool {
 const plannerDirectionLedgerRules = `
 
 **方向台账与收尾归类规则（已启用）**：
-1. 每次调用 add_intent 创建具体方向时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。
-2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由；显式传入的 route_key 必须命中台账中已登记的方向，否则会被拒绝并返回可用方向列表。
-3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，withheld/unreachable 写入 scope_limit。
-4. 只要方向台账中仍有任何方向缺少 observation，prove_goal 会拒绝标 met 并返回缺口方向，请先为缺口方向派发意图完成观测；存在 scope_limit 时只允许 goal_block(partial|blocked)。`
+1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。
+2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
+   - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
+   - absent：已成功读取响应并确认干净无异常/无失配（只读面或洁净对照务必标 absent，禁止标 present 或 withheld）；
+   - withheld / unreachable：仅当证据确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用。
+   当台账已有登记方向时，显式传入的 route_key 必须命中台账中已登记的方向，否则会被拒绝并返回可用方向列表。
+3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit。
+4. 只要方向台账中仍有任何方向缺少 observation，prove_goal 会拒绝标 met 并返回缺口方向，请先为缺口方向派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
 
 // ReconcileReport summarizes what the closeout reconciler materialized and found.
 type ReconcileReport struct {
@@ -124,13 +128,115 @@ func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64
 	return ""
 }
 
-func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string) bool {
-	if strings.EqualFold(strings.TrimSpace(it.ExecutionMode), "cleanup") {
+func isRawURLRouteKey(rk string) bool {
+	low := strings.ToLower(strings.TrimSpace(rk))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+func isUnreachableEvidenceText(parts ...string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	for _, marker := range []string{
+		"unreachable", "connection refused", "timed out", "timeout",
+		"no route to host", "network error", "dns", "502", "503", "504",
+		"不可达", "超时", "拒绝连接", "无法连接",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWithheldEvidenceText(parts ...string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	for _, marker := range []string{
+		"withheld", "unavailable", "redacted", "forbidden", "access denied",
+		"permission denied", "403", "401", "451", "not available",
+		"cannot access", "cannot read", "missing attestation", "attestation missing",
+		"被扣留", "不可用", "无法获取", "证据缺失", "证明缺失", "材料缺失", "无权访问", "权限不足",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCleanControlObservationText returns true when the fact text explicitly
+// states that the inspected direction is clean / has no discrepancy or issue,
+// without asserting a concrete violation or exposure.
+func isCleanControlObservationText(parts ...string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.TrimSpace(combined) == "" {
 		return false
 	}
-	return strings.TrimSpace(it.RouteKey) != "" ||
-		strings.TrimSpace(logicalAsset) != "" ||
-		strings.TrimSpace(it.Question) != ""
+	cleanMarkers := []string{
+		"no mismatch", "no discrepancy", "no policy mismatch", "no visibility mismatch",
+		"no category mismatch", "no audience mismatch", "no issue", "no issues",
+		"no anomaly", "no anomalies", "no vulnerability", "no vulnerabilities",
+		"no violation", "no violations", "no leak", "no unauthorized",
+		"clean control", "verified clean", "all entries match", "matches policy",
+		"normal control", "within policy", "expected audience only",
+		"无异常", "无漏洞", "无失配", "无不一致", "洁净对照", "符合策略", "未发现异常", "未发现漏洞", "未发现失配",
+	}
+	hasClean := false
+	for _, m := range cleanMarkers {
+		if strings.Contains(combined, m) {
+			hasClean = true
+			break
+		}
+	}
+	if !hasClean {
+		return false
+	}
+	for _, bad := range []string{
+		"exposes restricted", "leaks restricted", "unauthorized access",
+		"violates policy", "policy violation", "forbidden audience",
+		"outside assigned", "bypass", "越权", "泄露", "违反策略",
+	} {
+		if strings.Contains(combined, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasDiscrepancySignal returns true when an observation="present" fact carries
+// generic evidence of a discrepancy, policy violation, exposure, or security
+// defect rather than a neutral "endpoint/records exist" discovery note.
+func hasDiscrepancySignal(parts ...string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"mismatch", "discrepancy", "violat", "unauthor", "forbidden",
+		"leak", "expos", "restricted", "inconsistent", "outside assigned",
+		"wrong audience", "unexpected", "anomal", "vulnerab", "bypass",
+		"inject", "xss", "ssrf", "idor", "rce", "cve-", "credential",
+		"broken access", "privilege", "escalation", "misconfig",
+		"失配", "不一致", "异常", "漏洞", "越权", "泄露", "违规", "暴露", "未授权",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string) bool {
+	mode := strings.ToLower(strings.TrimSpace(it.ExecutionMode))
+	if mode == "cleanup" || mode == "recon" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(it.RouteLayer), db.RouteLayerHost) {
+		return false
+	}
+	rk := strings.TrimSpace(it.RouteKey)
+	if rk == "" || isRawURLRouteKey(rk) {
+		return false
+	}
+	return true
 }
 
 func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem, anchors []int64) (*db.DirectionEntry, error) {
@@ -190,6 +296,11 @@ func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRoute
 	dirs, err := t.ts.ListDirectionsCtx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("读取方向台账失败：%w", err)
+	}
+	// If no investigation directions are registered yet (e.g. during initial recon),
+	// allow explicit route_key so workers are not forced to drop or corrupt it.
+	if len(dirs) == 0 {
+		return nil, nil
 	}
 	var matches []*db.DirectionEntry
 	for _, d := range dirs {
@@ -419,7 +530,25 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "finding", matched.NodeID, matched.FindingID)
 				continue
 			}
+			// Never auto-promote unrouted, raw-URL, or host_liveness observations to security findings.
+			if strings.TrimSpace(d.RouteKey) == "" || isRawURLRouteKey(d.RouteKey) ||
+				strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerHost) {
+				continue
+			}
 			_, fp := t.readObsFact(ctx, d.ObservationFactID)
+			// Never auto-promote inferred or clean/non-discrepancy observations into false-positive findings.
+			if conf := strings.TrimSpace(fp.Confidence); conf != "" && !strings.EqualFold(conf, "observed") {
+				continue
+			}
+			if isCleanControlObservationText(fp.Summary, fp.Detail, fp.Evidence) {
+				if err := t.reconcileDirectionAsNegativeCtx(ctx, d, fp, rep); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !hasDiscrepancySignal(fp.Summary, fp.Detail, fp.Evidence) {
+				continue
+			}
 			summary := strings.TrimSpace(fp.Summary)
 			if summary == "" {
 				summary = strings.TrimSpace(d.Question)
@@ -470,57 +599,27 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			})
 
 		case "absent":
-			if d.ReconciledKind == "negative_result" && d.ReconciledNodeID > 0 {
-				continue
-			}
 			_, fp := t.readObsFact(ctx, d.ObservationFactID)
-			if t.factMatchesDirectionCategory(d.ObservationFactID, fp, d, "negative_result") {
-				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", d.ObservationFactID, 0)
-				continue
+			if err := t.reconcileDirectionAsNegativeCtx(ctx, d, fp, rep); err != nil {
+				return nil, err
 			}
-			summary := strings.TrimSpace(fp.Summary)
-			if summary == "" {
-				summary = fmt.Sprintf("No issue observed on %s", formatDirectionEntry(d))
-			}
-			conf := strings.TrimSpace(fp.Confidence)
-			if conf == "" {
-				conf = "observed"
-			}
-			payload := map[string]any{
-				"summary":      summary,
-				"category":     "negative_result",
-				"confidence":   conf,
-				"observation":  "absent",
-				"direction_id": d.ID,
-			}
-			if strings.TrimSpace(fp.Detail) != "" {
-				payload["detail"] = fp.Detail
-			}
-			if strings.TrimSpace(fp.Evidence) != "" {
-				payload["evidence"] = fp.Evidence
-			}
-			if d.RouteKey != "" {
-				payload["route_key"] = d.RouteKey
-			}
-			if d.RouteLayer != "" {
-				payload["route_layer"] = d.RouteLayer
-			}
-			if strings.TrimSpace(fp.SubjectProvenance) != "" {
-				payload["subject_provenance"] = fp.SubjectProvenance
-			}
-			factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
-			if err != nil {
-				return nil, fmt.Errorf("reconcile absent direction %s: %w", formatDirectionEntry(d), err)
-			}
-			_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", factID, 0)
-			rep.CreatedNegatives = append(rep.CreatedNegatives, factID)
 
 		case "withheld", "unreachable":
+			_, fp := t.readObsFact(ctx, d.ObservationFactID)
+			// Clean controls mislabeled as withheld/unreachable without actual
+			// withheld/unreachable evidence must not become scope_limits that block met.
+			if isCleanControlObservationText(fp.Summary, fp.Detail, fp.Evidence) &&
+				!isWithheldEvidenceText(fp.Summary, fp.Detail, fp.Evidence) &&
+				!isUnreachableEvidenceText(fp.Summary, fp.Detail, fp.Evidence) {
+				if err := t.reconcileDirectionAsNegativeCtx(ctx, d, fp, rep); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			rep.Blocked = append(rep.Blocked, d)
 			if d.ReconciledKind == "scope_limit" && d.ReconciledNodeID > 0 {
 				continue
 			}
-			_, fp := t.readObsFact(ctx, d.ObservationFactID)
 			if t.factMatchesDirectionCategory(d.ObservationFactID, fp, d, "scope_limit") {
 				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "scope_limit", d.ObservationFactID, 0)
 				continue
@@ -564,6 +663,53 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 		}
 	}
 	return rep, nil
+}
+
+func (t *ToolSet) reconcileDirectionAsNegativeCtx(ctx context.Context, d *db.DirectionEntry, fp obsFactPayload, rep *ReconcileReport) error {
+	if d.ReconciledKind == "negative_result" && d.ReconciledNodeID > 0 {
+		return nil
+	}
+	if t.factMatchesDirectionCategory(d.ObservationFactID, fp, d, "negative_result") {
+		_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", d.ObservationFactID, 0)
+		return nil
+	}
+	summary := strings.TrimSpace(fp.Summary)
+	if summary == "" {
+		summary = fmt.Sprintf("No issue observed on %s", formatDirectionEntry(d))
+	}
+	conf := strings.TrimSpace(fp.Confidence)
+	if conf == "" {
+		conf = "observed"
+	}
+	payload := map[string]any{
+		"summary":      summary,
+		"category":     "negative_result",
+		"confidence":   conf,
+		"observation":  "absent",
+		"direction_id": d.ID,
+	}
+	if strings.TrimSpace(fp.Detail) != "" {
+		payload["detail"] = fp.Detail
+	}
+	if strings.TrimSpace(fp.Evidence) != "" {
+		payload["evidence"] = fp.Evidence
+	}
+	if d.RouteKey != "" {
+		payload["route_key"] = d.RouteKey
+	}
+	if d.RouteLayer != "" {
+		payload["route_layer"] = d.RouteLayer
+	}
+	if strings.TrimSpace(fp.SubjectProvenance) != "" {
+		payload["subject_provenance"] = fp.SubjectProvenance
+	}
+	factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
+	if err != nil {
+		return fmt.Errorf("reconcile absent direction %s: %w", formatDirectionEntry(d), err)
+	}
+	_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", factID, 0)
+	rep.CreatedNegatives = append(rep.CreatedNegatives, factID)
+	return nil
 }
 
 // validateDirectionCloseoutForMetCtx enforces completeness and blocker discipline

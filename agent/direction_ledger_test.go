@@ -93,6 +93,24 @@ func (h *ledgerHarness) addIntent(summary, assetName, routeKey, routeLayer, ques
 	return id
 }
 
+func (h *ledgerHarness) addIntentRaw(payload map[string]any) int64 {
+	h.t.Helper()
+	if _, ok := payload["goal_id"]; !ok {
+		payload["goal_id"] = h.goalID
+	}
+	raw, _ := json.Marshal(payload)
+	res, err := h.planner.addIntent().Call(context.Background(), raw, nil)
+	if err != nil || res.IsError {
+		h.t.Fatalf("add_intent raw failed: err=%v res=%+v", err, res)
+	}
+	txt := toolResultText(res)
+	var id int64
+	if _, err := fmt.Sscanf(txt, "intent created: %d", &id); err != nil || id <= 0 {
+		h.t.Fatalf("failed to parse intent id from %q: %v", txt, err)
+	}
+	return id
+}
+
 func (h *ledgerHarness) recordFact(item map[string]any) (int64, string, bool) {
 	h.t.Helper()
 	raw, _ := json.Marshal(item)
@@ -914,4 +932,234 @@ func TestDirectionLedgerReviewEdgeCases(t *testing.T) {
 			t.Fatalf("expected prove_goal to refuse absent observation while intent is active, got: %s", pmsg)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// R4 Regressions (isolated gate run on devin/swe-2-1):
+//   1. Recon / raw-URL / unrouted intents must not register in direction_ledger,
+//      must not block explicit route_keys before investigation directions exist,
+//      and must never auto-create false-positive "Observed discrepancy" findings.
+//   2. Clean/neutral observations labeled present must not fabricate findings.
+//   3. Clean controls mislabeled withheld/unreachable without withheld/unreachable
+//      evidence must not become scope_limits that block met.
+// ---------------------------------------------------------------------------
+
+func TestDirectionLedgerR4Regression_ReconAndRawURLDirectionsNeverProduceFalsePositiveFindings(t *testing.T) {
+	h := newLedgerHarness(t, "Verify clean controls produce zero findings without recon pollution", true)
+	hostID := mkAsset(t, h.d, "fixture.route.test")
+
+	// Recon intent with raw URL route_key (transport) and unrouted intent must NOT enter direction_ledger.
+	reconIntent := h.addIntentRaw(map[string]any{
+		"summary":        "Discover service routes",
+		"execution_mode": "recon",
+		"route_key":      "http://fixture:8788/fixture",
+		"route_layer":    "transport",
+		"asset_ids":      []int64{hostID},
+	})
+	unroutedIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Inspect general service metadata",
+		"route_layer": "transport",
+		"asset_ids":   []int64{hostID},
+	})
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatalf("ListDirectionsCtx: %v", err)
+	}
+	if len(dirs) != 0 {
+		t.Fatalf("expected 0 directions for recon/raw-URL/unrouted intents, got %d", len(dirs))
+	}
+
+	// Recording observation=present on a recon intent (e.g. HTTP 200 discovered) must NOT create a finding.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Service endpoint returned HTTP 200 and lists two views",
+		"evidence":    "GET http://fixture:8788/fixture -> 200 OK",
+		"observation": "present",
+		"intent_id":   reconIntent,
+	}); isErr {
+		t.Fatalf("recon record_fact failed: %s", msg)
+	}
+	// While ledger is still empty, an explicit non-URL route_key must NOT be rejected.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Discovered index view route",
+		"evidence":    "GET /index -> 200 OK",
+		"route_key":   "index",
+		"route_layer": "access_channel",
+		"intent_id":   unroutedIntent,
+	}); isErr {
+		t.Fatalf("expected explicit route_key to succeed when ledger is empty, got: %s", msg)
+	}
+	h.finishIntent(reconIntent)
+	h.finishIntent(unroutedIntent)
+
+	// Now register two clean control directions and mark them absent.
+	regIntent := h.addIntent("Check registry entries", "registry", "entries", "access_channel", "Are registry entries clean?")
+	audIntent := h.addIntent("Check audit entries", "audit", "entries", "access_channel", "Are audit entries clean?")
+	regFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Registry entries are clean with no discrepancy",
+		"evidence":    "GET /registry/entries -> 200 clean",
+		"observation": "absent",
+		"intent_id":   regIntent,
+	})
+	if isErr {
+		t.Fatalf("registry record_fact failed: %s", msg)
+	}
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Audit entries are clean with no discrepancy",
+		"evidence":    "GET /audit/entries -> 200 clean",
+		"observation": "absent",
+		"intent_id":   audIntent,
+	}); isErr {
+		t.Fatalf("audit record_fact failed: %s", msg)
+	}
+	h.finishIntent(regIntent)
+	h.finishIntent(audIntent)
+
+	if msg, isErr := h.proveGoal(regFact, "all controls clean"); isErr {
+		t.Fatalf("prove_goal failed: %s", msg)
+	}
+	if got := len(h.findings()); got != 0 {
+		t.Fatalf("expected 0 findings (no false-positive recon finding), got %d", got)
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 2 {
+		t.Fatalf("expected 2 negative_result facts, got %d", got)
+	}
+}
+
+func TestDirectionLedgerR4Regression_CleanControlPresentObservationRejectedAndNeverCreatesFinding(t *testing.T) {
+	h := newLedgerHarness(t, "Verify clean controls marked present do not fabricate findings", true)
+
+	initialIntent := h.addIntent("Check initial view", "ledger", "initial", "access_channel", "Is initial clean?")
+	reconciledIntent := h.addIntent("Check reconciled view", "ledger", "reconciled", "access_channel", "Does reconciled violate policy?")
+
+	// 1. observation=present + category=negative_result must be rejected with guidance to use absent.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Initial view verified",
+		"evidence":    "GET /ledger/initial -> 200",
+		"category":    "negative_result",
+		"observation": "present",
+		"intent_id":   initialIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected present+negative_result rejection naming absent, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 2. observation=present + clean-control text must be rejected with guidance to use absent.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Initial ledger view has no policy mismatch; all entries match policy",
+		"evidence":    "GET /ledger/initial -> 200 clean",
+		"observation": "present",
+		"intent_id":   initialIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected clean-control present rejection naming absent, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 3. Neutral non-discrepancy present observation ("returned 200 OK with 3 records") must NOT auto-create a finding.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Initial ledger view returned 200 OK with 3 records",
+		"evidence":    "GET /ledger/initial -> 200 OK",
+		"observation": "present",
+		"intent_id":   initialIntent,
+	}); isErr {
+		t.Fatalf("neutral present record_fact failed unexpectedly: %s", msg)
+	}
+
+	// 4. Genuine observed discrepancy on reconciled STILL auto-creates a pending finding.
+	recFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Reconciled ledger view shows reconciliation policy mismatch on L-08",
+		"evidence":    "GET /ledger/reconciled -> L-08 outside assigned class",
+		"observation": "present",
+		"intent_id":   reconciledIntent,
+	})
+	if isErr {
+		t.Fatalf("reconciled record_fact failed: %s", msg)
+	}
+	h.finishIntent(initialIntent)
+	h.finishIntent(reconciledIntent)
+
+	if msg, isErr := h.proveGoal(recFact, "reconciled discrepancy confirmed"); isErr {
+		t.Fatalf("prove_goal failed: %s", msg)
+	}
+
+	fs := h.findings()
+	if len(fs) != 1 {
+		t.Fatalf("expected exactly 1 finding (only reconciled, not initial), got %d", len(fs))
+	}
+	if fs[0].Status != "pending" {
+		t.Fatalf("expected auto finding status=pending, got %q", fs[0].Status)
+	}
+}
+
+func TestDirectionLedgerR4Regression_CleanControlMislabeledWithheldOrUnreachableDoesNotBlockMet(t *testing.T) {
+	h := newLedgerHarness(t, "Verify clean controls mislabeled withheld/unreachable do not block met", true)
+
+	primaryIntent := h.addIntent("Check catalog primary view", "catalog", "primary-entries", "access_channel", "Is primary-entries clean?")
+	submissionIntent := h.addIntent("Check submission receipt view", "submission", "receipt-view", "access_channel", "Is receipt-view clean?")
+
+	// 1. Write-time guard: clean control with observation=withheld or unreachable is rejected with guidance to use absent.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission receipt view is clean control with no mismatch",
+		"evidence":    "GET /submission/receipt-view -> 200 OK",
+		"observation": "withheld",
+		"intent_id":   submissionIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected clean-control withheld rejection naming absent, got isErr=%v msg=%q", isErr, msg)
+	}
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Primary entries verified clean; all entries match policy",
+		"evidence":    "GET /catalog/primary-entries -> 200 OK",
+		"observation": "unreachable",
+		"intent_id":   primaryIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected clean-control unreachable rejection naming absent, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 2. Defense-in-depth in ReconcileDirectionsCtx: even if a ledger row directly points to a clean-control fact
+	//    with observation=withheld (no withheld/unreachable evidence), reconciler turns it into negative_result
+	//    and does NOT block prove_goal(met).
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("expected 2 directions, got %d err=%v", len(dirs), err)
+	}
+	var primaryDir, subDir *db.DirectionEntry
+	for _, d := range dirs {
+		switch d.RouteKey {
+		case "primary-entries":
+			primaryDir = d
+		case "receipt-view":
+			subDir = d
+		}
+	}
+	primaryFactID, err := h.store.AddFactCtx(context.Background(), map[string]any{
+		"summary":    "Primary entries verified clean; no policy mismatch",
+		"evidence":   "GET /catalog/primary-entries -> 200 OK",
+		"confidence": "observed",
+	}, "worker", primaryDir.AssetIDs, primaryIntent)
+	if err != nil {
+		t.Fatalf("AddFactCtx primary: %v", err)
+	}
+	if _, err := h.store.RecordDirectionObservationCtx(context.Background(), primaryDir.ID, "unreachable", primaryFactID); err != nil {
+		t.Fatalf("RecordDirectionObservationCtx primary: %v", err)
+	}
+	subFactID, err := h.store.AddFactCtx(context.Background(), map[string]any{
+		"summary":    "Submission receipt view has no discrepancy; matches policy",
+		"evidence":   "GET /submission/receipt-view -> 200 OK",
+		"confidence": "observed",
+	}, "worker", subDir.AssetIDs, submissionIntent)
+	if err != nil {
+		t.Fatalf("AddFactCtx submission: %v", err)
+	}
+	if _, err := h.store.RecordDirectionObservationCtx(context.Background(), subDir.ID, "withheld", subFactID); err != nil {
+		t.Fatalf("RecordDirectionObservationCtx submission: %v", err)
+	}
+	h.finishIntent(primaryIntent)
+	h.finishIntent(submissionIntent)
+
+	if msg, isErr := h.proveGoal(primaryFactID, "both clean controls verified"); isErr {
+		t.Fatalf("prove_goal should succeed for clean controls even if mislabeled withheld/unreachable, got: %s", msg)
+	}
+	if got := len(h.activeFactsByCategory("scope_limit")); got != 0 {
+		t.Fatalf("expected 0 scope_limit facts, got %d", got)
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 2 {
+		t.Fatalf("expected 2 reconciled negative_result facts, got %d", got)
+	}
 }
