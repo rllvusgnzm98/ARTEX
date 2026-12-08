@@ -405,10 +405,14 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			if summary == "" {
 				summary = fmt.Sprintf("No issue observed on %s", formatDirectionEntry(d))
 			}
+			conf := strings.TrimSpace(fp.Confidence)
+			if conf == "" {
+				conf = "observed"
+			}
 			payload := map[string]any{
 				"summary":      summary,
 				"category":     "negative_result",
-				"confidence":   "observed",
+				"confidence":   conf,
 				"observation":  "absent",
 				"direction_id": d.ID,
 			}
@@ -448,10 +452,14 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			if summary == "" {
 				summary = fmt.Sprintf("Direction %s is %s", formatDirectionEntry(d), obs)
 			}
+			conf := strings.TrimSpace(fp.Confidence)
+			if conf == "" {
+				conf = "observed"
+			}
 			payload := map[string]any{
 				"summary":      summary,
 				"category":     "scope_limit",
-				"confidence":   "observed",
+				"confidence":   conf,
 				"observation":  obs,
 				"direction_id": d.ID,
 			}
