@@ -22,6 +22,7 @@ USER 65532:65532
 ENTRYPOINT ["/p0-smoke", "-test.run=^TestP0ReplaySmoke$", "-test.v"]
 
 FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /artex-bench /artex-bench
 COPY benchmark/scenarios/testdata /benchmark/scenarios/testdata
 USER 65532:65532
