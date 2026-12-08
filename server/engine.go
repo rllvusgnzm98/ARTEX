@@ -1251,6 +1251,21 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+func goalDispositionCompletionSummary(goals map[string]int, err error) string {
+	const done = "任务结束"
+	if err != nil {
+		return "所有目标已收口，" + done
+	}
+	met, blocked, partial, abandoned := goals["met"], goals["blocked"], goals["partial"], goals["abandoned"]
+	if blocked+partial+abandoned > 0 {
+		return fmt.Sprintf("目标已收口（达成 %d、受阻 %d、部分达成 %d、放弃 %d），%s", met, blocked, partial, abandoned, done)
+	}
+	if met > 0 && len(goals) == 1 {
+		return "目标已全部达成，" + done
+	}
+	return "所有目标已收口，" + done
+}
+
 func directIntentCompletionSummary(goals map[string]int, err error) string {
 	const done = "直投意图已执行完毕，任务结束"
 	if err != nil {
@@ -1489,6 +1504,20 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				}
 				if st, serr := t.Store.StalledIntentStamp(); serr == nil {
 					lastStalled = st
+				}
+				// 若本轮 planner 通过 goal_block 将最后一个 open 目标收口为 blocked/partial/abandoned，
+				// 且当前已无任何 open/running 意图，立即将任务落 done 并写入准确收口摘要，
+				// 避免继续空等下一次 heartbeat（也不误报为目标全部 met）。
+				if open, oerr := t.Store.HasOpenGoal(); oerr == nil && !open {
+					if active, aerr := t.Store.HasActiveIntent(); aerr == nil && !active {
+						if won, serr := e.m.SetTaskStatusGuarded(t.ID, "done"); serr != nil {
+							log.Printf("[planner] task %s 目标收口后落 done 失败: %v", t.ID, serr)
+						} else if won {
+							e.stopOpenIntents(t)
+							e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+								Summary: goalDispositionCompletionSummary(t.Store.GoalCountsByState(ctx))})
+						}
+					}
 				}
 			}
 		}

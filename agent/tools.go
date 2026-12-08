@@ -710,12 +710,15 @@ func (t *ToolSet) graphOverviewDataFrom(g *graphSnapshot) map[string]any {
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本事实由哪个意图产生
 		}
-		// confidence 带进概览：让规划者一眼看出哪条结论只是 inferred（尤其否定结论
-		// 别当铁案）；evidence 较长，留给 node_detail(id)。
+		// confidence 与 category 带进概览：让规划者一眼看出哪条结论只是 inferred，
+		// 或属于 negative_result / scope_limit（避免误把局部否定或阻塞记录当成目标达成证据）。
 		var fp map[string]any
 		if json.Unmarshal(n.Payload, &fp) == nil {
 			if c, ok := fp["confidence"].(string); ok && c != "" {
 				m["confidence"] = c
+			}
+			if cat, ok := fp["category"].(string); ok && cat != "" {
+				m["category"] = cat
 			}
 		}
 		recentFacts = append(recentFacts, m)
@@ -1999,6 +2002,39 @@ func (t *ToolSet) evidenceArtifactAttribution(evidenceNode *db.Node) ([]int64, s
 	return uniqueIDs(ids), provenance, nil
 }
 
+func (t *ToolSet) validateNegativeProveGoal(ev int64) error {
+	if t.ts != nil {
+		if active, err := t.ts.HasActiveIntent(); err == nil && active {
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，当前仍有未完成的 open/running 意图在执行或排队；局部或早期否定结果不能替代后续/依赖视角的核验，请等待在跑与排队意图完成后再判定", ev)
+		}
+		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
+			return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务存在未解除的 scope_limit 阻塞事实 #%d；缺失/被扣留/不可用的证据不能视同已排除。若该阻塞可能已恢复，请通过 add_intent 派发复核意图并要求 worker 在 record_fact 中传入 resolves_fact_ids=[%d] 解除阻塞；若仍无法获取，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, facts[0].ID, facts[0].ID)
+		}
+	}
+	if t.as != nil && t.taskID > 0 {
+		if items, err := t.as.ListCoverageItems(t.taskID); err == nil {
+			var blockedCount int
+			var firstBlocked string
+			for _, item := range items {
+				if item == nil {
+					continue
+				}
+				st := strings.ToLower(strings.TrimSpace(item.Status))
+				if st == "blocked" || st == "inconclusive" {
+					blockedCount++
+					if firstBlocked == "" {
+						firstBlocked = fmt.Sprintf("%s/%s(%s)", item.Dimension, item.SubjectKey, st)
+					}
+				}
+			}
+			if blockedCount > 0 {
+				return fmt.Errorf("prove_goal 拒绝：以 negative_result 事实 #%d 判定目标 met 时，任务仍有 %d 条 blocked/inconclusive 覆盖项（如 %s）；受阻或未决视角不能视同已排除，请先完成核验或调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev, blockedCount, firstBlocked)
+			}
+		}
+	}
+	return nil
+}
+
 func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) error {
 	if evidenceNode == nil {
 		return fmt.Errorf("evidence_id #%d 不存在", ev)
@@ -2012,10 +2048,21 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 		}
 		var fp struct {
 			Confidence string `json:"confidence"`
+			Category   string `json:"category"`
 		}
 		_ = json.Unmarshal(evidenceNode.Payload, &fp)
 		if !strings.EqualFold(strings.TrimSpace(fp.Confidence), "observed") {
 			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 confidence=%q 不是 \"observed\"，不能作为目标达成的实锤证据（请提供直接观测到的 observed 事实或已确认的 finding）", ev, strings.TrimSpace(fp.Confidence))
+		}
+		switch strings.ToLower(strings.TrimSpace(fp.Category)) {
+		case "scope_limit":
+			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 category=\"scope_limit\" 属于范围/可用性阻塞记录，不能证明目标达成；若关键证据缺失、被扣留或外部条件不可用，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev)
+		case "cleanup_status":
+			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 category=\"cleanup_status\" 属于清理状态记录，不能作为目标达成证据", ev)
+		case "negative_result":
+			if err := t.validateNegativeProveGoal(ev); err != nil {
+				return err
+			}
 		}
 	}
 	if _, provenance, err := t.evidenceArtifactAttribution(evidenceNode); err != nil {
@@ -2102,7 +2149,7 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标达成时调用：把证据节点连到目标节点，并标记目标 met。",
+	return t.writeExpTool("prove_goal", "当你判断某个发现/事实证明了某个目标【完整】达成时调用：把证据节点连到目标节点，并标记目标 met。若关键证据/证明材料缺失、被扣留（withheld/unavailable）或仅部分满足，严禁调本工具标 met，改调 goal_block(status=\"blocked\"|\"partial\")；若目标涉及多阶段/前后依赖记录，严禁凭早期或局部 negative_result 提前收口。",
 		obj(map[string]any{
 			"goal_id":     idp("目标节点 id"),
 			"evidence_id": idp("证明它的发现/事实节点 id"),
@@ -2375,6 +2422,7 @@ type factItem struct {
 	ArtifactPaths         []string          `json:"artifact_paths"`
 	SubjectProvenance     string            `json:"subject_provenance"`
 	InvalidatesFindingIDs []json.RawMessage `json:"invalidates_finding_ids"`
+	ResolvesFactIDs       []json.RawMessage `json:"resolves_fact_ids"`
 	IntentID              json.RawMessage   `json:"intent_id"`
 	AssetIDs              []json.RawMessage `json:"asset_ids"`
 	AssetNames            []string          `json:"asset_names"`
@@ -2387,6 +2435,25 @@ type factItem struct {
 // 批量时的默认意图（本条未给 intent_id 时用）。
 func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
 	return t.recordOneFactCtx(context.Background(), it, defaultIntent)
+}
+
+func isWithheldOrUnavailableEvidence(it factItem) bool {
+	combined := strings.ToLower(strings.Join([]string{it.Summary, it.Detail, it.Evidence}, "\n"))
+	for _, marker := range []string{
+		"withheld",
+		"unavailable",
+		"被扣留",
+		"不可用",
+		"无法获取",
+		"证据缺失",
+		"证明缺失",
+		"材料缺失",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultIntent int64) (int64, error) {
@@ -2402,6 +2469,10 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	if len(invalIDs) > 0 && it.Category != "negative_result" {
 		return 0, fmt.Errorf("invalidates_finding_ids 仅在 category=\"negative_result\" 时可用")
 	}
+	resolveIDs := uniqueIDs(pidList(it.ResolvesFactIDs))
+	if it.Category == "negative_result" && len(resolveIDs) == 0 && isWithheldOrUnavailableEvidence(it) {
+		return 0, fmt.Errorf("record_fact 拒绝：被扣留（withheld）、不可用（unavailable）或无法获取的证据/证明材料不能记为 category=\"negative_result\"（证据缺失不等于阴性排除）；请改用 category=\"scope_limit\" 记录该可用性阻塞")
+	}
 	for _, fid := range invalIDs {
 		fn, err := t.ts.GetNodeCtx(ctx, fid)
 		if err != nil {
@@ -2410,6 +2481,30 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		}
 		if fn == nil || fn.Kind != db.KindFinding {
 			return 0, fmt.Errorf("invalidates_finding_ids 中的 #%d 不是本任务的 finding 节点", fid)
+		}
+	}
+	if len(resolveIDs) > 0 {
+		if it.Category == "scope_limit" || it.Category == "cleanup_status" {
+			return 0, fmt.Errorf("resolves_fact_ids 不能在 category=%q 时使用", it.Category)
+		}
+		if !strings.EqualFold(strings.TrimSpace(it.Confidence), "observed") {
+			return 0, fmt.Errorf("resolves_fact_ids 仅在 confidence=\"observed\" 时可用")
+		}
+		for _, fid := range resolveIDs {
+			fn, err := t.ts.GetNodeCtx(ctx, fid)
+			if err != nil {
+				t.countWrites(WriteCounts{Failures: 1})
+				return 0, fmt.Errorf("lookup fact %d to resolve: %w", fid, err)
+			}
+			if fn == nil || fn.Kind != db.KindFact {
+				return 0, fmt.Errorf("resolves_fact_ids 中的 #%d 不是本任务的 fact 节点", fid)
+			}
+			var p struct {
+				Category string `json:"category"`
+			}
+			if json.Unmarshal(fn.Payload, &p) != nil || !strings.EqualFold(strings.TrimSpace(p.Category), "scope_limit") {
+				return 0, fmt.Errorf("resolves_fact_ids 中的 #%d 不是 scope_limit 阻塞事实", fid)
+			}
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
@@ -2443,6 +2538,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	}
 	if len(invalIDs) > 0 {
 		payload["invalidates_finding_ids"] = invalIDs
+	}
+	if len(resolveIDs) > 0 {
+		payload["resolves_fact_ids"] = resolveIDs
 	}
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
@@ -2511,6 +2609,8 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
+	// Resolution of scope_limit blockers is derived from live facts carrying
+	// resolves_fact_ids in payload, so no mutation of the blocker row is needed.
 	id, err := t.ts.AddFactCtx(ctx, payload, t.worker, factAssets, intent)
 	if err != nil {
 		if !isClientEvidenceInputError(err) {
@@ -2593,7 +2693,9 @@ func isClientEvidenceInputError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "intent_id 必须是本任务的意图") ||
 		strings.Contains(msg, "漏洞所属任务与探索记录不匹配") ||
-		strings.Contains(msg, "invalidates_finding_ids")
+		strings.Contains(msg, "invalidates_finding_ids") ||
+		strings.Contains(msg, "resolves_fact_ids") ||
+		strings.Contains(msg, "不能记为 category=\"negative_result\"")
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
@@ -2608,11 +2710,12 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"route_key":               str("可选：本结论对应的路由/路径标识（route_key）；省略时若传了 intent_id 自动继承该意图的 route_key。记录 category=negative_result 时请明确锚定到所测方向"),
 		"route_layer":             str("可选：host_liveness|transport|access_channel；省略时若传了 intent_id 自动继承该意图的 route_layer"),
 		"chain_tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本结论对应的方向标签（chain_tags）；省略时若传了 intent_id 自动继承该意图的 chain_tags"},
-		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：negative_result=对已实际观测到的方向/控制项确认无异常（洁净对照务必标 negative_result 而非留空）；scope_limit=所需证明/通道/视图被扣留、不可达或缺失（不可达/被扣留项严禁标 negative_result）；cleanup_status=清理状态；evidence=支撑证据。确认存在漏洞或策略/权限/可见性/分类不一致时必须用 report_finding 单独登记，不可仅记为 evidence。"},
+		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：negative_result=对已实际观测到的方向/控制项确认无异常/无漏洞的阴性结果（洁净对照务必标 negative_result 而非留空；严禁用于被扣留/不可用/缺失证据）；scope_limit=授权/范围限制或所需证明/通道/视图缺失、被扣留（withheld/unavailable）、不可达等可用性阻塞；cleanup_status=清理状态；evidence=支撑证据。省略表示 general 普通事实；确认存在漏洞或策略/权限/可见性/分类不一致时必须用 report_finding 单独登记，不可仅记为 evidence。"},
 		"evidence_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：支撑结论的已有证据记录 ID 或工件引用，保留可恢复的准确标识；不要编造。"},
 		"artifact_paths":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本事实依赖的跨单兵制品绝对路径，且文件已经放在任务 shared/ 目录（SSH 私钥、路由表、字典）。下游意图的进场预塞会原样带上这些路径。"},
 		"subject_provenance":      map[string]any{"type": "string", "enum": []string{"target_native", "worker_created", "platform_created", "unknown"}, "description": "证据主体来源。worker/platform 制品不能当作目标原生机制或目标完成证据；不确定填 unknown。"},
 		"invalidates_finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 category=negative_result 时可用）：被本否定事实推翻/证伪的本任务 finding 节点 id 列表；系统会将对应 finding 状态置为 dismissed 并关联否定证据。"},
+		"resolves_fact_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "可选（仅 confidence=observed 且非 scope_limit/cleanup_status 时可用）：被本条新观测解除的旧 scope_limit 阻塞事实节点 id 列表；只要本条新观测事实有效，对应阻塞即视为已解除。"},
 	}
 	props := make(map[string]any, len(itemProps)+1)
 	for key, value := range itemProps {
@@ -2622,7 +2725,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括指纹/枚举等【正向结论】，和'端口关闭'/'参数不可注入'/'未发现登录入口'等【否定结论】。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
-		"★关键事实用 category 标记：negative_result=否定结果，scope_limit=授权/范围限制，cleanup_status=清理完成或遗留状态，evidence=关键证据；省略为 general。evidence_ids 填已有证据 ID/工件引用，便于恢复原文。这些事实优先进入 worker 进场上下文；漏洞发现始终是独立 finding 节点，请用 report_finding，不要用 category 替代。\n"+
+		"★关键事实用 category 标记：negative_result=已实际观测并证实无异常/无漏洞的否定结果（严禁把被扣留 withheld / 不可用 unavailable / 缺失证据记为 negative_result），scope_limit=授权/范围限制或证据被扣留/不可用/不可达等可用性阻塞，cleanup_status=清理完成或遗留状态，evidence=关键证据；省略为 general。evidence_ids 填已有证据 ID/工件引用，便于恢复原文。这些事实优先进入 worker 进场上下文；漏洞发现始终是独立 finding 节点，请用 report_finding，不要用 category 替代。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
 		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
