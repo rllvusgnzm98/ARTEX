@@ -50,6 +50,7 @@ services:
       dockerfile: Dockerfile.p0-judge
       args:
         GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    user: "${BENCH_UID_GID:-65532:65532}"
     command:
       - proxy-model
       - -listen=:3425
@@ -138,6 +139,7 @@ services:
       dockerfile: Dockerfile.p0-judge
       args:
         GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    user: "${BENCH_UID_GID:-65532:65532}"
     profiles: ["export"]
     volumes:
       - type: bind

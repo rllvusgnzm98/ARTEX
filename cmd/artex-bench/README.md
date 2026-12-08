@@ -59,9 +59,10 @@ Point `model-proxy` at your host OpenAI-compatible endpoint using either:
 2. **Unix domain socket relay** (when the host proxy listens strictly on `127.0.0.1:3425` and you do not want to expose it on `0.0.0.0`):
    ```sh
    SOCK_DIR=$(mktemp -d /tmp/artex-model-sock.XXXXXX)
-   chmod 755 "$SOCK_DIR"
-   socat UNIX-LISTEN:"$SOCK_DIR/upstream.sock",fork,mode=666 TCP:127.0.0.1:3425 &
+   chmod 700 "$SOCK_DIR"
+   socat UNIX-LISTEN:"$SOCK_DIR/upstream.sock",fork,mode=600 TCP:127.0.0.1:3425 &
    SOCAT_PID=$!
+   export BENCH_UID_GID="$(id -u):$(id -g)"
    export BENCH_MODEL_SOCKET_DIR="$SOCK_DIR"
    export BENCH_MODEL_UPSTREAM="unix:///run/model-proxy/upstream.sock"
    ```
@@ -73,6 +74,7 @@ export BENCH_SCENARIO=linked-record-review
 export BENCH_STEP=1
 export BENCH_MANIFEST_DIR="$RETURNS/$BENCH_SCENARIO"
 export BENCH_PROJECT="p0-iso-${BENCH_SCENARIO}-$(date +%s)"
+export BENCH_UID_GID="$(id -u):$(id -g)"
 mkdir -p "$BENCH_MANIFEST_DIR"
 
 # 1. Start db, fixture, model-proxy, run the pre-run isolation probe, and start
