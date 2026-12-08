@@ -240,6 +240,7 @@ func (s *ExplorationStore) RecordDirectionObservationCtx(ctx context.Context, di
 	if obs == "" {
 		return nil, errors.New("observation required")
 	}
+	prev, _ := s.GetDirectionCtx(ctx, directionID)
 	d, err := scanDirectionEntry(s.db.QueryRowContext(ctx, `
 UPDATE direction_ledger
 SET observation = $3,
@@ -252,6 +253,10 @@ WHERE id = $1 AND exploration_id = $2
 RETURNING `+directionLedgerCols, directionID, s.ID(), obs, factID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("direction #%d not found", directionID)
+	}
+	if err == nil && prev != nil && prev.Observation != "" && prev.Observation != obs &&
+		prev.ReconciledNodeID > 0 && (prev.ReconciledKind == "negative_result" || prev.ReconciledKind == "scope_limit") {
+		_ = s.SetNodeStateCtx(ctx, prev.ReconciledNodeID, "dismissed")
 	}
 	return d, err
 }
