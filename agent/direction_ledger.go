@@ -222,6 +222,9 @@ func directionMatchesFinding(d *db.DirectionEntry, f db.DirectionFindingRef) boo
 	if d == nil {
 		return false
 	}
+	if d.RouteLayer != "" && f.RouteLayer != "" && !strings.EqualFold(d.RouteLayer, f.RouteLayer) {
+		return false
+	}
 	if d.RouteKey != "" {
 		if f.RouteKey != d.RouteKey {
 			return false
