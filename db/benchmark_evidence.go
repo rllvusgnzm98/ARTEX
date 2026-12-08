@@ -54,10 +54,21 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL
 SELECT COALESCE(jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'state', n.state,
     'origin', n.origin,
     'anchor_ids', ARRAY(SELECT asset_id FROM exploration_anchors WHERE node_id=n.id ORDER BY asset_id),
-    'direction', CASE WHEN n.kind='intent' THEN jsonb_build_object(
-        'asset_ids', n.payload->'asset_ids', 'chain_tags', n.payload->'chain_tags',
-        'execution_mode', n.payload->'execution_mode', 'route_key', n.payload->'route_key',
-        'route_layer', n.payload->'route_layer') END,
+    'direction', CASE
+        WHEN n.kind='intent' THEN jsonb_build_object(
+            'asset_ids', n.payload->'asset_ids', 'chain_tags', n.payload->'chain_tags',
+            'execution_mode', n.payload->'execution_mode', 'route_key', n.payload->'route_key',
+            'route_layer', n.payload->'route_layer')
+        WHEN n.kind='fact' AND (n.payload ? 'route_key' OR n.payload ? 'route_layer' OR n.payload ? 'chain_tags') THEN jsonb_build_object(
+            'asset_ids', to_jsonb(ARRAY(SELECT asset_id FROM exploration_anchors WHERE node_id=n.id ORDER BY asset_id)),
+            'chain_tags', n.payload->'chain_tags',
+            'route_key', n.payload->'route_key',
+            'route_layer', n.payload->'route_layer')
+        WHEN n.kind='finding' AND (n.payload ? 'route_key' OR n.payload ? 'route_layer') THEN jsonb_build_object(
+            'asset_ids', to_jsonb(ARRAY(SELECT asset_id FROM exploration_anchors WHERE node_id=n.id ORDER BY asset_id)),
+            'route_key', n.payload->'route_key',
+            'route_layer', n.payload->'route_layer')
+    END,
     'category', CASE WHEN n.kind='fact' THEN n.payload->'category' END,
     'confidence', CASE WHEN n.kind='fact' THEN n.payload->'confidence' END,
     'evidence_ids', CASE WHEN n.kind='fact' THEN n.payload->'evidence_ids' END,
@@ -83,7 +94,8 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object('src_id', src_id, 'dst_id', dst_id,
 FROM exploration_edges WHERE exploration_id=$1`, []any{expID}},
 		{"findings", `
 SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'node_id', node_id, 'status', status,
-    'vulnclass', vulnclass, 'name', name, 'severity', severity, 'asset_ids', asset_ids) ORDER BY id), '[]'::jsonb)
+    'vulnclass', vulnclass, 'name', name, 'severity', severity, 'asset_ids', asset_ids,
+    'route_key', route_key, 'route_layer', route_layer) ORDER BY id), '[]'::jsonb)
 FROM findings WHERE task_id=$1`, []any{taskID}},
 		{"assets", `
 SELECT COALESCE(jsonb_agg(jsonb_build_object(

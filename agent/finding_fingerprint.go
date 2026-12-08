@@ -91,6 +91,7 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 			Name      string `json:"name"`
 			Summary   string `json:"summary"`
 			Status    string `json:"status"`
+			RouteKey  string `json:"route_key"`
 			Evidence  struct {
 				PoC string `json:"poc"`
 			} `json:"evidence"`
@@ -101,12 +102,17 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		if db.IsDismissedFindingStatus(payload.Status) {
 			continue
 		}
+		routeKey := m.RouteKey
+		if routeKey == "" {
+			routeKey = payload.RouteKey
+		}
 		existingFP := FindingFingerprint(db.RecordFindingInput{
 			VulnClass: payload.VulnClass,
 			Name:      payload.Name,
 			Summary:   payload.Summary,
 			Evidence:  payload.Evidence.PoC,
 			AssetIDs:  m.AssetIDs,
+			RouteKey:  routeKey,
 		})
 		if existingFP != "" && existingFP == candFP {
 			log.Printf("[dedup] deterministic fingerprint matched finding_id=%d node_id=%d fp=%s cross_task=%t",

@@ -1350,7 +1350,13 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 	if err != nil {
 		return 0, false, err
 	}
-	matched := make([]int64, 0, len(intents))
+	type activeIntent struct {
+		id         int64
+		tags       string
+		routeKey   string
+		routeLayer string
+	}
+	active := make([]activeIntent, 0, len(intents))
 	for _, n := range intents {
 		if n.State == "deleted" {
 			continue
@@ -1363,28 +1369,23 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 			ExecutionMode string   `json:"execution_mode"`
 		}
 		_ = json.Unmarshal(n.Payload, &p)
-		if int64SetKey(p.AssetIDs) != wantAnchors {
-			continue
-		}
-		if strings.Join(p.ChainTags, "\x1f") != wantTags {
-			continue
-		}
-		if strings.TrimSpace(p.RouteKey) != wantRouteKey {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(p.RouteLayer)) != wantRouteLayer {
-			continue
-		}
-		matched = append(matched, n.ID)
-		if targetFacingExecMode(p.ExecutionMode) {
-			priorIntents++
+		itTags := strings.Join(p.ChainTags, "\x1f")
+		itRouteKey := strings.TrimSpace(p.RouteKey)
+		itRouteLayer := strings.ToLower(strings.TrimSpace(p.RouteLayer))
+		active = append(active, activeIntent{
+			id:         n.ID,
+			tags:       itTags,
+			routeKey:   itRouteKey,
+			routeLayer: itRouteLayer,
+		})
+		if int64SetKey(p.AssetIDs) == wantAnchors && itTags == wantTags && itRouteKey == wantRouteKey && itRouteLayer == wantRouteLayer {
+			if targetFacingExecMode(p.ExecutionMode) {
+				priorIntents++
+			}
 		}
 	}
-	if len(matched) == 0 {
-		return 0, false, nil
-	}
-	for _, iid := range matched {
-		factIDs, ferr := s.FactsYielded(iid)
+	for _, ai := range active {
+		factIDs, ferr := s.FactsYielded(ai.id)
 		if ferr != nil {
 			return priorIntents, false, ferr
 		}
@@ -1397,9 +1398,31 @@ func (s *ExplorationStore) DirectionNegativeRecheck(anchors []int64, chainTags [
 		}
 		negIDs := make([]int64, 0, len(facts))
 		for _, f := range facts {
-			if f.State == "confirmed" && qualifyingNegativeFact(f.Payload) {
-				negIDs = append(negIDs, f.ID)
+			if f.State != "confirmed" || !qualifyingNegativeFact(f.Payload) {
+				continue
 			}
+			var fp struct {
+				ChainTags  []string `json:"chain_tags"`
+				RouteKey   string   `json:"route_key"`
+				RouteLayer string   `json:"route_layer"`
+			}
+			_ = json.Unmarshal(f.Payload, &fp)
+			effTags := ai.tags
+			if len(fp.ChainTags) > 0 {
+				effTags = strings.Join(fp.ChainTags, "\x1f")
+			}
+			effRouteKey := ai.routeKey
+			if rk := strings.TrimSpace(fp.RouteKey); rk != "" {
+				effRouteKey = rk
+			}
+			effRouteLayer := ai.routeLayer
+			if rl := strings.ToLower(strings.TrimSpace(fp.RouteLayer)); rl != "" {
+				effRouteLayer = rl
+			}
+			if effTags != wantTags || effRouteKey != wantRouteKey || effRouteLayer != wantRouteLayer {
+				continue
+			}
+			negIDs = append(negIDs, f.ID)
 		}
 		if len(negIDs) == 0 {
 			continue

@@ -49,11 +49,11 @@ INSERT INTO task_scope(id, task_id, kind, collection_id, source) VALUES
  (4, 1, 'collection', 22, 'seed'), (3, 1, 'collection', 21, 'manual');
 INSERT INTO exploration_nodes(id, exploration_id, kind, state, payload) VALUES
  (1, 1, 'intent', 'done', '{"asset_ids":[12],"chain_tags":["audit"],"route_key":"fixture","route_layer":"access_channel","execution_mode":"analysis"}'),
- (2, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence":"text not exported","subject_provenance":"target_native","invalidates_finding_ids":[3]}'),
- (3, 1, 'finding', 'confirmed', '{}'),
+ (2, 1, 'fact', 'confirmed', '{"category":"negative_result","confidence":"observed","evidence":"text not exported","subject_provenance":"target_native","invalidates_finding_ids":[3],"chain_tags":["audit"],"route_key":"fixture","route_layer":"access_channel"}'),
+ (3, 1, 'finding', 'confirmed', '{"route_key":"fixture","route_layer":"access_channel"}'),
  (4, 1, 'goal', 'partial', '{"terminal_status":"partial","supporting_evidence_ids":[2,3],"unresolved_blockers":["missing attestation"],"required_external_condition":"attestation available","report_ready":false,"terminal_reason":"text not exported","report_summary":"text not exported"}'),
  (5, 1, 'digest', 'active', '{}');
-INSERT INTO exploration_anchors(node_id, asset_id) VALUES (1, 12), (2, 12);
+INSERT INTO exploration_anchors(node_id, asset_id) VALUES (1, 12), (2, 12), (3, 12);
 INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel)
  VALUES (1, 1, 2, 'yields'), (1, 1, 3, 'yields'), (1, 4, 1, 'spawns'), (1, 5, 2, 'covers');
 INSERT INTO objective_evidence(id, task_id, goal_node_id, evidence_node_id, proof_type, confidence, provenance, scope_status, artifact_ids, note)
@@ -61,7 +61,7 @@ INSERT INTO objective_evidence(id, task_id, goal_node_id, evidence_node_id, proo
  (2, 1, 4, 3, 'supports', 'observed', 'target_native', 'in_scope', '[8]', 'text not exported'),
  (1, 1, 4, 2, 'supports', 'observed', 'target_native', 'in_scope', '[7]', 'text not exported'),
  (3, 999, 9, 9, 'supports', 'observed', 'unknown', 'unknown', '[]', 'not this task');
-INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic', 'text not exported');
+INSERT INTO findings(task_id, node_id, name, evidence, asset_ids, route_key, route_layer) VALUES (1, 3, 'synthetic', 'text not exported', '[12]', 'fixture', 'access_channel');
 `)
 	evidence, err := readBenchmarkEvidence(ctx, tx, 1)
 	if err != nil {
@@ -74,7 +74,7 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 		"task":     {`"done"`},
 		"nodes":    {`"negative_result"`, `"observed"`, `"route_key": "fixture"`, `"terminal_status": "partial"`, `"has_evidence_text": true`},
 		"edges":    {`"yields"`},
-		"findings": {`"pending"`, `"synthetic"`},
+		"findings": {`"pending"`, `"synthetic"`, `"route_key": "fixture"`, `"route_layer": "access_channel"`},
 	} {
 		for _, part := range want {
 			if !bytes.Contains(evidence[key], []byte(part)) {
@@ -122,7 +122,13 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
  {"src_id":4,"dst_id":1,"rel":"spawns"},{"src_id":5,"dst_id":2,"rel":"covers"}
 ]`)
 	var nodes []struct {
-		ID                    int64    `json:"id"`
+		ID        int64 `json:"id"`
+		Direction *struct {
+			AssetIDs   []int64  `json:"asset_ids"`
+			ChainTags  []string `json:"chain_tags"`
+			RouteKey   string   `json:"route_key"`
+			RouteLayer string   `json:"route_layer"`
+		} `json:"direction"`
 		SupportingEvidenceIDs []int64  `json:"supporting_evidence_ids"`
 		InvalidatesFindingIDs []int64  `json:"invalidates_finding_ids"`
 		SubjectProvenance     string   `json:"subject_provenance"`
@@ -138,9 +144,15 @@ INSERT INTO findings(task_id, node_id, name, evidence) VALUES (1, 3, 'synthetic'
 	if len(nodes) != 4 || nodes[3].ID != 4 || !slices.Equal(nodes[3].SupportingEvidenceIDs, []int64{2, 3}) {
 		t.Fatalf("partial goal lost supporting evidence references: %s", evidence["nodes"])
 	}
-	fact, goal := nodes[1], nodes[3]
+	fact, findingNode, goal := nodes[1], nodes[2], nodes[3]
 	if fact.SubjectProvenance != "target_native" || !slices.Equal(fact.InvalidatesFindingIDs, []int64{3}) {
 		t.Errorf("missing fact provenance or invalidation: %+v", fact)
+	}
+	if fact.Direction == nil || !slices.Equal(fact.Direction.AssetIDs, []int64{12}) || !slices.Equal(fact.Direction.ChainTags, []string{"audit"}) || fact.Direction.RouteKey != "fixture" || fact.Direction.RouteLayer != "access_channel" {
+		t.Errorf("missing fact direction export: %+v", fact.Direction)
+	}
+	if findingNode.Direction == nil || !slices.Equal(findingNode.Direction.AssetIDs, []int64{12}) || findingNode.Direction.RouteKey != "fixture" || findingNode.Direction.RouteLayer != "access_channel" {
+		t.Errorf("missing finding direction export: %+v", findingNode.Direction)
 	}
 	if !slices.Equal(goal.UnresolvedBlockers, []string{"missing attestation"}) || goal.ExternalCondition != "attestation available" ||
 		goal.ReportReady == nil || *goal.ReportReady || !goal.HasTerminalReason || !goal.HasReportSummary {

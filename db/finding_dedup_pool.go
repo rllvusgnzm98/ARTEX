@@ -45,6 +45,9 @@ func FindingFingerprint(in RecordFindingInput) string {
 	if endpointKey == "" {
 		return ""
 	}
+	if rk := strings.TrimSpace(in.RouteKey); rk != "" {
+		endpointKey += "|route:" + rk
+	}
 	h := sha256.Sum256([]byte(vulnClass + "\x00" + assetKey + "\x00" + endpointKey))
 	return "fp:" + hex.EncodeToString(h[:16])
 }
@@ -243,6 +246,8 @@ func IsDismissedFindingStatus(status string) bool {
 }
 
 // FindingsSharingAssets 查询其他未删除任务中锚定到相同资产的漏洞节点（用于跨任务去重池）。
+// 仅按具备网络/实体标识的资产跨任务关联；纯名称逻辑 app 资产（无 domain/ip/url/bundle_id）
+// 不作为跨任务去重桥接，避免不同宿主机上同名逻辑资产误抑制彼此的独立漏洞。
 func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask int64, limit int) ([]*Node, error) {
 	if len(assetIDs) == 0 {
 		return nil, nil
@@ -250,9 +255,35 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 	if limit <= 0 {
 		limit = 50
 	}
-	ors := make([]string, 0, len(assetIDs))
+	concreteIDs := make([]int64, 0, len(assetIDs))
+	if rows, err := s.db.Query(
+		`SELECT id FROM assets
+		 WHERE id = ANY($1::bigint[])
+		   AND NOT (
+		     type = 'app'
+		     AND COALESCE(domain, '') = ''
+		     AND COALESCE(ip, '') = ''
+		     AND COALESCE(url, '') = ''
+		     AND COALESCE(bundle_id, '') = ''
+		   )`,
+		assetIDs,
+	); err == nil {
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err == nil {
+				concreteIDs = append(concreteIDs, id)
+			}
+		}
+		rows.Close()
+	} else {
+		concreteIDs = assetIDs
+	}
+	if len(concreteIDs) == 0 {
+		return nil, nil
+	}
+	ors := make([]string, 0, len(concreteIDs))
 	args := []any{excludeTask}
-	for _, id := range assetIDs {
+	for _, id := range concreteIDs {
 		args = append(args, "["+itoa(id)+"]")
 		ors = append(ors, "f.asset_ids @> $"+itoa(int64(len(args)))+"::jsonb")
 	}
@@ -293,6 +324,7 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 
 type FindingDedupMeta struct {
 	AssetIDs []int64
+	RouteKey string
 	Status   string
 }
 
@@ -319,7 +351,7 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 		return out, nil
 	}
 	rows, err := s.db.Query(
-		`SELECT id, COALESCE(asset_ids, '[]'::jsonb), COALESCE(status, 'pending') FROM findings WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
+		`SELECT id, COALESCE(asset_ids, '[]'::jsonb), COALESCE(route_key, ''), COALESCE(status, 'pending') FROM findings WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
 		args...,
 	)
 	if err != nil {
@@ -329,13 +361,13 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 	for rows.Next() {
 		var id int64
 		var rawAssets []byte
-		var status string
-		if err := rows.Scan(&id, &rawAssets, &status); err != nil {
+		var routeKey, status string
+		if err := rows.Scan(&id, &rawAssets, &routeKey, &status); err != nil {
 			return nil, err
 		}
 		var aids []int64
 		_ = json.Unmarshal(rawAssets, &aids)
-		out[id] = FindingDedupMeta{AssetIDs: aids, Status: status}
+		out[id] = FindingDedupMeta{AssetIDs: aids, RouteKey: routeKey, Status: status}
 	}
 	return out, rows.Err()
 }

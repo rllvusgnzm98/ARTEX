@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -141,9 +142,13 @@ func (s *AssetStore) CheckAssetsAuthorized(taskID int64, assetIDs []int64) ([]As
 	autoExpand := policy.ScopeExpansion == "auto"
 	out := make([]AssetScopeDecision, 0, len(assetIDs))
 	companyScope := map[int64]bool{}
+	hasAuthorizedScope := false
 	for _, r := range existing {
 		if r.Kind == "company" && r.CompanyID != nil {
 			companyScope[*r.CompanyID] = true
+		}
+		if r.Kind != "" && !strings.HasPrefix(r.Kind, "exclude_") {
+			hasAuthorizedScope = true
 		}
 	}
 	for _, id := range assetIDs {
@@ -154,6 +159,10 @@ func (s *AssetStore) CheckAssetsAuthorized(taskID int64, assetIDs []int64) ([]As
 		}
 		if a.CompanyID != nil && companyScope[*a.CompanyID] {
 			out = append(out, AssetScopeDecision{AssetID: id, Decision: "authorized", Kind: "company", Reason: "公司范围授权"})
+			continue
+		}
+		if hasAuthorizedScope && a.Type == "app" && a.IP == "" && a.Domain == "" && a.URL == "" && slices.Contains(a.TaskIDs, taskID) {
+			out = append(out, AssetScopeDecision{AssetID: id, Decision: "authorized", Kind: "app", Value: a.AppName, Reason: "任务内逻辑资产"})
 			continue
 		}
 		cand := assetScopeCandidate(taskID, a)

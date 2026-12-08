@@ -326,6 +326,8 @@ type FindingDTO struct {
 	SourceTaskID    string            `json:"source_task_id,omitempty"`
 	Inherited       bool              `json:"inherited,omitempty"`
 	Assets          []FindingAssetDTO `json:"assets,omitempty"`
+	RouteKey        string            `json:"route_key,omitempty"`
+	RouteLayer      string            `json:"route_layer,omitempty"`
 	TS              string            `json:"ts"`
 }
 
@@ -370,25 +372,29 @@ func assetLabel(a *db.Asset) string {
 // findingPayload mirrors the JSON written by the worker's report_finding tool
 // (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}}.
 type findingPayload struct {
-	VulnClass string          `json:"vulnclass"`
-	Name      string          `json:"name"`
-	Severity  string          `json:"severity"`
-	Summary   string          `json:"summary"`
-	Evidence  json.RawMessage `json:"evidence"`
+	VulnClass  string          `json:"vulnclass"`
+	Name       string          `json:"name"`
+	Severity   string          `json:"severity"`
+	Summary    string          `json:"summary"`
+	Evidence   json.RawMessage `json:"evidence"`
+	RouteKey   string          `json:"route_key,omitempty"`
+	RouteLayer string          `json:"route_layer,omitempty"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
 	d := FindingDTO{
-		ID:        i64s(n.ID),
-		VulnClass: p.VulnClass,
-		Name:      p.Name,
-		Severity:  p.Severity,
-		Status:    db.FindingPending,
-		Summary:   p.Summary,
-		Evidence:  rawString(p.Evidence),
-		TS:        rfc3339(n.CreatedAt),
+		ID:         i64s(n.ID),
+		VulnClass:  p.VulnClass,
+		Name:       p.Name,
+		Severity:   p.Severity,
+		Status:     db.FindingPending,
+		Summary:    p.Summary,
+		Evidence:   rawString(p.Evidence),
+		RouteKey:   p.RouteKey,
+		RouteLayer: p.RouteLayer,
+		TS:         rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
@@ -418,6 +424,12 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
+			if m.RouteKey != "" {
+				d.RouteKey = m.RouteKey
+			}
+			if m.RouteLayer != "" {
+				d.RouteLayer = m.RouteLayer
+			}
 		}
 		out = append(out, d)
 	}
@@ -448,14 +460,16 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
-		VulnClass: f.VulnClass,
-		Name:      f.Name,
-		Severity:  f.Severity,
-		Status:    status,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		VulnClass:  f.VulnClass,
+		Name:       f.Name,
+		Severity:   f.Severity,
+		Status:     status,
+		Summary:    f.Summary,
+		Evidence:   f.Evidence,
+		Report:     f.Report,
+		RouteKey:   f.RouteKey,
+		RouteLayer: f.RouteLayer,
+		TS:         rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {
