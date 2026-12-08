@@ -256,7 +256,15 @@ RETURNING `+directionLedgerCols, directionID, s.ID(), obs, factID))
 	}
 	if err == nil && prev != nil && prev.Observation != "" && prev.Observation != obs &&
 		prev.ReconciledNodeID > 0 && (prev.ReconciledKind == "negative_result" || prev.ReconciledKind == "scope_limit") {
-		_ = s.SetNodeStateCtx(ctx, prev.ReconciledNodeID, "dismissed")
+		var hasResolves bool
+		_ = s.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM exploration_edges
+    WHERE exploration_id = $1 AND src_id = $2 AND rel = 'resolves'
+)`, s.ID(), prev.ReconciledNodeID).Scan(&hasResolves)
+		if !hasResolves {
+			_ = s.SetNodeStateCtx(ctx, prev.ReconciledNodeID, "dismissed")
+		}
 	}
 	return d, err
 }
