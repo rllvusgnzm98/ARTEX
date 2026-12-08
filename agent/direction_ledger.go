@@ -75,6 +75,24 @@ func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64
 	}
 	if t.as != nil && len(assetIDs) > 0 {
 		if assets, err := t.as.GetByIDs(assetIDs); err == nil {
+			slices.SortFunc(assets, func(a, b *db.Asset) int {
+				if a == nil && b == nil {
+					return 0
+				}
+				if a == nil {
+					return 1
+				}
+				if b == nil {
+					return -1
+				}
+				if a.ID < b.ID {
+					return -1
+				}
+				if a.ID > b.ID {
+					return 1
+				}
+				return 0
+			})
 			for _, a := range assets {
 				if a != nil && a.Type == "app" && strings.TrimSpace(a.AppName) != "" {
 					return strings.TrimSpace(a.AppName)
