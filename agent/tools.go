@@ -2596,6 +2596,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 						!isUnreachableEvidenceText(it.Summary, it.Detail, it.Evidence)) {
 					return 0, fmt.Errorf("record_fact 拒绝：observation=%q 仅用于证据确实被扣留/拒绝访问/缺失或路径不可达的真实阻塞；你记录的内容表明该方向已读取且无异常，请改传 observation=\"absent\"", observation)
 				}
+				if it.Category == "" {
+					it.Category = "scope_limit"
+				}
 			}
 		}
 	}
