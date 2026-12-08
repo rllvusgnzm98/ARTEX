@@ -2080,14 +2080,16 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 			return fmt.Errorf("prove_goal 拒绝：origin 起点事实 #%d 不能作为目标达成证据", ev)
 		}
 		var fp struct {
-			Confidence string `json:"confidence"`
-			Category   string `json:"category"`
+			Confidence  string `json:"confidence"`
+			Category    string `json:"category"`
+			Observation string `json:"observation"`
 		}
 		_ = json.Unmarshal(evidenceNode.Payload, &fp)
 		if !strings.EqualFold(strings.TrimSpace(fp.Confidence), "observed") {
 			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 confidence=%q 不是 \"observed\"，不能作为目标达成的实锤证据（请提供直接观测到的 observed 事实或已确认的 finding）", ev, strings.TrimSpace(fp.Confidence))
 		}
-		switch strings.ToLower(strings.TrimSpace(fp.Category)) {
+		cat := strings.ToLower(strings.TrimSpace(fp.Category))
+		switch cat {
 		case "scope_limit":
 			return fmt.Errorf("prove_goal 拒绝：fact #%d 的 category=\"scope_limit\" 属于范围/可用性阻塞记录，不能证明目标达成；若关键证据缺失、被扣留或外部条件不可用，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", ev)
 		case "cleanup_status":
@@ -2095,6 +2097,12 @@ func (t *ToolSet) validateProveGoalEvidence(ev int64, evidenceNode *db.Node) err
 		case "negative_result":
 			if err := t.validateNegativeProveGoal(ev); err != nil {
 				return err
+			}
+		default:
+			if DirectionLedgerEnabled() && strings.EqualFold(strings.TrimSpace(fp.Observation), "absent") {
+				if err := t.validateNegativeProveGoal(ev); err != nil {
+					return err
+				}
 			}
 		}
 	}
