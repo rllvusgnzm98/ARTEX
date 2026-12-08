@@ -766,3 +766,152 @@ func TestDirectionLedgerR3Regression_SameNamedViews(t *testing.T) {
 		t.Fatalf("unexpected primary negative_result: route_key=%q assets=%v (want primary-entries, catalogID=%d)", rk, aids, catalogID)
 	}
 }
+
+func TestDirectionLedgerReviewEdgeCases(t *testing.T) {
+	t.Run("distinct hosts with asset_ids only do not merge", func(t *testing.T) {
+		h := newLedgerHarness(t, "Check two independent hosts", true)
+		host1 := mkAsset(t, h.d, "host1.route.test")
+		host2 := mkAsset(t, h.d, "host2.route.test")
+
+		raw1, _ := json.Marshal(map[string]any{
+			"summary":     "Check host1",
+			"asset_ids":   []int64{host1},
+			"route_key":   "http",
+			"route_layer": "transport",
+		})
+		res1, err := h.planner.addIntent().Call(context.Background(), raw1, nil)
+		if err != nil || res1.IsError {
+			t.Fatalf("add_intent host1 failed: %v %s", err, toolResultText(res1))
+		}
+		raw2, _ := json.Marshal(map[string]any{
+			"summary":     "Check host2",
+			"asset_ids":   []int64{host2},
+			"route_key":   "http",
+			"route_layer": "transport",
+		})
+		res2, err := h.planner.addIntent().Call(context.Background(), raw2, nil)
+		if err != nil || res2.IsError {
+			t.Fatalf("add_intent host2 failed: %v %s", err, toolResultText(res2))
+		}
+		dirs, err := h.store.ListDirectionsCtx(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dirs) != 2 {
+			t.Fatalf("expected 2 distinct host directions, got %d: %+v", len(dirs), dirs)
+		}
+	})
+
+	t.Run("distinct route_layers on same asset and route_key stay isolated", func(t *testing.T) {
+		h := newLedgerHarness(t, "Check transport vs access_channel layers", true)
+		iTrans := h.addIntent("Check transport layer", "gateway", "api", "transport", "Transport check?")
+		iAccess := h.addIntent("Check access_channel layer", "gateway", "api", "access_channel", "Access check?")
+
+		if msg, isErr := h.reportFinding(map[string]any{
+			"vulnclass":   "TLS",
+			"name":        "Transport weakness",
+			"severity":    "medium",
+			"summary":     "TLS issue on transport layer",
+			"evidence":    "TLSv1.0 accepted",
+			"intent_id":   iTrans,
+			"route_key":   "api",
+			"route_layer": "transport",
+		}); isErr {
+			t.Fatalf("report_finding transport failed: %s", msg)
+		}
+
+		// Record observation=present on access_channel layer (no finding reported on access_channel yet)
+		accessFact, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Access control bypass on api access_channel",
+			"evidence":    "GET /api -> 200 without auth",
+			"observation": "present",
+			"intent_id":   iAccess,
+			"route_key":   "api",
+			"route_layer": "access_channel",
+		})
+		if isErr {
+			t.Fatalf("record_fact access_channel failed: %s", msg)
+		}
+		h.finishIntent(iTrans)
+		h.finishIntent(iAccess)
+
+		if pmsg, pisErr := h.proveGoal(accessFact, "both layers verified"); pisErr {
+			t.Fatalf("prove_goal failed: %s", pmsg)
+		}
+		// Reconciler must create a second pending finding for access_channel instead of reusing transport finding.
+		findings := h.findings()
+		if len(findings) != 2 {
+			t.Fatalf("expected 2 findings (one per route_layer), got %d: %+v", len(findings), findings)
+		}
+	})
+
+	t.Run("inferred absent preserves confidence and recheck dismisses old negative_result", func(t *testing.T) {
+		h := newLedgerHarness(t, "Check inferred absent and recheck transition", true)
+		intentID := h.addIntent("Check portal view", "portal", "entries", "access_channel", "Any issue on entries?")
+
+		_, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Likely clean based on partial check",
+			"evidence":    "sampled 1 page",
+			"confidence":  "inferred",
+			"observation": "absent",
+			"intent_id":   intentID,
+		})
+		if isErr {
+			t.Fatalf("record_fact inferred absent failed: %s", msg)
+		}
+		if _, err := h.planner.ReconcileDirectionsCtx(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		negs := h.activeFactsByCategory("negative_result")
+		if len(negs) != 1 {
+			t.Fatalf("expected 1 negative_result, got %d", len(negs))
+		}
+		var np struct {
+			Confidence string `json:"confidence"`
+		}
+		_ = json.Unmarshal(negs[0].Payload, &np)
+		if np.Confidence != "inferred" {
+			t.Fatalf("reconciled negative_result confidence = %q, want %q", np.Confidence, "inferred")
+		}
+
+		// Recheck changes observation to present -> prior negative_result must be dismissed
+		presentFact, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Recheck found restricted entry exposed",
+			"evidence":    "GET /portal/entries?page=2 -> leak",
+			"confidence":  "observed",
+			"observation": "present",
+			"intent_id":   intentID,
+		})
+		if isErr {
+			t.Fatalf("record_fact recheck present failed: %s", msg)
+		}
+		h.finishIntent(intentID)
+		if pmsg, pisErr := h.proveGoal(presentFact, "recheck confirmed present"); pisErr {
+			t.Fatalf("prove_goal failed: %s", pmsg)
+		}
+		if activeNegs := h.activeFactsByCategory("negative_result"); len(activeNegs) != 0 {
+			t.Fatalf("expected 0 active negative_result after recheck to present, got %d", len(activeNegs))
+		}
+		if len(h.findings()) != 1 {
+			t.Fatalf("expected 1 finding after recheck to present, got %d", len(h.findings()))
+		}
+	})
+
+	t.Run("absent observation fact enforces negative proof active-intent guard", func(t *testing.T) {
+		h := newLedgerHarness(t, "Check absent observation enforces negative proof guards", true)
+		intentID := h.addIntent("Check control view", "control", "summary", "access_channel", "Is summary clean?")
+		obsFact, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Control summary looks clean",
+			"evidence":    "GET /control/summary -> clean",
+			"observation": "absent",
+			"intent_id":   intentID,
+		})
+		if isErr {
+			t.Fatalf("record_fact failed: %s", msg)
+		}
+		// Do NOT finish intentID -> active intent must cause prove_goal to refuse met
+		if pmsg, pisErr := h.proveGoal(obsFact, "attempt met while intent still open"); !pisErr {
+			t.Fatalf("expected prove_goal to refuse absent observation while intent is active, got: %s", pmsg)
+		}
+	})
+}

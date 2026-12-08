@@ -2724,7 +2724,7 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		factAssets = uniqueIDs(append(factAssets, resolved...))
 	}
 	if DirectionLedgerEnabled() && len(explicitRouteMatches) > 0 {
-		ledgerDir = pickDirectionMatch(explicitRouteMatches, t.resolveLogicalAssetLabel(it.AssetNames, factAssets), routeLayer, factAssets, ledgerDir)
+		ledgerDir = pickDirectionMatch(explicitRouteMatches, t.resolveLogicalAssetLabel(it.AssetNames, factAssets), it.RouteLayer, factAssets, ledgerDir)
 	}
 	if routeKey == "" {
 		if ledgerDir != nil && ledgerDir.RouteKey != "" {
