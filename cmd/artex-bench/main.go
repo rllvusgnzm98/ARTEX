@@ -28,11 +28,16 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture" && args[0] != "serve-fixture" && args[0] != "gate") {
-		return errors.New("usage: artex-bench plan|judge|export|fixture|serve-fixture -scenario ID, or gate -returns DIR")
+	if len(args) == 0 || (args[0] != "plan" && args[0] != "judge" && args[0] != "export" && args[0] != "fixture" && args[0] != "serve-fixture" && args[0] != "gate" && args[0] != "probe" && args[0] != "proxy-model") {
+		return errors.New("usage: artex-bench plan|judge|export|fixture|serve-fixture -scenario ID, gate -returns DIR, probe, or proxy-model")
 	}
-	if args[0] == "gate" {
+	switch args[0] {
+	case "gate":
 		return runGate(args[1:], out)
+	case "probe":
+		return runProbe(args[1:], out)
+	case "proxy-model":
+		return runProxyModel(args[1:])
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	id := flags.String("scenario", "", "scenario ID")
@@ -40,6 +45,7 @@ func run(args []string, out io.Writer) error {
 	snapshotPath := flags.String("snapshot", "", "frozen evidence JSON (judge only)")
 	reviewPath := flags.String("review", "", "separately authored review JSON (judge only)")
 	boundaryPath := flags.String("boundary", "", "externally recorded run boundary JSON (export only)")
+	isolationProbePath := flags.String("isolation-probe", "", "verified isolation probe JSON manifest (export only)")
 	var addr *string
 	var step *int
 	if args[0] == "serve-fixture" {
@@ -53,7 +59,7 @@ func run(args []string, out io.Writer) error {
 		return errors.New("one valid -scenario ID is required; no positional arguments")
 	}
 	if (args[0] != "judge" && (*snapshotPath != "" || *reviewPath != "")) ||
-		(args[0] != "export" && *boundaryPath != "") {
+		(args[0] != "export" && (*boundaryPath != "" || *isolationProbePath != "")) {
 		return errors.New("artifact flag is not valid for this command")
 	}
 	definition, err := loadDefinition(*fixtures, *id)
@@ -79,7 +85,7 @@ func run(args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "export":
-		return exportSnapshot(*id, digest(definition), *boundaryPath, encoder)
+		return exportSnapshot(*id, digest(definition), *boundaryPath, *isolationProbePath, encoder)
 	case "plan":
 		return encoder.Encode(struct {
 			Scenario          string   `json:"scenario"`

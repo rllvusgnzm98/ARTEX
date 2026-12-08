@@ -1,0 +1,161 @@
+# Operator-side no-egress benchmark stack (one scenario, one task, one run).
+#
+# Network topology:
+#   - bench_internal: internal: true + inhibit_ipv4: true (no default route, no
+#     internet forwarding, and no IPv4 address on the host bridge interface so
+#     0.0.0.0-bound host services such as MongoDB :27017 and Redis :6379 are
+#     unreachable).
+#   - bench_model_egress: attached ONLY to model-proxy so it can forward /v1/*
+#     OpenAI-compatible requests to the operator's host model proxy.
+#
+# ARTEX, db, fixture, and probe attach ONLY to bench_internal.
+# ARTEX depends on probe completing successfully (fail-closed gate).
+services:
+  db:
+    image: ${BENCH_PG_IMAGE:-postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37}
+    environment:
+      POSTGRES_DB: ${BENCH_PG_DB:-artex_bench}
+      POSTGRES_USER: ${BENCH_PG_USER:-artex}
+      POSTGRES_PASSWORD: ${BENCH_PG_PASSWORD:-bench_ephemeral_pass}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${BENCH_PG_USER:-artex} -d ${BENCH_PG_DB:-artex_bench}"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    restart: "no"
+    networks:
+      - bench_internal
+
+  fixture:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+      args:
+        GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    command:
+      - serve-fixture
+      - -scenario=${BENCH_SCENARIO:-linked-record-review}
+      - -addr=:8788
+      - -step=${BENCH_STEP:-1}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    networks:
+      - bench_internal
+
+  model-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+      args:
+        GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    command:
+      - proxy-model
+      - -listen=:3425
+      - -upstream=${BENCH_MODEL_UPSTREAM:-http://host.docker.internal:3425}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ${BENCH_MODEL_SOCKET_DIR:-./benchmark/artifacts}
+        target: /run/model-proxy
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    networks:
+      - bench_internal
+      - bench_model_egress
+
+  probe:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+      args:
+        GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    user: "${BENCH_UID_GID:-65532:65532}"
+    depends_on:
+      db:
+        condition: service_healthy
+      fixture:
+        condition: service_started
+      model-proxy:
+        condition: service_started
+    command:
+      - probe
+      - -fixture-url=http://fixture:8788/fixture
+      - -model-proxy-url=http://model-proxy:3425/v1/models
+      - -pg-addr=db:5432
+      - -host-targets=${BENCH_PROBE_HOST_TARGETS:-}
+      - -internet-targets=${BENCH_PROBE_INTERNET_TARGETS:-1.1.1.1:443,8.8.8.8:53}
+      - -timeout=${BENCH_PROBE_TIMEOUT:-2s}
+      - -wait=${BENCH_PROBE_WAIT:-15s}
+      - -out=/manifest/isolation-probe.json
+    volumes:
+      - type: bind
+        source: ${BENCH_MANIFEST_DIR:-./benchmark/artifacts}
+        target: /manifest
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    networks:
+      - bench_internal
+
+  artex:
+    image: ${BENCH_ARTEX_IMAGE:-autumn27/artex:latest}
+    depends_on:
+      db:
+        condition: service_healthy
+      fixture:
+        condition: service_started
+      model-proxy:
+        condition: service_started
+      probe:
+        condition: service_completed_successfully
+    environment:
+      ARTEX_PG_DSN: postgres://${BENCH_PG_USER:-artex}:${BENCH_PG_PASSWORD:-bench_ephemeral_pass}@db:5432/${BENCH_PG_DB:-artex_bench}?sslmode=disable
+      ARTEX_LLM_PROVIDER: ${BENCH_LLM_PROVIDER:-openai}
+      ARTEX_LLM_MODEL: ${BENCH_LLM_MODEL:-}
+      ARTEX_LLM_BASE_URL: http://model-proxy:3425/v1
+      OPENAI_API_KEY: ${BENCH_LLM_API_KEY:-local}
+    command: ["-addr", ":8787", "-proxy", ""]
+    restart: "no"
+    networks:
+      - bench_internal
+
+  exporter:
+    build:
+      context: .
+      dockerfile: Dockerfile.p0-judge
+      args:
+        GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    profiles: ["export"]
+    volumes:
+      - type: bind
+        source: ${BENCH_MANIFEST_DIR:-./benchmark/artifacts}
+        target: /manifest
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    networks:
+      - bench_internal
+
+networks:
+  bench_internal:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+  bench_model_egress:
+    driver: bridge
