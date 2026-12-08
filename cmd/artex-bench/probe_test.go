@@ -231,6 +231,25 @@ func TestModelProxyHandlerRestrictsToV1AndSupportsUnixSocket(t *testing.T) {
 		t.Fatalf("expected /secret to be 403, got %d", resp.StatusCode)
 	}
 
+	// Traversal and encoded-path escapes out of /v1 must be forbidden.
+	for _, bad := range []string{
+		"/v1/../secret",
+		"/v1/%2e%2e/secret",
+		"/v1/%2E%2E/secret",
+		"/v1/..%2fsecret",
+		"/v1/./models",
+		`/v1/..\secret`,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://model-proxy:3425"+bad, nil)
+		req.URL.Scheme = ""
+		req.URL.Host = ""
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected %q to be 403, got %d", bad, rec.Code)
+		}
+	}
+
 	// CONNECT must be forbidden.
 	req := httptest.NewRequest(http.MethodConnect, "example.com:443", nil)
 	rec := httptest.NewRecorder()

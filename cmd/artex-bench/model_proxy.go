@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
@@ -104,10 +105,30 @@ func newModelProxyHandler(upstream string) (http.Handler, error) {
 			http.Error(w, "forward proxy requests are forbidden", http.StatusForbidden)
 			return
 		}
-		if r.URL.Path != "/v1" && !strings.HasPrefix(r.URL.Path, "/v1/") {
+		if !allowedModelProxyPath(r.URL) {
 			http.Error(w, "only /v1/* OpenAI-compatible paths are allowed", http.StatusForbidden)
 			return
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil
+}
+
+func allowedModelProxyPath(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	rawLower := strings.ToLower(u.EscapedPath())
+	if strings.Contains(rawLower, "%2e") || strings.Contains(rawLower, "%2f") || strings.Contains(rawLower, "%5c") || strings.Contains(rawLower, `\`) {
+		return false
+	}
+	if strings.Contains(u.Path, `\`) {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(u.Path)
+	return cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/")
 }
