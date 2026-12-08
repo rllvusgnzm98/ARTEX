@@ -85,10 +85,13 @@ func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64
 					continue
 				}
 				switch {
+				case strings.TrimSpace(a.URL) != "":
+					if m := strings.TrimSpace(a.Method); m != "" {
+						return m + " " + strings.TrimSpace(a.URL)
+					}
+					return strings.TrimSpace(a.URL)
 				case strings.TrimSpace(a.Domain) != "":
 					return strings.TrimSpace(a.Domain)
-				case strings.TrimSpace(a.URL) != "":
-					return strings.TrimSpace(a.URL)
 				case strings.TrimSpace(a.IP) != "":
 					return strings.TrimSpace(a.IP)
 				default:
