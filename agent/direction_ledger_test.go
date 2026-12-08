@@ -1252,4 +1252,61 @@ func TestDirectionLedgerR4ReviewFixes(t *testing.T) {
 			t.Fatalf("expected 1 scope_limit for 404 attestation, got %d", got)
 		}
 	})
+
+	t.Run("recheck before reconciliation dismisses prior scope_limit observation, restricted noun stays clean, and record ID 410 is not HTTP 410", func(t *testing.T) {
+		h := newLedgerHarness(t, "Verify recheck dismissal and status code/noun boundaries", true)
+		intentID := h.addIntent("Check records view", "records", "entries", "access_channel", "Are restricted records clean?")
+
+		// 1. Initial unreachable before reconciliation creates a scope_limit observation fact
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "Records view temporarily unreachable",
+			"evidence":    "GET /records/entries -> connection refused",
+			"observation": "unreachable",
+			"intent_id":   intentID,
+		}); isErr {
+			t.Fatalf("initial unreachable failed: %s", msg)
+		}
+		if got := len(h.activeFactsByCategory("scope_limit")); got != 1 {
+			t.Fatalf("expected 1 active scope_limit before recheck, got %d", got)
+		}
+
+		// 2. "No issues with restricted records" with present must be rejected as clean
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "No issues with restricted records",
+			"evidence":    "GET /records/410 -> 200 OK",
+			"observation": "present",
+			"intent_id":   intentID,
+		}); !isErr || !strings.Contains(msg, "absent") {
+			t.Fatalf("expected clean 'No issues with restricted records' present rejection, got isErr=%v msg=%q", isErr, msg)
+		}
+
+		// 3. Record ID /records/410 with 200 OK mislabeled withheld must be rejected (410 is a path segment, not HTTP 410)
+		if _, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "No issues with restricted records",
+			"evidence":    "GET /records/410 -> 200 OK",
+			"observation": "withheld",
+			"intent_id":   intentID,
+		}); !isErr || !strings.Contains(msg, "absent") {
+			t.Fatalf("expected clean /records/410 withheld rejection, got isErr=%v msg=%q", isErr, msg)
+		}
+
+		// 4. Recheck succeeds with absent BEFORE reconciliation -> prior scope_limit must be dismissed and prove_goal succeeds!
+		okFact, msg, isErr := h.recordFact(map[string]any{
+			"summary":     "No issues with restricted records",
+			"evidence":    "GET /records/410 -> 200 OK",
+			"observation": "absent",
+			"intent_id":   intentID,
+		})
+		if isErr {
+			t.Fatalf("recheck absent failed: %s", msg)
+		}
+		h.finishIntent(intentID)
+
+		if got := len(h.activeFactsByCategory("scope_limit")); got != 0 {
+			t.Fatalf("expected 0 active scope_limit after pre-reconciliation recheck, got %d", got)
+		}
+		if pmsg, pisErr := h.proveGoal(okFact, "recheck cleared temporary unreachable"); pisErr {
+			t.Fatalf("prove_goal failed after recheck cleared unreachable: %s", pmsg)
+		}
+	})
 }

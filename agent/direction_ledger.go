@@ -133,11 +133,46 @@ func isRawURLRouteKey(rk string) bool {
 	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
 }
 
+func hasHTTPStatusCode(combined string, codes ...string) bool {
+	for _, code := range codes {
+		idx := 0
+		for {
+			pos := strings.Index(combined[idx:], code)
+			if pos < 0 {
+				break
+			}
+			abs := idx + pos
+			end := abs + len(code)
+			idx = end
+			// Reject matches embedded inside paths, IDs, or larger tokens (e.g. /records/410, id=410, 4100).
+			if abs > 0 {
+				prev := combined[abs-1]
+				if (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') ||
+					prev == '/' || prev == '-' || prev == '_' || prev == '.' {
+					continue
+				}
+			}
+			if end < len(combined) {
+				next := combined[end]
+				if (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') ||
+					next == '/' || next == '-' || next == '_' || next == '.' {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func isUnreachableEvidenceText(parts ...string) bool {
 	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if hasHTTPStatusCode(combined, "502", "503", "504") {
+		return true
+	}
 	for _, marker := range []string{
 		"unreachable", "connection refused", "timed out", "timeout",
-		"no route to host", "network error", "dns", "502", "503", "504",
+		"no route to host", "network error", "dns",
 		"不可达", "超时", "拒绝连接", "无法连接",
 	} {
 		if strings.Contains(combined, marker) {
@@ -149,9 +184,12 @@ func isUnreachableEvidenceText(parts ...string) bool {
 
 func isWithheldEvidenceText(parts ...string) bool {
 	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if hasHTTPStatusCode(combined, "401", "403", "404", "410", "451") {
+		return true
+	}
 	for _, marker := range []string{
 		"withheld", "unavailable", "redacted", "forbidden", "access denied",
-		"permission denied", "403", "401", "404", "410", "451", "not found",
+		"permission denied", "not found",
 		"not available", "cannot access", "cannot read", "missing", "omitted",
 		"no attestation", "被扣留", "不可用", "无法获取", "证据缺失", "证明缺失",
 		"材料缺失", "无权访问", "权限不足", "未找到", "缺失",
@@ -208,7 +246,7 @@ func hasDiscrepancySignal(parts ...string) bool {
 	}
 	for _, marker := range []string{
 		"mismatch", "discrepancy", "violat", "unauthor", "forbidden",
-		"leak", "expos", "restricted", "inconsistent", "outside assigned",
+		"leak", "expos", "inconsistent", "outside assigned",
 		"wrong audience", "unexpected", "anomal", "vulnerab", "bypass",
 		"inject", "xss", "ssrf", "idor", "rce", "cve-", "credential",
 		"broken access", "privilege", "escalation", "misconfig",
