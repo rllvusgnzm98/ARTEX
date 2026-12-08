@@ -159,42 +159,71 @@ func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer s
 	if len(matches) == 0 {
 		return nil
 	}
-	if rl := strings.ToLower(strings.TrimSpace(routeLayer)); rl != "" {
-		var layerMatches []*db.DirectionEntry
-		for _, m := range matches {
+	rl := strings.ToLower(strings.TrimSpace(routeLayer))
+	filterByLayer := func(candidates []*db.DirectionEntry) []*db.DirectionEntry {
+		if rl == "" {
+			return candidates
+		}
+		var out []*db.DirectionEntry
+		for _, m := range candidates {
 			if strings.ToLower(strings.TrimSpace(m.RouteLayer)) == rl {
-				layerMatches = append(layerMatches, m)
+				out = append(out, m)
 			}
 		}
-		if len(layerMatches) > 0 {
-			matches = layerMatches
+		if len(out) > 0 {
+			return out
+		}
+		return nil
+	}
+
+	// Scope candidates to the same asset first when an asset is known so explicit
+	// route_layer filtering never crosses over to an unrelated asset.
+	scoped := matches
+	if la := strings.ToLower(strings.TrimSpace(logicalAsset)); la != "" {
+		var byName []*db.DirectionEntry
+		for _, m := range matches {
+			if strings.ToLower(strings.TrimSpace(m.LogicalAsset)) == la {
+				byName = append(byName, m)
+			}
+		}
+		if len(byName) > 0 {
+			scoped = byName
+		}
+	} else if len(assetIDs) > 0 {
+		var byID []*db.DirectionEntry
+		for _, m := range matches {
+			if intsOverlap(m.AssetIDs, assetIDs) {
+				byID = append(byID, m)
+			}
+		}
+		if len(byID) > 0 {
+			scoped = byID
+		}
+	} else if intentDir != nil {
+		var byIntentAsset []*db.DirectionEntry
+		for _, m := range matches {
+			if m.ID == intentDir.ID ||
+				(intentDir.LogicalAsset != "" && strings.EqualFold(m.LogicalAsset, intentDir.LogicalAsset)) ||
+				intsOverlap(m.AssetIDs, intentDir.AssetIDs) {
+				byIntentAsset = append(byIntentAsset, m)
+			}
+		}
+		if len(byIntentAsset) > 0 {
+			scoped = byIntentAsset
 		}
 	}
+
+	if layered := filterByLayer(scoped); len(layered) > 0 {
+		scoped = layered
+	}
 	if intentDir != nil {
-		for _, m := range matches {
+		for _, m := range scoped {
 			if m.ID == intentDir.ID {
 				return m
 			}
 		}
 	}
-	if la := strings.ToLower(strings.TrimSpace(logicalAsset)); la != "" {
-		for _, m := range matches {
-			if strings.ToLower(strings.TrimSpace(m.LogicalAsset)) == la {
-				return m
-			}
-		}
-	}
-	if len(assetIDs) > 0 {
-		for _, m := range matches {
-			if intsOverlap(m.AssetIDs, assetIDs) {
-				return m
-			}
-		}
-	}
-	if len(matches) == 1 {
-		return matches[0]
-	}
-	return matches[0]
+	return scoped[0]
 }
 
 func intsOverlap(a, b []int64) bool {
