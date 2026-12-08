@@ -155,8 +155,14 @@ func hasHTTPStatusCode(combined string, codes ...string) bool {
 			if end < len(combined) {
 				next := combined[end]
 				if (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') ||
-					next == '/' || next == '-' || next == '_' || next == '.' {
+					next == '/' || next == '-' || next == '_' {
 					continue
+				}
+				if next == '.' && end+1 < len(combined) {
+					after := combined[end+1]
+					if (after >= '0' && after <= '9') || (after >= 'a' && after <= 'z') {
+						continue
+					}
 				}
 			}
 			return true
