@@ -363,3 +363,12 @@ func TestExecuteIsolationProbeSendsBearerTokenToModelProxy(t *testing.T) {
 		t.Fatal("probe report must not leak model API key")
 	}
 }
+
+func TestProbeUnreachableTargetsFailsClosedOnInvalidTarget(t *testing.T) {
+	for _, bad := range []string{"1.1.1.1", ":443", "1.1.1.1:0", "1.1.1.1:99999", "1.1.1.1:https"} {
+		check := probeUnreachableTargets(context.Background(), []string{bad}, 100*time.Millisecond)
+		if check.Passed {
+			t.Fatalf("expected invalid target %q to fail closed, got passed=true", bad)
+		}
+	}
+}

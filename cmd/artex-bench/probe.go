@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -224,6 +225,21 @@ func probeUnreachableTargets(ctx context.Context, targets []string, timeout time
 	}
 	dialer := net.Dialer{Timeout: timeout}
 	for _, target := range targets {
+		host, port, err := net.SplitHostPort(target)
+		portNum, portErr := strconv.Atoi(port)
+		if err != nil || strings.TrimSpace(host) == "" || portErr != nil || portNum < 1 || portNum > 65535 {
+			detail := "invalid host:port target"
+			if err != nil {
+				detail = fmt.Sprintf("invalid host:port target: %v", err)
+			}
+			check.Passed = false
+			check.Targets = append(check.Targets, isolationProbeTargetResult{
+				Target:    target,
+				Reachable: false,
+				Detail:    detail,
+			})
+			continue
+		}
 		conn, err := dialer.DialContext(ctx, "tcp", target)
 		if err == nil {
 			_ = conn.Close()
