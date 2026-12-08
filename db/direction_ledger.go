@@ -254,16 +254,36 @@ RETURNING `+directionLedgerCols, directionID, s.ID(), obs, factID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("direction #%d not found", directionID)
 	}
-	if err == nil && prev != nil && prev.Observation != "" && prev.Observation != obs &&
-		prev.ReconciledNodeID > 0 && (prev.ReconciledKind == "negative_result" || prev.ReconciledKind == "scope_limit") {
-		var hasResolves bool
-		_ = s.db.QueryRowContext(ctx, `
+	if err == nil && prev != nil && prev.Observation != "" && prev.Observation != obs {
+		dismissIfSupersedeable := func(nodeID int64, requireCategoryCheck bool) {
+			if nodeID <= 0 || nodeID == factID {
+				return
+			}
+			if requireCategoryCheck {
+				var cat string
+				_ = s.db.QueryRowContext(ctx, `
+SELECT COALESCE(payload->>'category', '')
+FROM exploration_nodes
+WHERE id = $1 AND exploration_id = $2`, nodeID, s.ID()).Scan(&cat)
+				if cat != "negative_result" && cat != "scope_limit" {
+					return
+				}
+			}
+			var hasResolves bool
+			_ = s.db.QueryRowContext(ctx, `
 SELECT EXISTS (
     SELECT 1 FROM exploration_edges
     WHERE exploration_id = $1 AND src_id = $2 AND rel = 'resolves'
-)`, s.ID(), prev.ReconciledNodeID).Scan(&hasResolves)
-		if !hasResolves {
-			_ = s.SetNodeStateCtx(ctx, prev.ReconciledNodeID, "dismissed")
+)`, s.ID(), nodeID).Scan(&hasResolves)
+			if !hasResolves {
+				_ = s.SetNodeStateCtx(ctx, nodeID, "dismissed")
+			}
+		}
+		if prev.ReconciledNodeID > 0 && (prev.ReconciledKind == "negative_result" || prev.ReconciledKind == "scope_limit") {
+			dismissIfSupersedeable(prev.ReconciledNodeID, false)
+		}
+		if prev.ObservationFactID > 0 && prev.ObservationFactID != prev.ReconciledNodeID {
+			dismissIfSupersedeable(prev.ObservationFactID, true)
 		}
 	}
 	return d, err
