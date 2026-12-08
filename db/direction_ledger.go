@@ -255,27 +255,41 @@ RETURNING `+directionLedgerCols, directionID, s.ID(), obs, factID))
 		return nil, fmt.Errorf("direction #%d not found", directionID)
 	}
 	if err == nil && prev != nil && prev.Observation != "" && prev.Observation != obs {
+		var newConf string
+		if factID > 0 {
+			_ = s.db.QueryRowContext(ctx, `
+SELECT LOWER(COALESCE(payload->>'confidence', ''))
+FROM exploration_nodes
+WHERE id = $1 AND exploration_id = $2`, factID, s.ID()).Scan(&newConf)
+		}
 		dismissIfSupersedeable := func(nodeID int64, requireCategoryCheck bool) {
 			if nodeID <= 0 || nodeID == factID {
 				return
 			}
-			if requireCategoryCheck {
-				var cat string
-				_ = s.db.QueryRowContext(ctx, `
-SELECT COALESCE(payload->>'category', '')
+			var cat string
+			var hasResolvesPayload bool
+			_ = s.db.QueryRowContext(ctx, `
+SELECT COALESCE(payload->>'category', ''),
+       (jsonb_typeof(payload->'resolves_fact_ids') = 'array' AND jsonb_array_length(payload->'resolves_fact_ids') > 0)
 FROM exploration_nodes
-WHERE id = $1 AND exploration_id = $2`, nodeID, s.ID()).Scan(&cat)
-				if cat != "negative_result" && cat != "scope_limit" {
-					return
-				}
+WHERE id = $1 AND exploration_id = $2`, nodeID, s.ID()).Scan(&cat, &hasResolvesPayload)
+			if requireCategoryCheck && cat != "negative_result" && cat != "scope_limit" {
+				return
 			}
-			var hasResolves bool
+			// Never let an inferred recheck clear a real scope_limit blocker.
+			if (cat == "scope_limit" || prev.ReconciledKind == "scope_limit") && newConf == "inferred" {
+				return
+			}
+			if hasResolvesPayload {
+				return
+			}
+			var hasResolvesEdge bool
 			_ = s.db.QueryRowContext(ctx, `
 SELECT EXISTS (
     SELECT 1 FROM exploration_edges
     WHERE exploration_id = $1 AND src_id = $2 AND rel = 'resolves'
-)`, s.ID(), nodeID).Scan(&hasResolves)
-			if !hasResolves {
+)`, s.ID(), nodeID).Scan(&hasResolvesEdge)
+			if !hasResolvesEdge {
 				_ = s.SetNodeStateCtx(ctx, nodeID, "dismissed")
 			}
 		}
