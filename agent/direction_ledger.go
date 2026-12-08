@@ -141,6 +141,30 @@ func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem,
 	if !t.shouldRegisterIntentDirection(it, logicalAsset) {
 		return nil, nil
 	}
+	routeKey := strings.TrimSpace(it.RouteKey)
+	routeLayer := strings.TrimSpace(it.RouteLayer)
+	if strings.EqualFold(strings.TrimSpace(it.ExecutionMode), "recovery") {
+		// Recovery intents may bind to an existing direction to re-observe it,
+		// but never create brand-new directions (e.g. standalone route probes).
+		dirs, err := t.ts.ListDirectionsCtx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var matches []*db.DirectionEntry
+		for _, d := range dirs {
+			if routeKey != "" {
+				if d.RouteKey == routeKey {
+					matches = append(matches, d)
+				}
+			} else if logicalAsset != "" && strings.EqualFold(d.LogicalAsset, logicalAsset) {
+				matches = append(matches, d)
+			}
+		}
+		if len(matches) == 0 {
+			return nil, nil
+		}
+		return pickDirectionMatch(matches, logicalAsset, routeLayer, anchors, nil), nil
+	}
 	question := strings.TrimSpace(it.Question)
 	if question == "" {
 		question = strings.TrimSpace(it.Summary)
@@ -149,8 +173,8 @@ func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem,
 		TaskID:       t.taskID,
 		LogicalAsset: logicalAsset,
 		AssetIDs:     anchors,
-		RouteKey:     strings.TrimSpace(it.RouteKey),
-		RouteLayer:   strings.TrimSpace(it.RouteLayer),
+		RouteKey:     routeKey,
+		RouteLayer:   routeLayer,
 		Question:     question,
 	})
 }
