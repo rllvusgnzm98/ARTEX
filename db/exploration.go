@@ -827,6 +827,32 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// ActiveFactsByCategory returns all non-dismissed, non-origin fact nodes
+// matching payload->>'category' (case-insensitive) that have not been resolved
+// by a live fact carrying their id in payload->'resolves_fact_ids', without a
+// recency cap. Because resolution is derived from live resolving facts rather
+// than mutating the original blocker row, hard-deleting a resolving intent
+// automatically restores the blocker and never leaves folded digests stale.
+func (s *ExplorationStore) ActiveFactsByCategory(category string) ([]*Node, error) {
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 AND state NOT IN ('dismissed', $3)
+  AND lower(COALESCE(payload->>'category','')) = lower($4)
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_nodes r
+    WHERE r.exploration_id = exploration_nodes.exploration_id
+      AND r.kind = $2
+      AND r.state NOT IN ('dismissed', $3)
+      AND jsonb_typeof(r.payload->'resolves_fact_ids') = 'array'
+      AND r.payload->'resolves_fact_ids' @> to_jsonb(exploration_nodes.id)
+  )
+ORDER BY id DESC`, s.expID, KindFact, StateOrigin, strings.TrimSpace(category))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // EntrySeedFacts reads one fact class without a recency cap. Key facts are read
 // independently so old restrictions and evidence cannot fall out of the seed.
 // Facts already covered by an active digest (digest --covers--> fact) are
@@ -838,15 +864,26 @@ WHERE exploration_id=$1 AND kind='fact' AND (
   OR CASE WHEN jsonb_typeof(payload->'evidence_ids')='array'
      THEN jsonb_array_length(payload->'evidence_ids')>0 ELSE false END
 )=$2
-AND NOT EXISTS (
-  SELECT 1 FROM exploration_edges e
-  JOIN exploration_nodes d ON d.id = e.src_id AND d.exploration_id = e.exploration_id
-  WHERE e.exploration_id = exploration_nodes.exploration_id
-    AND e.rel = 'covers'
-    AND e.dst_id = exploration_nodes.id
-    AND d.kind = 'digest'
-    AND d.state = 'active'
-)
+	AND NOT EXISTS (
+	  SELECT 1 FROM exploration_edges e
+	  JOIN exploration_nodes d ON d.id = e.src_id AND d.exploration_id = e.exploration_id
+	  WHERE e.exploration_id = exploration_nodes.exploration_id
+	    AND e.rel = 'covers'
+	    AND e.dst_id = exploration_nodes.id
+	    AND d.kind = 'digest'
+	    AND d.state = 'active'
+	)
+	AND NOT (
+	  lower(COALESCE(payload->>'category','')) = 'scope_limit'
+	  AND EXISTS (
+	    SELECT 1 FROM exploration_nodes r
+	    WHERE r.exploration_id = exploration_nodes.exploration_id
+	      AND r.kind = 'fact'
+	      AND r.state NOT IN ('dismissed', 'origin')
+	      AND jsonb_typeof(r.payload->'resolves_fact_ids') = 'array'
+	      AND r.payload->'resolves_fact_ids' @> to_jsonb(exploration_nodes.id)
+	  )
+	)
 ORDER BY id ASC`, s.expID, key)
 	if err != nil {
 		return nil, err

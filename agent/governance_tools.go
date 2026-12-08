@@ -654,12 +654,12 @@ func (t *ToolSet) objectiveEvidenceList() actool.CoreTool {
 }
 
 func (t *ToolSet) goalBlock() actool.CoreTool {
-	return t.writeExpTool("goal_block", "把无法继续推进的目标收进 blocked/partial/abandoned 终态，并写入 unresolved_blockers、required_external_condition、safe_next_action 与 report_ready 摘要。目标缺席/授权不足/预算熔断时必须用它收口，不能让 goal 永远 open。", obj(map[string]any{
+	return t.writeExpTool("goal_block", "把因真实外部阻塞或关键证据缺失/被扣留（withheld/unavailable）而无法完整判定的目标收进 blocked/partial/abandoned 终态，并写入 unresolved_blockers、required_external_condition、safe_next_action 与 report_ready 摘要。仅在目标缺席/证据被扣留或不可用/授权不足/预算熔断时使用；若目标全部预期视图与观测记录均已可用并核验完成（即使目标是静态/只读面或无活体利用接口的测试夹具），严禁用 partial 替代 met，请调用 prove_goal。", obj(map[string]any{
 		"goal_id":                     idp("目标节点 id"),
 		"status":                      str("blocked|partial|abandoned，默认 blocked"),
 		"reason":                      str("收口原因，必填"),
-		"unresolved_blockers":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"required_external_condition": str("继续推进需要的外部条件，例如目标主机恢复/授权批准"),
+		"unresolved_blockers":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "blocked/partial 终态必填：至少一条具体的未解除阻塞（如被扣留的证明材料、不可达主机、待批授权）"},
+		"required_external_condition": str("继续推进需要的外部条件，例如目标主机恢复/授权批准/补充被扣留材料"),
 		"safe_next_action":            str("条件满足后的安全下一动作"),
 		"supporting_evidence_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 		"report_ready":                map[string]any{"type": "boolean", "description": "当前证据是否足以写进报告"},
@@ -690,8 +690,14 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 		if strings.TrimSpace(a.Reason) == "" {
 			return actool.Errorf("reason 必填"), nil
 		}
-		if status == "blocked" && len(a.UnresolvedBlockers) == 0 {
-			return actool.Errorf("blocked 终态必须给出至少一条 unresolved_blockers（否则阻塞原因不可审计）"), nil
+		blockers := make([]string, 0, len(a.UnresolvedBlockers))
+		for _, b := range a.UnresolvedBlockers {
+			if s := strings.TrimSpace(b); s != "" {
+				blockers = append(blockers, s)
+			}
+		}
+		if (status == "blocked" || status == "partial") && len(blockers) == 0 {
+			return actool.Errorf(fmt.Sprintf("%s 终态必须给出至少一条非空 unresolved_blockers（仅当存在真实外部阻塞或关键证据缺失/被扣留/不可用时才用 goal_block；若目标视图均已可用并核验完成，即使目标为静态/只读面无活体利用接口，也应调用 prove_goal 标 met）", status)), nil
 		}
 		goal, err := t.ts.GetNodeCtx(ctx, a.GoalID)
 		if err != nil {
@@ -706,7 +712,7 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 		}
 		patch := map[string]any{
 			"terminal_reason":             strings.TrimSpace(a.Reason),
-			"unresolved_blockers":         a.UnresolvedBlockers,
+			"unresolved_blockers":         blockers,
 			"required_external_condition": strings.TrimSpace(a.RequiredExternalCondition),
 			"safe_next_action":            strings.TrimSpace(a.SafeNextAction),
 			"supporting_evidence_ids":     a.SupportingEvidenceIDs,

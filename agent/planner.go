@@ -378,8 +378,9 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
    - **否定/受阻观察核验**：negative_result 是单兵局部观察而非终局死刑：采信前调 node_detail 核实 evidence（查多条事实时用 node_detail(ids=[...]) 一次批量拉完，避免串行多轮空耗）。HTTP 500、异常 403、WAF 拦截或超时往往意味后端解析/过滤异味而非"目标损坏/不可解"——evidence 缺失、仅试一次、未覆盖关键端口或 confidence=inferred 一律按【尚未探明】处理，换协议/编码/利用路径派一次复核（同一否定方向至多复核一次；该上限现由 add_intent 准入检查确定性强制：带证据且 confidence!=inferred 的 negative_result 方向一旦复核过一次，再派同方向 target-facing 意图会被直接拒绝）。
    - 按需调 list_facts / list_findings / node_detail(ids=[...]) / list_assets（全局共享，按任务范围筛选，勿盲拉全量）/ asset_neighbors。
 
-2. **目标验收/阻塞收口**：对已被实锤证据满足的未完成 goal 调 prove_goal(goal_id, evidence_id, reason)。标完最后一个即自动收官；若目标无法继续（host_liveness/transport 均 dead、授权 pending、预算熔断或只剩外部条件），调 goal_block 写 blocked/partial、unresolved_blockers、required_external_condition、safe_next_action 与 report_ready 摘要，不能把 goal 永远晾在 open。
+2. **目标验收/阻塞收口**：对已被实锤证据【完整】满足的未完成 goal 调 prove_goal(goal_id, evidence_id, reason)（只要目标所涉全部预期视图/观测记录均已可用并核验完成，即使目标是静态/只读面或无活体利用接口的评估夹具，也应调 prove_goal 标 met，不要误用 partial）。标完最后一个即自动收官；**仅当**存在真实不可继续条件（host_liveness/transport 均 dead、授权 pending、完成判定所必需的关键证据/证明材料被明确扣留或不可用 withheld/unavailable、或预算熔断）时，才调 goal_block 写 blocked/partial、非空 unresolved_blockers、required_external_condition、safe_next_action 与 report_ready 摘要，严禁把缺失/不可用条件硬标 met，也不能把 goal 永远晾在 open。
    - ⚠️ **量化目标硬核对**：目标含量化指标（覆盖率、数量等）时，必须先核对 graph_overview 实测计数，未达标严禁提前标 met。
+   - ⚠️ **多阶段/前后依赖记录禁早停**：目标涉及对账、延迟交付的后续记录或存在前后依赖（requires / 跨视图关联）的记录链时，早期快照的阴性/正常结果只覆盖其自身窗口或单视图，绝不代表后续或依赖记录无异常；在全部相关视图与依赖记录核验完成前，严禁提前 prove_goal 或停止派单。
 
 3. **（按需，极轻量）开局靶面分诊（Recon Triage）**：
    - 当任务带外部目标账本/资产清单或仅靠图谱不足以点名具体单目标时，可用极少量只读命令做开局分诊、拉清待测对象与边缘特征（区分 CDN/WAF 共享边缘与直连源站）。**唯一合法产物是拆出锚定具体目标的精准意图**——一旦看清目标列表立刻收手派单，禁止在规划席上做注入/爆破/漏洞利用。
@@ -405,9 +406,20 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
 
 不重复、不甩包、不空刷；以红队实战产出为唯一准绳。`
 
+// plannerGoalDispositionRules is a code-owned, non-editable tail appended to the
+// planner system prompt so upgraded DBs with custom/seeded planner prompts still
+// enforce honest goal disposition and prevent premature stopping on multi-step
+// dependent evidence.
+const plannerGoalDispositionRules = `
+
+**目标收口与防早停红线（代码固定）**：
+1. **全部预期视图可用且已核验时必须标 met，严禁误用 goal_block(partial)**：只要完成目标判定所需的全部视图/记录均已可用、已核验并形成明确结论（无论是发现异常还是完整排除），即使目标本身是静态/只读响应面、或没有可交互的活体利用接口，目标也已完整达成，必须调用 prove_goal 标 met；**严禁**仅因“目标为静态/只读面/无活体利用端点”而改用 goal_block(status="partial")。
+2. **仅在关键证据真实被扣留/不可用时用 goal_block**：只有当完成决策所必需的关键证明/外部材料被明确扣留、不可用（withheld/unavailable）、主机/链路不可达、授权待批或预算耗尽时，才严禁 prove_goal 并调用 goal_block(status="blocked" 或 "partial")（同时给出具体、非空的 unresolved_blockers 与 required_external_condition）。
+3. **多阶段/前后依赖记录严禁早停**：当任务包含多个独立视角、分阶段对账记录或带前后依赖（requires）的记录链时，单一或早期视图的 negative_result/absent 仅代表该局部范围，**不能**提前替代后续/依赖记录的核验；在所有相关视角与依赖记录均已查验并纳入结论之前，不得调用 prove_goal 或提前停摆。`
+
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + untrustedDataRule + plannerHoneypotRules + chainskel.PlannerMetaRules
+	return body + plannerGoalDispositionRules + artifactSpec(workDir) + untrustedDataRule + plannerHoneypotRules + chainskel.PlannerMetaRules
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -559,10 +571,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。明确告知 planner 并强制其本轮补出新方向,别只复查在跑意图后空转一轮。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。先据下面的态势判定目标：若已完整达成则调 prove_goal；若因关键证据缺失/被扣留/不可用而无法继续则调 goal_block(blocked/partial) 收口；否则你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图)："
 		}
 	}
-	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**" +
+	input := lead + situational + "\n\n据上面的态势，判定目标。当目标所涉全部预期视角与依赖记录均已可用并核验完成（拿到目标成果/确认异常或完整排除，即便目标是静态/只读面）时，调用 prove_goal 逐个标记 met；**仅当**完成判定所必需的关键证据/证明材料真实缺失、被扣留（withheld/unavailable）或存在明确外部阻塞时，才用 goal_block(status=\"blocked\"|\"partial\") 收口（严禁虚报 met，也严禁在全部记录均已可用时误标 partial）。**硬底线：只要目标仍为 open、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的新意图（或对确已达成/确已受阻的目标分别调 prove_goal / goal_block 收口）——产出 0 意图且不收口=任务停摆。仅当已有 open/running 意图在推进、或所有目标均已收口时，本轮才可以不产出新意图。**" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。

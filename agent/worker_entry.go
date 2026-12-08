@@ -304,6 +304,23 @@ func BuildWorkerEntrySeed(g EntryGraph) WorkerEntrySeed {
 		assets        []int64
 		from          int64
 	}
+	resolvedScopeLimits := map[int64]bool{}
+	for _, n := range g.Facts {
+		if n == nil || n.State == db.StateOrigin || n.State == "dismissed" {
+			continue
+		}
+		var rp struct {
+			ResolvesFactIDs []int64 `json:"resolves_fact_ids"`
+		}
+		if json.Unmarshal(n.Payload, &rp) == nil {
+			for _, fid := range rp.ResolvesFactIDs {
+				if fid > 0 {
+					resolvedScopeLimits[fid] = true
+				}
+			}
+		}
+	}
+
 	var confirmed []factView
 	byID := map[int64]factView{}
 	for _, n := range g.Facts {
@@ -312,6 +329,9 @@ func BuildWorkerEntrySeed(g EntryGraph) WorkerEntrySeed {
 		}
 		summary, detail, conf := factFields(n)
 		category, evidenceIDs := factPriorityFields(n)
+		if category == "scope_limit" && resolvedScopeLimits[n.ID] {
+			continue
+		}
 		artifactPaths := factArtifactPaths(n)
 		key := isKeyFact(category, evidenceIDs)
 		if key && n.State != "confirmed" || !key && !isConfirmedFact(n.State, conf) {
