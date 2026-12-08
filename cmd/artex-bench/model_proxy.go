@@ -88,16 +88,25 @@ func newModelProxyHandler(upstream string) (http.Handler, error) {
 		}
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = transport
-	proxy.FlushInterval = -1
-	baseDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		baseDirector(req)
-		req.Host = targetURL.Host
-	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		http.Error(w, fmt.Sprintf("model proxy upstream error: %v", err), http.StatusBadGateway)
+	proxy := &httputil.ReverseProxy{
+		Transport:     transport,
+		FlushInterval: -1,
+		// Use Rewrite without SetXForwarded so the container's internal bridge
+		// IP is not injected into X-Forwarded-For, and strip any caller-supplied
+		// forwarding headers at this explicit local boundary. Loopback-only host
+		// proxies (e.g. Magpie on 127.0.0.1:3425 via Unix socket) reject
+		// non-loopback X-Forwarded-For values with 403.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+			pr.Out.Header.Del("X-Forwarded-For")
+			pr.Out.Header.Del("X-Forwarded-Host")
+			pr.Out.Header.Del("X-Forwarded-Proto")
+			pr.Out.Header.Del("X-Real-Ip")
+			pr.Out.Header.Del("Forwarded")
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			http.Error(w, fmt.Sprintf("model proxy upstream error: %v", err), http.StatusBadGateway)
+		},
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

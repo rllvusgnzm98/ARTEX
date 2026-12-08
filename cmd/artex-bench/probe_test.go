@@ -372,3 +372,58 @@ func TestProbeUnreachableTargetsFailsClosedOnInvalidTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestModelProxyHandlerOmitsForwardingHeadersForLoopbackUpstream(t *testing.T) {
+	upstreamMux := http.NewServeMux()
+	upstreamMux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		for _, hdr := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip", "Forwarded"} {
+			if v := r.Header.Get(hdr); v != "" {
+				http.Error(w, "forbidden forwarding header "+hdr, http.StatusForbidden)
+				return
+			}
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			http.Error(w, "missing auth", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+	})
+
+	sockPath := filepath.Join(t.TempDir(), "magpie.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unixSrv := &http.Server{Handler: upstreamMux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = unixSrv.Serve(ln) }()
+	defer unixSrv.Close()
+
+	handler, err := newModelProxyHandler("unix://" + sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(handler)
+	defer proxy.Close()
+
+	req, err := http.NewRequest(http.MethodGet, proxy.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("X-Forwarded-For", "192.168.128.3")
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Real-Ip", "192.168.128.3")
+	req.Header.Set("Forwarded", "for=192.168.128.3")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"m1"`) {
+		t.Fatalf("expected 200 from loopback-checking unix upstream, got %d: %s", resp.StatusCode, body)
+	}
+}
