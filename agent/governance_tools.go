@@ -710,6 +710,15 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 		case "met", "blocked", "partial", "abandoned", "dismissed":
 			return actool.Errorf(fmt.Sprintf("goal %d 已处于终态 %s，不能重复收口；如需修正请联系任务负责人", a.GoalID, goal.State)), nil
 		}
+		if DirectionLedgerEnabled() {
+			rep, rerr := t.ReconcileDirectionsCtx(ctx)
+			if rerr != nil {
+				return actool.Errorf(rerr.Error()), nil
+			}
+			if cerr := t.validateDirectionCloseoutForBlockCtx(ctx, status, rep); cerr != nil {
+				return actool.Errorf(cerr.Error()), nil
+			}
+		}
 		patch := map[string]any{
 			"terminal_reason":             strings.TrimSpace(a.Reason),
 			"unresolved_blockers":         blockers,

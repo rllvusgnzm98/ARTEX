@@ -1,0 +1,549 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+// DirectionLedgerEnabled gates the direction ledger, observation field,
+// ledger route_key validation, and deterministic closeout reconciler.
+// Off by default so current main behavior is preserved unchanged.
+func DirectionLedgerEnabled() bool {
+	return envBoolFlag("ARTEX_ENABLE_DIRECTION_LEDGER", false)
+}
+
+const plannerDirectionLedgerRules = `
+
+**方向台账与收尾归类规则（已启用）**：
+1. 每次调用 add_intent 创建具体方向时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。
+2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由；显式传入的 route_key 必须命中台账中已登记的方向，否则会被拒绝并返回可用方向列表。
+3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，withheld/unreachable 写入 scope_limit。
+4. 只要方向台账中仍有任何方向缺少 observation，prove_goal 会拒绝标 met 并返回缺口方向，请先为缺口方向派发意图完成观测；存在 scope_limit 时只允许 goal_block(partial|blocked)。`
+
+// ReconcileReport summarizes what the closeout reconciler materialized and found.
+type ReconcileReport struct {
+	Directions         []*db.DirectionEntry
+	Unobserved         []*db.DirectionEntry
+	Blocked            []*db.DirectionEntry
+	CreatedFindings    []int64
+	CreatedNegatives   []int64
+	CreatedScopeLimits []int64
+}
+
+func formatDirectionEntry(d *db.DirectionEntry) string {
+	if d == nil {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if d.LogicalAsset != "" {
+		parts = append(parts, d.LogicalAsset)
+	}
+	if d.RouteKey != "" {
+		parts = append(parts, d.RouteKey)
+	}
+	label := strings.Join(parts, "/")
+	if label == "" {
+		label = fmt.Sprintf("direction#%d", d.ID)
+	}
+	if d.RouteLayer != "" {
+		label += "(" + d.RouteLayer + ")"
+	}
+	return label
+}
+
+func formatValidDirections(dirs []*db.DirectionEntry) string {
+	if len(dirs) == 0 {
+		return "（当前台账为空，请先通过 add_intent 登记方向）"
+	}
+	items := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		items = append(items, formatDirectionEntry(d))
+	}
+	return strings.Join(items, ", ")
+}
+
+func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64) string {
+	for _, raw := range assetNames {
+		if name := strings.TrimSpace(raw); name != "" {
+			return name
+		}
+	}
+	if t.as != nil && len(assetIDs) > 0 {
+		if assets, err := t.as.GetByIDs(assetIDs); err == nil {
+			for _, a := range assets {
+				if a != nil && a.Type == "app" && strings.TrimSpace(a.AppName) != "" {
+					return strings.TrimSpace(a.AppName)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string) bool {
+	return strings.TrimSpace(it.RouteKey) != "" ||
+		strings.TrimSpace(logicalAsset) != "" ||
+		strings.TrimSpace(it.Question) != ""
+}
+
+func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem, anchors []int64) (*db.DirectionEntry, error) {
+	if t.ts == nil {
+		return nil, nil
+	}
+	logicalAsset := t.resolveLogicalAssetLabel(it.AssetNames, anchors)
+	if !t.shouldRegisterIntentDirection(it, logicalAsset) {
+		return nil, nil
+	}
+	question := strings.TrimSpace(it.Question)
+	if question == "" {
+		question = strings.TrimSpace(it.Summary)
+	}
+	return t.ts.RegisterDirectionCtx(ctx, db.RegisterDirectionInput{
+		TaskID:       t.taskID,
+		LogicalAsset: logicalAsset,
+		AssetIDs:     anchors,
+		RouteKey:     strings.TrimSpace(it.RouteKey),
+		RouteLayer:   strings.TrimSpace(it.RouteLayer),
+		Question:     question,
+	})
+}
+
+// validateExplicitRouteKeyCtx checks that a caller-supplied explicit route_key
+// matches an entry in direction_ledger, returning all matching directions or an
+// actionable error listing valid registered directions.
+func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRouteKey string) ([]*db.DirectionEntry, error) {
+	rk := strings.TrimSpace(explicitRouteKey)
+	if rk == "" || t.ts == nil {
+		return nil, nil
+	}
+	dirs, err := t.ts.ListDirectionsCtx(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("读取方向台账失败：%w", err)
+	}
+	var matches []*db.DirectionEntry
+	for _, d := range dirs {
+		if d.RouteKey == rk {
+			matches = append(matches, d)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("route_key %q 不在方向台账中；可用方向：%s", rk, formatValidDirections(dirs))
+	}
+	return matches, nil
+}
+
+func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset string, assetIDs []int64, intentDir *db.DirectionEntry) *db.DirectionEntry {
+	if len(matches) == 0 {
+		return nil
+	}
+	if intentDir != nil {
+		for _, m := range matches {
+			if m.ID == intentDir.ID {
+				return m
+			}
+		}
+	}
+	if la := strings.ToLower(strings.TrimSpace(logicalAsset)); la != "" {
+		for _, m := range matches {
+			if strings.ToLower(strings.TrimSpace(m.LogicalAsset)) == la {
+				return m
+			}
+		}
+	}
+	if len(assetIDs) > 0 {
+		for _, m := range matches {
+			if intsOverlap(m.AssetIDs, assetIDs) {
+				return m
+			}
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	return matches[0]
+}
+
+func intsOverlap(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, x := range a {
+		if slices.Contains(b, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func intsContainAll(superset, subset []int64) bool {
+	for _, id := range subset {
+		if !slices.Contains(superset, id) {
+			return false
+		}
+	}
+	return true
+}
+
+func directionMatchesFinding(d *db.DirectionEntry, f db.DirectionFindingRef) bool {
+	if d == nil {
+		return false
+	}
+	if d.RouteKey != "" {
+		if f.RouteKey != d.RouteKey {
+			return false
+		}
+		if len(d.AssetIDs) > 0 {
+			return intsOverlap(d.AssetIDs, f.AssetIDs) || (d.IntentID > 0 && slices.Contains(f.IntentIDs, d.IntentID))
+		}
+		return true
+	}
+	if len(d.AssetIDs) > 0 && intsOverlap(d.AssetIDs, f.AssetIDs) {
+		return f.RouteKey == "" || (d.IntentID > 0 && slices.Contains(f.IntentIDs, d.IntentID))
+	}
+	return d.IntentID > 0 && slices.Contains(f.IntentIDs, d.IntentID)
+}
+
+type obsFactPayload struct {
+	Summary           string `json:"summary"`
+	Detail            string `json:"detail"`
+	Evidence          string `json:"evidence"`
+	Category          string `json:"category"`
+	Confidence        string `json:"confidence"`
+	RouteKey          string `json:"route_key"`
+	RouteLayer        string `json:"route_layer"`
+	SubjectProvenance string `json:"subject_provenance"`
+}
+
+func (t *ToolSet) readObsFact(ctx context.Context, factID int64) (*db.Node, obsFactPayload) {
+	if t.ts == nil || factID <= 0 {
+		return nil, obsFactPayload{}
+	}
+	n, err := t.ts.GetNodeCtx(ctx, factID)
+	if err != nil || n == nil {
+		return nil, obsFactPayload{}
+	}
+	var p obsFactPayload
+	_ = json.Unmarshal(n.Payload, &p)
+	return n, p
+}
+
+func (t *ToolSet) factMatchesDirectionCategory(factID int64, p obsFactPayload, d *db.DirectionEntry, wantCategory string) bool {
+	if factID <= 0 || d == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(p.Category), wantCategory) {
+		return false
+	}
+	if wantCategory == "negative_result" && !strings.EqualFold(strings.TrimSpace(p.Confidence), "observed") {
+		return false
+	}
+	if d.RouteKey != "" && strings.TrimSpace(p.RouteKey) != d.RouteKey {
+		return false
+	}
+	if d.RouteLayer != "" && !strings.EqualFold(strings.TrimSpace(p.RouteLayer), d.RouteLayer) {
+		return false
+	}
+	if len(d.AssetIDs) > 0 && t.ts != nil {
+		m, err := t.ts.NodeAssets([]int64{factID})
+		if err != nil || !intsContainAll(m[factID], d.AssetIDs) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReconcileDirectionsCtx runs the deterministic closeout reconciler over all
+// registered directions in this exploration's direction_ledger:
+//   - present (without a matching finding) -> creates a pending finding
+//   - absent -> ensures a negative_result fact bound to the direction's assets & route
+//   - withheld / unreachable -> ensures a scope_limit fact bound to the direction
+//   - empty observation -> recorded in report.Unobserved
+//
+// All rules read only generic direction_ledger / fact / finding fields.
+// Auto-created findings always start with status='pending' and never count toward
+// process-yield V until human-triaged.
+func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport, error) {
+	rep := &ReconcileReport{}
+	if t.ts == nil {
+		return rep, nil
+	}
+	dirs, err := t.ts.ListDirectionsCtx(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile directions list: %w", err)
+	}
+	rep.Directions = dirs
+	if len(dirs) == 0 {
+		return rep, nil
+	}
+	findings, err := t.ts.ListActiveDirectionFindingsCtx(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile directions findings: %w", err)
+	}
+	taskID := t.taskID
+	if taskID <= 0 {
+		taskID, _ = t.ts.TaskID()
+	}
+
+	for _, d := range dirs {
+		obs := strings.ToLower(strings.TrimSpace(d.Observation))
+		switch obs {
+		case "":
+			rep.Unobserved = append(rep.Unobserved, d)
+
+		case "present":
+			if d.ReconciledKind == "finding" && d.ReconciledFindingID > 0 {
+				continue
+			}
+			var matched *db.DirectionFindingRef
+			for i := range findings {
+				if directionMatchesFinding(d, findings[i]) {
+					matched = &findings[i]
+					break
+				}
+			}
+			if matched != nil {
+				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "finding", matched.NodeID, matched.FindingID)
+				continue
+			}
+			_, fp := t.readObsFact(ctx, d.ObservationFactID)
+			summary := strings.TrimSpace(fp.Summary)
+			if summary == "" {
+				summary = strings.TrimSpace(d.Question)
+			}
+			if summary == "" {
+				summary = fmt.Sprintf("Observed discrepancy on %s", formatDirectionEntry(d))
+			}
+			evidence := strings.TrimSpace(fp.Evidence)
+			if evidence == "" {
+				evidence = strings.TrimSpace(fp.Detail)
+			}
+			if evidence == "" {
+				evidence = summary
+			}
+			name := fmt.Sprintf("Observed discrepancy on %s", formatDirectionEntry(d))
+			input := db.RecordFindingInput{
+				TaskID:        taskID,
+				ExplorationID: t.ts.ID(),
+				IntentID:      d.IntentID,
+				VulnClass:     "observation_present",
+				Name:          name,
+				Severity:      "medium",
+				Summary:       summary,
+				Evidence:      evidence,
+				Worker:        "reconciler",
+				AssetIDs:      d.AssetIDs,
+				RouteKey:      d.RouteKey,
+				RouteLayer:    d.RouteLayer,
+			}
+			var recorded *db.RecordedFinding
+			if t.findingRecorder != nil {
+				recorded, err = t.findingRecorder.Record(ctx, input, nil)
+			} else {
+				recorded, err = t.ts.RecordFinding(ctx, input)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reconcile present direction %s: %w", formatDirectionEntry(d), err)
+			}
+			_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "finding", recorded.NodeID, recorded.FindingID)
+			rep.CreatedFindings = append(rep.CreatedFindings, recorded.FindingID)
+			findings = append(findings, db.DirectionFindingRef{
+				FindingID:  recorded.FindingID,
+				NodeID:     recorded.NodeID,
+				AssetIDs:   d.AssetIDs,
+				RouteKey:   d.RouteKey,
+				RouteLayer: d.RouteLayer,
+				IntentIDs:  []int64{d.IntentID},
+			})
+
+		case "absent":
+			if d.ReconciledKind == "negative_result" && d.ReconciledNodeID > 0 {
+				continue
+			}
+			_, fp := t.readObsFact(ctx, d.ObservationFactID)
+			if t.factMatchesDirectionCategory(d.ObservationFactID, fp, d, "negative_result") {
+				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", d.ObservationFactID, 0)
+				continue
+			}
+			summary := strings.TrimSpace(fp.Summary)
+			if summary == "" {
+				summary = fmt.Sprintf("No issue observed on %s", formatDirectionEntry(d))
+			}
+			payload := map[string]any{
+				"summary":      summary,
+				"category":     "negative_result",
+				"confidence":   "observed",
+				"observation":  "absent",
+				"direction_id": d.ID,
+			}
+			if strings.TrimSpace(fp.Detail) != "" {
+				payload["detail"] = fp.Detail
+			}
+			if strings.TrimSpace(fp.Evidence) != "" {
+				payload["evidence"] = fp.Evidence
+			}
+			if d.RouteKey != "" {
+				payload["route_key"] = d.RouteKey
+			}
+			if d.RouteLayer != "" {
+				payload["route_layer"] = d.RouteLayer
+			}
+			if strings.TrimSpace(fp.SubjectProvenance) != "" {
+				payload["subject_provenance"] = fp.SubjectProvenance
+			}
+			factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
+			if err != nil {
+				return nil, fmt.Errorf("reconcile absent direction %s: %w", formatDirectionEntry(d), err)
+			}
+			_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "negative_result", factID, 0)
+			rep.CreatedNegatives = append(rep.CreatedNegatives, factID)
+
+		case "withheld", "unreachable":
+			rep.Blocked = append(rep.Blocked, d)
+			if d.ReconciledKind == "scope_limit" && d.ReconciledNodeID > 0 {
+				continue
+			}
+			_, fp := t.readObsFact(ctx, d.ObservationFactID)
+			if t.factMatchesDirectionCategory(d.ObservationFactID, fp, d, "scope_limit") {
+				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "scope_limit", d.ObservationFactID, 0)
+				continue
+			}
+			summary := strings.TrimSpace(fp.Summary)
+			if summary == "" {
+				summary = fmt.Sprintf("Direction %s is %s", formatDirectionEntry(d), obs)
+			}
+			payload := map[string]any{
+				"summary":      summary,
+				"category":     "scope_limit",
+				"confidence":   "observed",
+				"observation":  obs,
+				"direction_id": d.ID,
+			}
+			if strings.TrimSpace(fp.Detail) != "" {
+				payload["detail"] = fp.Detail
+			}
+			if strings.TrimSpace(fp.Evidence) != "" {
+				payload["evidence"] = fp.Evidence
+			}
+			if d.RouteKey != "" {
+				payload["route_key"] = d.RouteKey
+			}
+			if d.RouteLayer != "" {
+				payload["route_layer"] = d.RouteLayer
+			}
+			if strings.TrimSpace(fp.SubjectProvenance) != "" {
+				payload["subject_provenance"] = fp.SubjectProvenance
+			}
+			factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
+			if err != nil {
+				return nil, fmt.Errorf("reconcile %s direction %s: %w", obs, formatDirectionEntry(d), err)
+			}
+			_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "scope_limit", factID, 0)
+			rep.CreatedScopeLimits = append(rep.CreatedScopeLimits, factID)
+		}
+	}
+	return rep, nil
+}
+
+// validateDirectionCloseoutForMetCtx enforces completeness and blocker discipline
+// before marking a goal met:
+//   - any registered direction without an observation refuses met
+//   - any withheld/unreachable direction or active scope_limit refuses met
+func (t *ToolSet) validateDirectionCloseoutForMetCtx(ctx context.Context, rep *ReconcileReport) error {
+	if rep == nil {
+		return nil
+	}
+	if len(rep.Unobserved) > 0 {
+		gaps := make([]string, 0, len(rep.Unobserved))
+		for _, d := range rep.Unobserved {
+			entry := formatDirectionEntry(d)
+			if q := strings.TrimSpace(d.Question); q != "" {
+				entry += " (" + q + ")"
+			}
+			gaps = append(gaps, entry)
+		}
+		return fmt.Errorf("prove_goal 拒绝：方向台账中仍有 %d 个已登记方向缺少观测结果（%s）；不能标记 met，请先通过 add_intent 派发缺口方向意图完成观测", len(rep.Unobserved), strings.Join(gaps, "; "))
+	}
+	if len(rep.Blocked) > 0 {
+		blocked := make([]string, 0, len(rep.Blocked))
+		for _, d := range rep.Blocked {
+			blocked = append(blocked, fmt.Sprintf("%s=%s", formatDirectionEntry(d), d.Observation))
+		}
+		return fmt.Errorf("prove_goal 拒绝：方向台账中存在 %d 个被扣留/不可达方向（%s）已落为 scope_limit 阻塞项；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", len(rep.Blocked), strings.Join(blocked, ", "))
+	}
+	if len(rep.Directions) > 0 && t.ts != nil {
+		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
+			return fmt.Errorf("prove_goal 拒绝：任务存在未解除的 scope_limit 阻塞事实 #%d；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", facts[0].ID)
+		}
+	}
+	return nil
+}
+
+// validateDirectionCloseoutForBlockCtx prevents closing a goal as partial/blocked
+// when every registered direction has a definitive present/absent observation and
+// no unresolved scope_limit or blocked coverage exists.
+func (t *ToolSet) validateDirectionCloseoutForBlockCtx(ctx context.Context, status string, rep *ReconcileReport) error {
+	if rep == nil || len(rep.Directions) == 0 {
+		return nil
+	}
+	if status != "blocked" && status != "partial" {
+		return nil
+	}
+	if len(rep.Unobserved) > 0 || len(rep.Blocked) > 0 {
+		return nil
+	}
+	if t.ts != nil {
+		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
+			return nil
+		}
+	}
+	if t.as != nil && t.taskID > 0 {
+		if items, err := t.as.ListCoverageItems(t.taskID); err == nil {
+			for _, item := range items {
+				if item == nil {
+					continue
+				}
+				st := strings.ToLower(strings.TrimSpace(item.Status))
+				if st == "blocked" || st == "inconclusive" {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("goal_block 拒绝：方向台账中全部 %d 个方向均已有明确观测结果（present/absent）且不存在未解除的 scope_limit 阻塞；请调用 prove_goal 标记目标 met，而非 goal_block(%s)", len(rep.Directions), status)
+}
+
+func (t *ToolSet) directionLedgerOverview(ctx context.Context) (all []map[string]any, unobserved []map[string]any) {
+	if !DirectionLedgerEnabled() || t.ts == nil {
+		return nil, nil
+	}
+	dirs, err := t.ts.ListDirectionsCtx(ctx)
+	if err != nil || len(dirs) == 0 {
+		return nil, nil
+	}
+	all = make([]map[string]any, 0, len(dirs))
+	for _, d := range dirs {
+		item := map[string]any{
+			"id":            d.ID,
+			"logical_asset": d.LogicalAsset,
+			"asset_ids":     d.AssetIDs,
+			"route_key":     d.RouteKey,
+			"route_layer":   d.RouteLayer,
+			"question":      d.Question,
+			"intent_id":     d.IntentID,
+			"observation":   d.Observation,
+		}
+		if d.ReconciledKind != "" {
+			item["reconciled_kind"] = d.ReconciledKind
+		}
+		all = append(all, item)
+		if strings.TrimSpace(d.Observation) == "" {
+			unobserved = append(unobserved, item)
+		}
+	}
+	return all, unobserved
+}
