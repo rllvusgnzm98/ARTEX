@@ -78,6 +78,8 @@ services:
       args:
         GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
     user: "${BENCH_UID_GID:-65532:65532}"
+    environment:
+      BENCH_LLM_API_KEY: ${BENCH_LLM_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy

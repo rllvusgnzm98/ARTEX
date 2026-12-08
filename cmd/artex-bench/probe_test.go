@@ -308,3 +308,58 @@ func TestExportRejectsFailedIsolationProbe(t *testing.T) {
 		t.Fatalf("expected export to reject failed probe, got err=%v out=%q", err, out.String())
 	}
 }
+
+func TestExecuteIsolationProbeSendsBearerTokenToModelProxy(t *testing.T) {
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer fixture.Close()
+
+	modelProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-secret-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer modelProxy.Close()
+
+	pgLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pgLn.Close()
+	go func() {
+		for {
+			conn, err := pgLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	closedAddr := closedLocalAddr(t)
+	cfg := probeConfig{
+		FixtureURL:      fixture.URL,
+		ModelProxyURL:   modelProxy.URL,
+		PGAddr:          pgLn.Addr().String(),
+		HostTargets:     []string{"127.0.0.1"},
+		InternetTargets: []string{closedAddr},
+		Timeout:         200 * time.Millisecond,
+		Wait:            200 * time.Millisecond,
+	}
+	if report := executeIsolationProbe(context.Background(), cfg); report.Passed {
+		t.Fatal("expected probe without API key to fail against 401 model proxy")
+	}
+
+	cfg.ModelAPIKey = "test-secret-key"
+	report := executeIsolationProbe(context.Background(), cfg)
+	if !report.Passed {
+		t.Fatalf("expected probe with API key to pass, got failures=%v", report.Failures)
+	}
+	raw, _ := json.Marshal(report)
+	if strings.Contains(string(raw), "test-secret-key") {
+		t.Fatal("probe report must not leak model API key")
+	}
+}

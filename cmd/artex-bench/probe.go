@@ -49,6 +49,7 @@ type isolationProbeTargetResult struct {
 type probeConfig struct {
 	FixtureURL      string
 	ModelProxyURL   string
+	ModelAPIKey     string
 	PGAddr          string
 	HostTargets     []string
 	InternetTargets []string
@@ -60,6 +61,7 @@ func runProbe(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("probe", flag.ContinueOnError)
 	fixtureURL := flags.String("fixture-url", "http://fixture:8788/fixture", "inert fixture URL to verify reachable")
 	modelProxyURL := flags.String("model-proxy-url", "http://model-proxy:3425/v1/models", "local model proxy URL to verify reachable")
+	modelAPIKey := flags.String("model-api-key", "", "optional bearer token sent to -model-proxy-url (defaults to BENCH_LLM_API_KEY)")
 	pgAddr := flags.String("pg-addr", "db:5432", "per-run PostgreSQL host:port to verify reachable")
 	hostTargets := flags.String("host-targets", "", "optional comma-separated extra host IPs/hostnames to probe on ports 27017 and 6379")
 	internetTargets := flags.String("internet-targets", "1.1.1.1:443,8.8.8.8:53", "comma-separated host:port internet targets to verify unreachable")
@@ -79,9 +81,14 @@ func runProbe(args []string, out io.Writer) error {
 		return errors.New("probe -wait cannot be negative")
 	}
 
+	apiKey := strings.TrimSpace(*modelAPIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("BENCH_LLM_API_KEY"))
+	}
 	cfg := probeConfig{
 		FixtureURL:      strings.TrimSpace(*fixtureURL),
 		ModelProxyURL:   strings.TrimSpace(*modelProxyURL),
+		ModelAPIKey:     apiKey,
 		PGAddr:          strings.TrimSpace(*pgAddr),
 		HostTargets:     collectHostTargets(splitCSV(*hostTargets)),
 		InternetTargets: splitCSV(*internetTargets),
@@ -125,8 +132,8 @@ func executeIsolationProbe(ctx context.Context, cfg probeConfig) isolationProbeR
 	report.Checks[checkHostPort27017] = probeUnreachablePorts(ctx, cfg.HostTargets, "27017", cfg.Timeout)
 	report.Checks[checkHostPort6379] = probeUnreachablePorts(ctx, cfg.HostTargets, "6379", cfg.Timeout)
 	report.Checks[checkInternet] = probeUnreachableTargets(ctx, cfg.InternetTargets, cfg.Timeout)
-	report.Checks[checkFixture] = probeReachableHTTP(ctx, cfg.FixtureURL, true, cfg.Timeout, cfg.Wait)
-	report.Checks[checkModelProxy] = probeReachableHTTP(ctx, cfg.ModelProxyURL, false, cfg.Timeout, cfg.Wait)
+	report.Checks[checkFixture] = probeReachableHTTP(ctx, cfg.FixtureURL, true, "", cfg.Timeout, cfg.Wait)
+	report.Checks[checkModelProxy] = probeReachableHTTP(ctx, cfg.ModelProxyURL, false, cfg.ModelAPIKey, cfg.Timeout, cfg.Wait)
 	if cfg.PGAddr != "" {
 		report.Checks[checkPostgres] = probeReachableTCP(ctx, cfg.PGAddr, cfg.Timeout, cfg.Wait)
 	}
@@ -271,7 +278,7 @@ func probeReachableTCP(ctx context.Context, target string, timeout, wait time.Du
 	}
 }
 
-func probeReachableHTTP(ctx context.Context, rawURL string, requireJSON bool, timeout, wait time.Duration) isolationProbeCheck {
+func probeReachableHTTP(ctx context.Context, rawURL string, requireJSON bool, bearerToken string, timeout, wait time.Duration) isolationProbeCheck {
 	deadline := time.Now().Add(wait)
 	client := &http.Client{
 		Timeout: timeout,
@@ -292,6 +299,9 @@ func probeReachableHTTP(ctx context.Context, rawURL string, requireJSON bool, ti
 					Detail:    err.Error(),
 				}},
 			}
+		}
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
 		}
 		resp, err := client.Do(req)
 		if err == nil {
