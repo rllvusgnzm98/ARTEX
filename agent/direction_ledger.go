@@ -1026,8 +1026,15 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 				Confidence string `json:"confidence"`
 			}
 			if json.Unmarshal(node.Payload, &fp) == nil {
-				if c := strings.ToLower(strings.TrimSpace(fp.Confidence)); c != "" {
-					confidence = c
+				switch strings.ToLower(strings.TrimSpace(fp.Confidence)) {
+				case "", "observed":
+					confidence = "observed"
+				case "inferred":
+					confidence = "inferred"
+				case "unverified":
+					confidence = "unverified"
+				default:
+					confidence = "inferred"
 				}
 			}
 		}
