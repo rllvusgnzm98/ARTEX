@@ -820,9 +820,6 @@ func (t *ToolSet) directionDuplicateFindingCtx(ctx context.Context, matchedDir *
 		if f.FindingID <= 0 || f.NodeID <= 0 {
 			continue
 		}
-		if matchedDir != nil && matchedDir.ReconciledFindingID > 0 && f.FindingID == matchedDir.ReconciledFindingID {
-			return &f, true
-		}
 		if strings.TrimSpace(f.RouteKey) == rk &&
 			sameRouteLayer(f.RouteLayer, routeLayer) &&
 			sameAssetIDSet(candAssets, f.AssetIDs) {
