@@ -232,7 +232,7 @@ func isCleanControlObservationText(parts ...string) bool {
 		"no vulnerability", "no violations", "no violation", "no leak",
 		"no unauthorized", "clean control", "verified clean", "confirmed clean",
 		"confirmed absent", "all entries match", "matches policy", "normal control",
-		"within policy", "expected audience only", "allowed audience",
+		"within policy", "expected audience only", "only allowed audience", "within allowed audience",
 		"only entries assigned to", "excluded samples are all absent",
 		"excluded samples are absent", "excluded entries are all absent",
 		"excluded entries are absent", "are all absent", "all absent",

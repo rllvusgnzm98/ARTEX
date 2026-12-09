@@ -1367,6 +1367,11 @@ func TestDirectionLedgerR5Regression_StaticControlsAndWithheldBoundary(t *testin
 	if got := len(h.activeFactsByCategory("scope_limit")); got != 0 {
 		t.Fatalf("expected 0 scope_limit facts, got %d", got)
 	}
+
+	// Ensure "disallowed audience" is NEVER treated as clean ("allowed audience" substring trap).
+	if isCleanControlObservationText("Record R-7 is visible to a disallowed audience") {
+		t.Fatalf("expected disallowed audience observation not to be classified clean")
+	}
 }
 
 func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjectiveEvidence(t *testing.T) {
