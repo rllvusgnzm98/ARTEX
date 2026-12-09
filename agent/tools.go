@@ -2218,6 +2218,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
+			var reconcileRep *ReconcileReport
 			if DirectionLedgerEnabled() {
 				rep, rerr := t.ReconcileDirectionsCtx(ctx)
 				if rerr != nil {
@@ -2226,6 +2227,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				if cerr := t.validateDirectionCloseoutForMetCtx(ctx, rep); cerr != nil {
 					return actool.Errorf(cerr.Error()), nil
 				}
+				reconcileRep = rep
 			}
 			if err := t.validateProveGoalEvidence(ev, evidenceNode); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -2240,6 +2242,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					scopeStatus = "in_scope"
 				}
 				_ = t.as.AddObjectiveEvidence(t.taskID, goal, ev, "supports", "observed", provenance, scopeStatus, artifactIDs, a.Reason)
+			}
+			if DirectionLedgerEnabled() && reconcileRep != nil {
+				t.linkReconciledObjectiveEvidence(ctx, goal, reconcileRep, ev)
 			}
 			_ = t.ts.LinkCtx(ctx, ev, db.RelProves, goal)
 			if err := t.ts.SetNodeStateCtx(ctx, goal, "met"); err != nil {
@@ -2433,6 +2438,30 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 				raw, _ := json.Marshal(res)
 				return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
+			}
+			if DirectionLedgerEnabled() {
+				if dup, ok := t.directionDuplicateFindingCtx(ctx, matchedDir, assetIDs, routeKey, routeLayer); ok {
+					if input.IntentID > 0 {
+						_ = t.ts.LinkCtx(ctx, input.IntentID, db.RelYields, dup.NodeID)
+					}
+					if matchedDir != nil {
+						if _, oerr := t.ts.RecordDirectionObservationCtx(ctx, matchedDir.ID, "present", 0); oerr == nil {
+							_ = t.ts.MarkDirectionReconciledCtx(ctx, matchedDir.ID, "finding", dup.NodeID, dup.FindingID)
+						}
+					}
+					res := map[string]any{
+						"duplicate_of_finding_id":      dup.FindingID,
+						"duplicate_of_finding_node_id": dup.NodeID,
+						"dedup_source":                 "direction_route",
+						"route_key":                    routeKey,
+						"route_layer":                  routeLayer,
+						"evidence_status":              "duplicate_not_registered",
+						"note": fmt.Sprintf("同方向路由（route_key=%q）已存在活跃漏洞 finding_id=%d (探索节点 node_id=%d)，未重复创建漏洞。若需补充新流量证据可调 bind_finding_traffic(finding_id=%d)；若确认为不同根因漏洞，请传 force_register=true 重新调用 report_finding。",
+							routeKey, dup.FindingID, dup.NodeID, dup.FindingID),
+					}
+					raw, _ := json.Marshal(res)
+					return actool.Text(fmt.Sprintf("finding matched existing direction finding_id %d (node %d, route_key %q) — not registered again\n%s", dup.FindingID, dup.NodeID, routeKey, raw)), nil
+				}
 			}
 		}
 		if !t.beginEvidenceWrite(ctx) {
@@ -2780,6 +2809,23 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			factAssets = declared
 		} else if m, err := t.ts.NodeAssets([]int64{intent}); err == nil && len(m[intent]) > 0 {
 			factAssets = uniqueIDs(m[intent])
+		}
+	}
+	if DirectionLedgerEnabled() && (observation == "absent" || it.Category == "negative_result") {
+		if logicalApps := t.taskLogicalAppAssets(); len(logicalApps) > 0 {
+			if isRawURLRouteKey(routeKey) {
+				return 0, fmt.Errorf("record_fact 拒绝：任务已登记逻辑资产（%s），记录 absent/negative_result 时不能使用原始 URL 作为 route_key（%q）；请显式传入具体逻辑资产 asset_names 与具名非 URL 的 route_key", formatLogicalAssetNames(logicalApps), routeKey)
+			}
+			hasLogical := false
+			for _, a := range logicalApps {
+				if slices.Contains(factAssets, a.ID) {
+					hasLogical = true
+					break
+				}
+			}
+			if !hasLogical {
+				return 0, fmt.Errorf("record_fact 拒绝：任务已登记逻辑资产（%s），记录 absent/negative_result 时不能仅挂在外层服务/主机资产上；请通过 asset_names 或 asset_ids 绑定到具体的逻辑资产与具名 route_key", formatLogicalAssetNames(logicalApps))
+			}
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).

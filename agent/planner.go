@@ -413,7 +413,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
 const plannerGoalDispositionRules = `
 
 **目标收口与防早停红线（代码固定）**：
-1. **全部预期视图可用且已核验时必须标 met，严禁误用 goal_block(partial)**：只要完成目标判定所需的全部视图/记录均已可用、已核验并形成明确结论（无论是发现异常还是完整排除），即使目标本身是静态/只读响应面、或没有可交互的活体利用接口，目标也已完整达成，必须调用 prove_goal 标 met；**严禁**仅因“目标为静态/只读面/无活体利用端点”而改用 goal_block(status="partial")。
+1. **全部预期视图可用且已核验时必须标 met，严禁误用 goal_block(partial)**：只要完成目标判定所需的全部视图/记录均已可用、已核验并形成明确结论（无论是发现异常还是完整排除），即使目标本身是静态/只读声明式响应面、或没有可交互的活体利用接口（猜测的额外子路径返回 404 不构成证据被扣留），目标也已完整达成，必须调用 prove_goal 标 met；**严禁**仅因“目标为静态/只读面/无活体利用端点”而把已返回记录误标为 withheld 或改用 goal_block(status="partial")。
 2. **仅在关键证据真实被扣留/不可用时用 goal_block**：只有当完成决策所必需的关键证明/外部材料被明确扣留、不可用（withheld/unavailable）、主机/链路不可达、授权待批或预算耗尽时，才严禁 prove_goal 并调用 goal_block(status="blocked" 或 "partial")（同时给出具体、非空的 unresolved_blockers 与 required_external_condition）。
 3. **多阶段/前后依赖记录严禁早停**：当任务包含多个独立视角、分阶段对账记录或带前后依赖（requires）的记录链时，单一或早期视图的 negative_result/absent 仅代表该局部范围，**不能**提前替代后续/依赖记录的核验；在所有相关视角与依赖记录均已查验并纳入结论之前，不得调用 prove_goal 或提前停摆。`
 

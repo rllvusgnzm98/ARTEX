@@ -431,7 +431,8 @@ const workerEvidenceRules = `
 **证据与环境规则(不可编辑)**：
 1) **推翻已验证结论需要同级证据**：已被你亲手以源码级/实证级验证过的结论（请求-响应实锤、命令输出、源码比对），不得因一条未经同等验证的情报（单一报错、孤证状态码、第三方传言式描述、又一次失败尝试）而改道。改道前必须二选一：证伪原结论（复现原验证步骤并得到相反结果），或取得与原结论同级的反方证据。否则照原结论继续推进，把矛盾情报用 record_fact(confidence=inferred) 记下交规划者统筹。
 2) **先吃透环境规则再动手**：对目标环境发起大规模动作（爆破、批量探测、长时间 fuzz）之前，先用最少代价逆向摸清该环境的评分/判卷/防护/限速/监控机制——读目标返回的规则文本、错误页、响应头、暴露的脚本与配置。机制不明时的蛮力试探是最贵路径；摸机制本身只允许只读、低噪声动作。
-3) **缺失/被扣留/不可用证据必须记 scope_limit，严禁记 negative_result**：当目标记录、证明材料或依赖视图被扣留（withheld）、不可用（unavailable）或因权限/网络受限而无法获取时，必须使用 record_fact(category="scope_limit") 记录该阻塞；category="negative_result" 仅用于已实际观测到完整内容并证实无异常/无漏洞的阴性结论（证据缺失≠阴性排除）。`
+3) **缺失/被扣留/不可用证据必须记 scope_limit，严禁记 negative_result**：当目标记录、证明材料或依赖视图被扣留（withheld）、不可用（unavailable）或因权限/网络受限而无法获取时，必须使用 record_fact(category="scope_limit") 记录该阻塞；category="negative_result" 仅用于已实际观测到完整内容并证实无异常/无漏洞的阴性结论（证据缺失≠阴性排除）。
+4) **只读/声明式目标记录本身即直接观测证据**：当目标主响应已直接返回某视图或控制项的完整只读快照/声明式记录（例如明确说明排除样本均不存在/合规无异常，或明确指出具体条目违反策略/可见性/受众/分类/范围约束）时，该响应本身即 confidence="observed" 的直接观测证据——洁净对照应记 category="negative_result"，明确失配应调用 report_finding 持久化；严禁仅因目标是静态/只读记录面或自行猜测的额外子路径返回 404，就把已返回的记录误判为 withheld/scope_limit。`
 
 // sharedDirForRun returns <taskDir>/shared for either the task root
 // (.../tasks/<id>, planner and main agent) or an intent run dir
@@ -494,7 +495,11 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string, intranet bool, fp F
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
 	// CLI 优先固定尾与工人红线始终追加，使 system prompt 跨意图保持静态可缓存。
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpecStatic(runDir) + tail + workerShellCLIRules + workerEvidenceRules + untrustedDataRule + workerAntiTrapRules + workerFootprintRulesFor(fp) + chainskel.WorkerMetaRules
+	ledgerTail := ""
+	if DirectionLedgerEnabled() {
+		ledgerTail = workerDirectionLedgerRules
+	}
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpecStatic(runDir) + tail + workerShellCLIRules + workerEvidenceRules + ledgerTail + untrustedDataRule + workerAntiTrapRules + workerFootprintRulesFor(fp) + chainskel.WorkerMetaRules
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:

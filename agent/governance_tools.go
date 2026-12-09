@@ -710,6 +710,7 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 		case "met", "blocked", "partial", "abandoned", "dismissed":
 			return actool.Errorf(fmt.Sprintf("goal %d 已处于终态 %s，不能重复收口；如需修正请联系任务负责人", a.GoalID, goal.State)), nil
 		}
+		var reconcileRep *ReconcileReport
 		if DirectionLedgerEnabled() {
 			rep, rerr := t.ReconcileDirectionsCtx(ctx)
 			if rerr != nil {
@@ -718,6 +719,7 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 			if cerr := t.validateDirectionCloseoutForBlockCtx(ctx, status, rep); cerr != nil {
 				return actool.Errorf(cerr.Error()), nil
 			}
+			reconcileRep = rep
 		}
 		patch := map[string]any{
 			"terminal_reason":             strings.TrimSpace(a.Reason),
@@ -732,6 +734,9 @@ func (t *ToolSet) goalBlock() actool.CoreTool {
 		updated, err := t.ts.CloseOpenGoalCtx(ctx, a.GoalID, status, patch)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if DirectionLedgerEnabled() && reconcileRep != nil {
+			t.linkReconciledObjectiveEvidence(ctx, a.GoalID, reconcileRep, 0)
 		}
 		return jsonResult(updated)
 	})
