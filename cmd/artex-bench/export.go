@@ -11,7 +11,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func exportSnapshot(scenario, scenarioSHA, boundaryPath string, out *json.Encoder) error {
+func exportSnapshot(scenario, scenarioSHA, boundaryPath, isolationProbePath string, out *json.Encoder) error {
 	if boundaryPath == "" {
 		return errors.New("export requires -boundary")
 	}
@@ -27,6 +27,16 @@ func exportSnapshot(scenario, scenarioSHA, boundaryPath string, out *json.Encode
 	if err != nil || taskID <= 0 || strconv.FormatInt(taskID, 10) != b.TaskID || !b.valid() {
 		return errors.New("export requires valid boundary metadata and a numeric task ID")
 	}
+	var probeRaw []byte
+	if isolationProbePath != "" {
+		probeRaw, err = readInput(isolationProbePath)
+		if err != nil {
+			return err
+		}
+		if err := validateIsolationProbe(probeRaw); err != nil {
+			return err
+		}
+	}
 	dsn := os.Getenv("BENCH_EXPORT_PG_DSN")
 	if dsn == "" {
 		return errors.New("export requires BENCH_EXPORT_PG_DSN pointing to a dedicated benchmark database with a read-only role")
@@ -36,6 +46,12 @@ func exportSnapshot(scenario, scenarioSHA, boundaryPath string, out *json.Encode
 	evidence, err := db.ReadBenchmarkEvidence(ctx, dsn, taskID)
 	if err != nil {
 		return err
+	}
+	if len(probeRaw) > 0 {
+		if evidence == nil {
+			evidence = make(map[string]json.RawMessage, 1)
+		}
+		evidence["isolation_probe"] = json.RawMessage(probeRaw)
 	}
 	return out.Encode(frozenRecord{Version: 1, Scenario: scenario, ScenarioSHA256: scenarioSHA, Boundary: b, Evidence: evidence})
 }

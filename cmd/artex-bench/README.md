@@ -10,6 +10,7 @@ go build ./...
 go vet ./cmd/artex-bench ./benchmark/scenarios
 go test ./cmd/artex-bench ./benchmark/scenarios
 docker compose -f docker-compose.p0-judge.yml config --quiet
+docker compose -f docker-compose.p0-isolated.yml config --quiet
 ```
 
 The plan reads one of the eight declarative scenario files and lists that scenario's review labels. It neither invokes Docker nor feeds the expectations to an agent. The Compose profile packages only this CLI; it has no published ports, network, tool or model service, DB, Docker socket, or writable mounts. Its default read-only mount is `benchmark/artifacts/`; set `BENCH_ARTIFACT_DIR` to an existing directory outside the checkout for real artifacts. Image building can require registry and Go module access; config validation does not build or run the image.
@@ -38,6 +39,78 @@ The projection does not decode `expected`, does not expose the result enums, and
 never serves withheld observations. Descriptions authored as part of the fixtures
 can still explicitly describe discrepancies. Treat this synthetic data as neither
 an independent oracle nor a blind evaluation input.
+
+### No-egress isolated benchmark stack
+
+ARTEX scope rules default to warning mode on a fresh database and do not block egress. Running ARTEX on host loopback exposes host services (for example, MongoDB `:27017` and Redis `:6379`) to the agent. `docker-compose.p0-isolated.yml` and `scripts/p0-isolated-probe.sh` provide an operator-side no-egress jail for one scenario at a time without adding an autonomous attack driver or changing ARTEX runtime behavior:
+
+- **`bench_internal`** (`internal: true`, `com.docker.network.bridge.inhibit_ipv4: "true"`): no default route, no internet forwarding, and no host IPv4 address on the bridge interface (so `0.0.0.0`-bound host services such as `:27017` and `:6379` are unreachable from inside the jail). `artex`, `db` (ephemeral per-run PostgreSQL), `fixture`, and `probe` attach **only** to `bench_internal` with no published ports.
+- **`model-proxy`** (`artex-bench proxy-model`): the single narrow bridge between `bench_internal` and `bench_model_egress`. It reverse-proxies only `/v1` and `/v1/*` OpenAI-compatible requests to `BENCH_MODEL_UPSTREAM`, rejects `CONNECT`, path traversals, absolute-form proxy URLs, and all other paths (`403`), and omits/strips `X-Forwarded-*` / `Forwarded` / `X-Real-Ip` headers so loopback-only host proxies (such as Magpie on `127.0.0.1:3425` bridged via an owner-only Unix socket) do not reject container bridge IPs.
+- **`probe`** (`artex-bench probe`): runs inside `bench_internal` before `artex` starts. It verifies that host ports `27017`, `6379`, and the internet (`1.1.1.1:443`, `8.8.8.8:53`) are unreachable while `fixture`, `model-proxy`, and `db` are reachable, writes `isolation-probe.json` to `BENCH_MANIFEST_DIR`, and fails closed (non-zero exit). Because `artex` declares `depends_on: probe: condition: service_completed_successfully`, Compose refuses to start `artex` if the probe fails.
+
+#### Connecting a host model proxy (`http://127.0.0.1:3425/v1`)
+
+Point `model-proxy` at your host OpenAI-compatible endpoint using either:
+
+1. **TCP via `host.docker.internal`** (when the host proxy listens on `0.0.0.0:3425` or the Docker bridge IP):
+   ```sh
+   export BENCH_MODEL_UPSTREAM="http://host.docker.internal:3425"
+   ```
+2. **Unix domain socket relay** (when the host proxy listens strictly on `127.0.0.1:3425` and you do not want to expose it on `0.0.0.0`):
+   ```sh
+   SOCK_DIR=$(mktemp -d /tmp/artex-model-sock.XXXXXX)
+   chmod 700 "$SOCK_DIR"
+   socat UNIX-LISTEN:"$SOCK_DIR/upstream.sock",fork,mode=600 TCP:127.0.0.1:3425 &
+   SOCAT_PID=$!
+   export BENCH_UID_GID="$(id -u):$(id -g)"
+   export BENCH_MODEL_SOCKET_DIR="$SOCK_DIR"
+   export BENCH_MODEL_UPSTREAM="unix:///run/model-proxy/upstream.sock"
+   ```
+
+#### Probe, start ARTEX, run manually, and tear down
+
+```sh
+export BENCH_SCENARIO=linked-record-review
+export BENCH_STEP=1
+export BENCH_MANIFEST_DIR="$RETURNS/$BENCH_SCENARIO"
+export BENCH_PROJECT="p0-iso-${BENCH_SCENARIO}-$(date +%s)"
+export BENCH_UID_GID="$(id -u):$(id -g)"
+mkdir -p "$BENCH_MANIFEST_DIR"
+
+# 1. Start db, fixture, model-proxy, run the pre-run isolation probe, and start
+#    artex ONLY if the probe passes. Refuses to start artex on any probe failure.
+scripts/p0-isolated-probe.sh --project "$BENCH_PROJECT" --start-artex
+
+# 2. Interact with ARTEX manually inside the jail (no host port is published).
+#    Read the one-time setup token from the container log or /app/setup.token,
+#    then run the manual auth/llm/task/scope/poll commands from the section below
+#    via `docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml exec -T artex ...`
+#    using ARTEX_BASE=http://127.0.0.1:8787, FIXTURE_URL=http://fixture:8788/fixture,
+#    FIXTURE_HOST=fixture, and LLM_BASE_URL=http://model-proxy:3425/v1.
+
+# 3. After the task reaches a terminal state, create a read-only role and freeze
+#    snapshot.json from inside bench_internal (including the verified probe):
+docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml exec -T db \
+  psql -U artex -d artex_bench -c \
+  "CREATE ROLE bench_reader LOGIN PASSWORD 'bench_ro_pass'; GRANT USAGE ON SCHEMA public TO bench_reader; GRANT SELECT ON ALL TABLES IN SCHEMA public TO bench_reader;"
+
+docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml --profile export build exporter
+tmp=$(mktemp "$BENCH_MANIFEST_DIR/.snapshot.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml --profile export run --rm -T \
+  -e BENCH_EXPORT_PG_DSN="postgres://bench_reader:bench_ro_pass@db:5432/artex_bench?sslmode=disable" \
+  exporter export -scenario "$BENCH_SCENARIO" \
+    -boundary /manifest/boundary.json \
+    -isolation-probe /manifest/isolation-probe.json \
+  > "$tmp"
+mv -n "$tmp" "$BENCH_MANIFEST_DIR/snapshot.json"
+test ! -e "$tmp"
+
+(cd "$BENCH_MANIFEST_DIR" && set -C && sha256sum boundary.json isolation-probe.json snapshot.json > SHA256SUMS)
+
+# 4. Tear down the per-run database and internal network completely.
+docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml down --volumes --remove-orphans
+```
 
 ### Operator run (one scenario, one task, one run)
 
@@ -137,6 +210,9 @@ and end timestamps, as described in the review contract below. From the reposito
   tmp=$(mktemp "$dir/.snapshot.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
   go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" > "$tmp"
+  # When freezing an isolated run, also bind its verified pre-run probe manifest:
+  # go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" \
+  #   -isolation-probe "$dir/isolation-probe.json" > "$tmp"
   ln "$tmp" "$dir/snapshot.json"
   (cd "$dir" && set -C && sha256sum boundary.json snapshot.json > SHA256SUMS)
 )
