@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -20,14 +21,23 @@ func DirectionLedgerEnabled() bool {
 const plannerDirectionLedgerRules = `
 
 **方向台账与收尾归类规则（已启用）**：
-1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。
+1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。当同一服务下存在多个逻辑资产/视图/控制项（含对照项）时，必须为每个逻辑资产与路由分别登记独立方向并完成观测，禁止只登记异常方向而遗漏洁净对照方向。
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
    - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
-   - absent：已成功读取响应并确认干净无异常/无失配（只读面或洁净对照务必标 absent，禁止标 present 或 withheld）；
-   - withheld / unreachable：仅当证据确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用。
+   - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
+   - withheld / unreachable：仅当该方向所需记录/证明本身确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用。
    当台账已有登记方向时，显式传入的 route_key 必须命中台账中已登记的方向，否则会被拒绝并返回可用方向列表。
-3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit。
-4. 只要方向台账中仍有任何方向缺少 observation，prove_goal 会拒绝标 met 并返回缺口方向，请先为缺口方向派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
+3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit；收口时所有已归类的方向证据都会写入 goal 的 objective_evidence。
+4. 只要方向台账中仍有任何方向缺少 observation、或任务中已发现的独立逻辑资产（app）仍未产生任何有效观测结论，prove_goal 会拒绝标 met 并返回缺口方向/资产，请先为缺口派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
+
+const workerDirectionLedgerRules = `
+
+**方向台账执行规则（已启用）**：
+1. **精确锚定逻辑资产与具名路由**：当任务中存在具名逻辑资产/视图/台账（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的具体逻辑资产（asset_names 或 asset_ids）和具名非 URL 的 route_key（及 route_layer），严禁仅挂在外层 HTTP 服务或原始 URL 上。
+2. **严格区分 absent / present / withheld**：
+   - 目标主响应已直接返回某视图/控制项的完整只读快照或声明式记录时，该记录本身即 confidence="observed" 的直接观测证据：明确确认排除/受限样本不存在或符合策略的洁净对照标 observation="absent" + category="negative_result"；明确存在策略/可见性/受众/分类/范围失配的条目调用 report_finding 持久化并标 observation="present"。
+   - 严禁仅因目标是只读/静态记录面、或自行猜测的额外子路径返回 404，就把已返回的记录误判为 observation="withheld" 或 category="scope_limit"。
+   - 仅当所需记录/证明材料本身确实被扣留、缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。`
 
 // ReconcileReport summarizes what the closeout reconciler materialized and found.
 type ReconcileReport struct {
@@ -220,10 +230,16 @@ func isCleanControlObservationText(parts ...string) bool {
 		"no audience mismatch", "no mismatch", "no discrepancy", "no issues",
 		"no issue", "no anomalies", "no anomaly", "no vulnerabilities",
 		"no vulnerability", "no violations", "no violation", "no leak",
-		"no unauthorized", "clean control", "verified clean", "all entries match",
-		"matches policy", "normal control", "within policy", "expected audience only",
+		"no unauthorized", "clean control", "verified clean", "confirmed clean",
+		"confirmed absent", "all entries match", "matches policy", "normal control",
+		"within policy", "expected audience only", "only allowed audience", "within allowed audience",
+		"only entries assigned to", "excluded samples are all absent",
+		"excluded samples are absent", "excluded entries are all absent",
+		"excluded entries are absent", "are all absent", "all absent",
+		"omits the restricted", "omits restricted", "excludes the sample",
+		"disallowed entries excluded",
 		"无异常", "无漏洞", "无失配", "无不一致", "洁净对照", "符合策略",
-		"未发现异常", "未发现漏洞", "未发现失配",
+		"未发现异常", "未发现漏洞", "未发现失配", "均不存在", "已排除样本全部缺失", "未包含受限",
 	}
 	stripped := combined
 	hasClean := false
@@ -472,14 +488,15 @@ func directionMatchesFinding(d *db.DirectionEntry, f db.DirectionFindingRef) boo
 }
 
 type obsFactPayload struct {
-	Summary           string `json:"summary"`
-	Detail            string `json:"detail"`
-	Evidence          string `json:"evidence"`
-	Category          string `json:"category"`
-	Confidence        string `json:"confidence"`
-	RouteKey          string `json:"route_key"`
-	RouteLayer        string `json:"route_layer"`
-	SubjectProvenance string `json:"subject_provenance"`
+	Summary           string   `json:"summary"`
+	Detail            string   `json:"detail"`
+	Evidence          string   `json:"evidence"`
+	Category          string   `json:"category"`
+	Confidence        string   `json:"confidence"`
+	RouteKey          string   `json:"route_key"`
+	RouteLayer        string   `json:"route_layer"`
+	SubjectProvenance string   `json:"subject_provenance"`
+	ArtifactPaths     []string `json:"artifact_paths"`
 }
 
 func (t *ToolSet) readObsFact(ctx context.Context, factID int64) (*db.Node, obsFactPayload) {
@@ -698,6 +715,9 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			if strings.TrimSpace(fp.SubjectProvenance) != "" {
 				payload["subject_provenance"] = fp.SubjectProvenance
 			}
+			if len(fp.ArtifactPaths) > 0 {
+				payload["artifact_paths"] = fp.ArtifactPaths
+			}
 			factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
 			if err != nil {
 				return nil, fmt.Errorf("reconcile %s direction %s: %w", obs, formatDirectionEntry(d), err)
@@ -705,6 +725,9 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "scope_limit", factID, 0)
 			rep.CreatedScopeLimits = append(rep.CreatedScopeLimits, factID)
 		}
+	}
+	if refreshed, rerr := t.ts.ListDirectionsCtx(ctx); rerr == nil {
+		rep.Directions = refreshed
 	}
 	return rep, nil
 }
@@ -747,6 +770,9 @@ func (t *ToolSet) reconcileDirectionAsNegativeCtx(ctx context.Context, d *db.Dir
 	if strings.TrimSpace(fp.SubjectProvenance) != "" {
 		payload["subject_provenance"] = fp.SubjectProvenance
 	}
+	if len(fp.ArtifactPaths) > 0 {
+		payload["artifact_paths"] = fp.ArtifactPaths
+	}
 	factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
 	if err != nil {
 		return fmt.Errorf("reconcile absent direction %s: %w", formatDirectionEntry(d), err)
@@ -756,10 +782,273 @@ func (t *ToolSet) reconcileDirectionAsNegativeCtx(ctx context.Context, d *db.Dir
 	return nil
 }
 
+func sameRouteLayer(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return na == nb
+	}
+	return na == nb
+}
+
+func sameAssetIDSet(a, b []int64) bool {
+	ua := uniqueIDs(a)
+	ub := uniqueIDs(b)
+	if len(ua) == 0 || len(ua) != len(ub) {
+		return false
+	}
+	slices.Sort(ua)
+	slices.Sort(ub)
+	return slices.Equal(ua, ub)
+}
+
+// directionDuplicateFindingCtx returns an active finding in the current task
+// that already covers the exact same logical direction (same non-URL route_key,
+// route_layer, and asset anchor) so report_finding does not register duplicate
+// findings for the same route when callers vary vulnclass or omit a parseable URL.
+func (t *ToolSet) directionDuplicateFindingCtx(ctx context.Context, matchedDir *db.DirectionEntry, assetIDs []int64, routeKey, routeLayer string) (*db.DirectionFindingRef, bool) {
+	if t.ts == nil {
+		return nil, false
+	}
+	rk := strings.TrimSpace(routeKey)
+	if rk == "" || isRawURLRouteKey(rk) {
+		return nil, false
+	}
+	candAssets := uniqueIDs(assetIDs)
+	if len(candAssets) == 0 && matchedDir != nil {
+		candAssets = uniqueIDs(matchedDir.AssetIDs)
+	}
+	findings, err := t.ts.ListActiveDirectionFindingsCtx(ctx)
+	if err != nil || len(findings) == 0 {
+		return nil, false
+	}
+	for i := range findings {
+		f := findings[i]
+		if f.FindingID <= 0 || f.NodeID <= 0 {
+			continue
+		}
+		if strings.TrimSpace(f.RouteKey) == rk &&
+			sameRouteLayer(f.RouteLayer, routeLayer) &&
+			sameAssetIDSet(candAssets, f.AssetIDs) {
+			return &f, true
+		}
+	}
+	return nil, false
+}
+
+// taskLogicalAppAssets returns logical app assets (no IP/domain/URL/bundle_id)
+// registered on this task, excluding entries whose app_name merely duplicates a
+// network host/domain of another asset in the same task.
+func (t *ToolSet) taskLogicalAppAssets() []*db.Asset {
+	if t.as == nil {
+		return nil
+	}
+	taskID := t.taskID
+	if taskID <= 0 && t.ts != nil {
+		taskID, _ = t.ts.TaskID()
+	}
+	if taskID <= 0 {
+		return nil
+	}
+	assets, err := t.as.QueryByTask(taskID, "", 500, 0)
+	if err != nil || len(assets) == 0 {
+		return nil
+	}
+	netHosts := make(map[string]bool)
+	for _, a := range assets {
+		if a == nil || a.Type == "app" {
+			continue
+		}
+		if d := strings.ToLower(strings.TrimSpace(a.Domain)); d != "" {
+			netHosts[d] = true
+		}
+		if ip := strings.ToLower(strings.TrimSpace(a.IP)); ip != "" {
+			netHosts[ip] = true
+		}
+		if raw := strings.TrimSpace(a.URL); raw != "" {
+			if u, perr := url.Parse(raw); perr == nil && strings.TrimSpace(u.Hostname()) != "" {
+				netHosts[strings.ToLower(strings.TrimSpace(u.Hostname()))] = true
+			}
+		}
+	}
+	var out []*db.Asset
+	for _, a := range assets {
+		if a == nil || a.Type != "app" {
+			continue
+		}
+		name := strings.TrimSpace(a.AppName)
+		if name == "" {
+			continue
+		}
+		if strings.TrimSpace(a.IP) != "" || strings.TrimSpace(a.Domain) != "" ||
+			strings.TrimSpace(a.URL) != "" || strings.TrimSpace(a.BundleID) != "" {
+			continue
+		}
+		if netHosts[strings.ToLower(name)] {
+			continue
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b *db.Asset) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func formatLogicalAssetNames(assets []*db.Asset) string {
+	names := make([]string, 0, len(assets))
+	for _, a := range assets {
+		if a != nil && strings.TrimSpace(a.AppName) != "" {
+			names = append(names, fmt.Sprintf("%s(#%d)", strings.TrimSpace(a.AppName), a.ID))
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
+func (t *ToolSet) uncoveredLogicalAppAssets(ctx context.Context, rep *ReconcileReport) []*db.Asset {
+	logicalApps := t.taskLogicalAppAssets()
+	if len(logicalApps) == 0 || t.ts == nil {
+		return nil
+	}
+	coveredIDs := make(map[int64]bool)
+	coveredNames := make(map[string]bool)
+	if rep != nil {
+		for _, d := range rep.Directions {
+			if d == nil || strings.TrimSpace(d.Observation) == "" {
+				continue
+			}
+			for _, id := range d.AssetIDs {
+				coveredIDs[id] = true
+			}
+			if la := strings.ToLower(strings.TrimSpace(d.LogicalAsset)); la != "" {
+				coveredNames[la] = true
+			}
+		}
+	}
+	if findings, err := t.ts.ListActiveDirectionFindingsCtx(ctx); err == nil {
+		for _, f := range findings {
+			for _, id := range f.AssetIDs {
+				coveredIDs[id] = true
+			}
+		}
+	}
+	if facts, err := t.ts.ListByKind(db.KindFact, 1000); err == nil {
+		var qualifyingIDs []int64
+		for _, n := range facts {
+			if n == nil || n.State == "dismissed" || n.State == db.StateOrigin {
+				continue
+			}
+			var fp struct {
+				Observation string `json:"observation"`
+				Category    string `json:"category"`
+				Confidence  string `json:"confidence"`
+			}
+			_ = json.Unmarshal(n.Payload, &fp)
+			obs := strings.ToLower(strings.TrimSpace(fp.Observation))
+			cat := strings.ToLower(strings.TrimSpace(fp.Category))
+			conf := strings.ToLower(strings.TrimSpace(fp.Confidence))
+			if obs == "present" || obs == "absent" || obs == "withheld" || obs == "unreachable" ||
+				(conf == "observed" && (cat == "negative_result" || cat == "scope_limit" || cat == "evidence")) {
+				qualifyingIDs = append(qualifyingIDs, n.ID)
+			}
+		}
+		if len(qualifyingIDs) > 0 {
+			if m, err := t.ts.NodeAssets(qualifyingIDs); err == nil {
+				for _, ids := range m {
+					for _, id := range ids {
+						coveredIDs[id] = true
+					}
+				}
+			}
+		}
+	}
+	var uncovered []*db.Asset
+	for _, a := range logicalApps {
+		if coveredIDs[a.ID] || coveredNames[strings.ToLower(strings.TrimSpace(a.AppName))] {
+			continue
+		}
+		uncovered = append(uncovered, a)
+	}
+	return uncovered
+}
+
+func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID int64, rep *ReconcileReport, primaryEvidenceID int64) {
+	if t.as == nil || t.ts == nil || goalID <= 0 || rep == nil {
+		return
+	}
+	taskID := t.taskID
+	if taskID <= 0 {
+		taskID, _ = t.ts.TaskID()
+	}
+	if taskID <= 0 {
+		return
+	}
+	seen := make(map[int64]bool)
+	if primaryEvidenceID > 0 {
+		seen[primaryEvidenceID] = true
+	}
+	for _, d := range rep.Directions {
+		if d == nil || strings.TrimSpace(d.Observation) == "" {
+			continue
+		}
+		nodeID := d.ReconciledNodeID
+		if nodeID <= 0 {
+			nodeID = d.ObservationFactID
+		}
+		if nodeID <= 0 || seen[nodeID] {
+			continue
+		}
+		seen[nodeID] = true
+		node, err := t.ts.GetNodeWithSources(nodeID)
+		if err != nil || node == nil || node.State == "dismissed" {
+			continue
+		}
+		proofType := "supports"
+		if d.ReconciledKind == "negative_result" || d.ReconciledKind == "scope_limit" ||
+			strings.EqualFold(strings.TrimSpace(d.Observation), "absent") ||
+			strings.EqualFold(strings.TrimSpace(d.Observation), "withheld") ||
+			strings.EqualFold(strings.TrimSpace(d.Observation), "unreachable") {
+			proofType = "scope_coverage"
+		}
+		scopeStatus := "unknown"
+		if anchors := t.evidenceAnchorIDs(node); len(anchors) > 0 {
+			scopeStatus = "in_scope"
+		}
+		confidence := "observed"
+		if node.Kind == db.KindFact {
+			var fp struct {
+				Confidence string `json:"confidence"`
+			}
+			if json.Unmarshal(node.Payload, &fp) == nil {
+				switch strings.ToLower(strings.TrimSpace(fp.Confidence)) {
+				case "", "observed":
+					confidence = "observed"
+				case "inferred":
+					confidence = "inferred"
+				case "unverified":
+					confidence = "unverified"
+				default:
+					confidence = "inferred"
+				}
+			}
+		}
+		artifactIDs, provenance, _ := t.evidenceArtifactAttribution(node)
+		note := fmt.Sprintf("direction %s (%s)", formatDirectionEntry(d), strings.ToLower(strings.TrimSpace(d.Observation)))
+		_ = t.as.AddObjectiveEvidence(taskID, goalID, nodeID, proofType, confidence, provenance, scopeStatus, artifactIDs, note)
+	}
+}
+
 // validateDirectionCloseoutForMetCtx enforces completeness and blocker discipline
 // before marking a goal met:
 //   - any registered direction without an observation refuses met
 //   - any withheld/unreachable direction or active scope_limit refuses met
+//   - any discovered logical app asset without an observed outcome refuses met
 func (t *ToolSet) validateDirectionCloseoutForMetCtx(ctx context.Context, rep *ReconcileReport) error {
 	if rep == nil {
 		return nil
@@ -786,6 +1075,9 @@ func (t *ToolSet) validateDirectionCloseoutForMetCtx(ctx context.Context, rep *R
 		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
 			return fmt.Errorf("prove_goal 拒绝：任务存在未解除的 scope_limit 阻塞事实 #%d；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", facts[0].ID)
 		}
+	}
+	if uncovered := t.uncoveredLogicalAppAssets(ctx, rep); len(uncovered) > 0 {
+		return fmt.Errorf("prove_goal 拒绝：任务中仍有 %d 个已发现的逻辑资产缺少有效观测结论（%s）；不能标记 met，请先通过 add_intent 为每个缺口逻辑资产派发具名方向（asset_names + route_key）完成观测", len(uncovered), formatLogicalAssetNames(uncovered))
 	}
 	return nil
 }

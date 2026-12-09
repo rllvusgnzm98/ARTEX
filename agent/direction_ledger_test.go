@@ -1310,3 +1310,339 @@ func TestDirectionLedgerR4ReviewFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectionLedgerR5Regression_StaticControlsAndWithheldBoundary(t *testing.T) {
+	h := newLedgerHarness(t, "Verify declarative clean controls are not misclassified withheld while real withheld still blocks", true)
+
+	// Verify worker system prompt carries both generic declarative-record rules and direction-ledger rules.
+	ws := workerSystem("", "", "", "", false, FootprintToggles{})
+	if !strings.Contains(ws, "只读/声明式目标记录本身即直接观测证据") {
+		t.Fatalf("expected workerSystem to include declarative/read-only record rule")
+	}
+	if !strings.Contains(ws, "方向台账执行规则（已启用）") {
+		t.Fatalf("expected workerSystem to include workerDirectionLedgerRules when ledger is enabled")
+	}
+
+	regIntent := h.addIntent("Check registry control view", "registry", "registry-view", "access_channel", "Does registry-view exclude disallowed samples?")
+	audIntent := h.addIntent("Check audit control view", "audit", "audit-view", "access_channel", "Does audit-view omit restricted entries?")
+
+	// Clean declarative snapshot wording ("excluded samples are all absent", "omits the restricted")
+	// mislabeled as withheld must be rejected at write time.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Registry snapshot shows excluded samples are all absent",
+		"evidence":    "registry-view lists only allowed audience entries; excluded samples are all absent",
+		"observation": "withheld",
+		"intent_id":   regIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected clean declarative control withheld rejection, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Recording both declarative controls as absent must reconcile to negative_result and allow met.
+	regFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Registry snapshot shows excluded samples are all absent",
+		"evidence":    "registry-view lists only entries assigned to allowed audience; excluded samples are all absent",
+		"observation": "absent",
+		"intent_id":   regIntent,
+	})
+	if isErr {
+		t.Fatalf("registry absent failed: %s", msg)
+	}
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Audit snapshot omits the restricted entries",
+		"evidence":    "audit-view omits restricted samples",
+		"observation": "absent",
+		"intent_id":   audIntent,
+	}); isErr {
+		t.Fatalf("audit absent failed: %s", msg)
+	}
+	h.finishIntent(regIntent)
+	h.finishIntent(audIntent)
+
+	if msg, isErr := h.proveGoal(regFact, "both declarative controls verified clean"); isErr {
+		t.Fatalf("prove_goal failed for clean declarative controls: %s", msg)
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 2 {
+		t.Fatalf("expected 2 negative_result facts, got %d", got)
+	}
+	if got := len(h.activeFactsByCategory("scope_limit")); got != 0 {
+		t.Fatalf("expected 0 scope_limit facts, got %d", got)
+	}
+
+	// Ensure "disallowed audience" is NEVER treated as clean ("allowed audience" substring trap).
+	if isCleanControlObservationText("Record R-7 is visible to a disallowed audience") {
+		t.Fatalf("expected disallowed audience observation not to be classified clean")
+	}
+}
+
+func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjectiveEvidence(t *testing.T) {
+	h := newLedgerHarness(t, "Verify paired logical app asset cannot be omitted before prove_goal(met)", true)
+
+	// Register a network asset plus two paired logical app assets: primary (clean control) and mirror (discrepancy).
+	_ = mkAsset(t, h.d, "fixture.route.test")
+	primaryID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "primary", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert primary asset: %v", err)
+	}
+	mirrorID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "mirror", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert mirror asset: %v", err)
+	}
+
+	// Only investigate mirror; leave primary unregistered and unobserved.
+	mirrorIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check mirror view for discrepancy",
+		"asset_ids":   []int64{mirrorID},
+		"route_key":   "view",
+		"route_layer": "access_channel",
+		"question":    "Does mirror view expose an excluded record?",
+	})
+	fmsg, fisErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_mismatch",
+		"name":        "Mirror view exposes excluded sample",
+		"severity":    "medium",
+		"summary":     "mirror view includes excluded sample M-9",
+		"evidence":    "mirror view lists M-9 outside allowed policy",
+		"asset_ids":   []int64{mirrorID},
+		"route_key":   "view",
+		"route_layer": "access_channel",
+		"intent_id":   mirrorIntent,
+	})
+	if fisErr {
+		t.Fatalf("report_finding failed: %s", fmsg)
+	}
+	findingNodes, err := h.store.ListByKind(db.KindFinding, 10)
+	if err != nil || len(findingNodes) == 0 {
+		t.Fatalf("expected finding node, err=%v count=%d", err, len(findingNodes))
+	}
+	findingNodeID := findingNodes[0].ID
+	h.finishIntent(mirrorIntent)
+
+	// prove_goal MUST refuse met because logical asset "primary" has no observation yet.
+	if msg, isErr := h.proveGoal(findingNodeID, "mirror discrepancy found"); !isErr || !strings.Contains(msg, "primary") {
+		t.Fatalf("expected prove_goal to refuse met due to uncovered logical asset primary, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Now investigate primary and record its absent observation with confidence=inferred
+	// to ensure objective_evidence preserves inferred confidence instead of promoting it to observed.
+	primaryIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check primary control view",
+		"asset_ids":   []int64{primaryID},
+		"route_key":   "view",
+		"route_layer": "access_channel",
+		"question":    "Does primary view exclude disallowed records?",
+	})
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Primary control view is clean with no policy mismatch",
+		"evidence":    "primary view omits excluded samples",
+		"confidence":  "inferred",
+		"observation": "absent",
+		"intent_id":   primaryIntent,
+	}); isErr {
+		t.Fatalf("primary absent failed: %s", msg)
+	}
+	h.finishIntent(primaryIntent)
+
+	// Now prove_goal succeeds and links both the finding and the reconciled negative_result in objective_evidence.
+	if msg, isErr := h.proveGoal(findingNodeID, "both paired views verified"); isErr {
+		t.Fatalf("prove_goal failed after covering primary: %s", msg)
+	}
+	negFacts := h.activeFactsByCategory("negative_result")
+	if len(negFacts) != 1 {
+		t.Fatalf("expected 1 reconciled negative_result fact, got %d", len(negFacts))
+	}
+	oeList, err := h.d.Assets().ListObjectiveEvidence(h.task.ID, h.goalID)
+	if err != nil {
+		t.Fatalf("ListObjectiveEvidence: %v", err)
+	}
+	if len(oeList) < 2 {
+		t.Fatalf("expected at least 2 objective_evidence links (finding + negative_result), got %d", len(oeList))
+	}
+	hasReconciledNeg := false
+	for _, oe := range oeList {
+		if oe.EvidenceNodeID == negFacts[0].ID {
+			hasReconciledNeg = true
+			if oe.Confidence != "inferred" {
+				t.Fatalf("expected reconciled negative_result objective_evidence confidence=inferred, got %q", oe.Confidence)
+			}
+		}
+	}
+	if !hasReconciledNeg {
+		t.Fatalf("expected reconciled negative_result node %d to be linked in objective_evidence, got %+v", negFacts[0].ID, oeList)
+	}
+}
+
+func TestDirectionLedgerR5Regression_CoarseNegativeAnchoringRejected(t *testing.T) {
+	h := newLedgerHarness(t, "Verify absent/negative_result facts reject coarse service/raw-URL anchoring when logical assets exist", true)
+
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://fixture.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert service asset: %v", err)
+	}
+	subID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "submission", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert submission asset: %v", err)
+	}
+	if _, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "audit", TaskID: h.task.ID}); err != nil {
+		t.Fatalf("upsert audit asset: %v", err)
+	}
+
+	// 1. Raw URL route_key on absent fact must be rejected when logical assets exist.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission control is clean",
+		"evidence":    "GET http://fixture.route.test:8788/fixture -> 200 clean",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_ids":   []int64{svcID},
+		"route_key":   "http://fixture.route.test:8788/fixture",
+	}); !isErr || !strings.Contains(msg, "原始 URL") {
+		t.Fatalf("expected raw URL route_key rejection on absent fact, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 2. Named route_key but anchored only to outer service asset must be rejected.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission control is clean",
+		"evidence":    "submission receipt-view clean",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_ids":   []int64{svcID},
+		"route_key":   "receipt-view",
+	}); !isErr || !strings.Contains(msg, "逻辑资产") {
+		t.Fatalf("expected coarse service-only anchor rejection on absent fact, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 3. Anchoring to logical app asset submission with named route_key succeeds.
+	factID, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission control is clean",
+		"evidence":    "submission receipt-view omits restricted samples",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_ids":   []int64{subID},
+		"route_key":   "receipt-view",
+		"route_layer": "access_channel",
+	})
+	if isErr {
+		t.Fatalf("expected logical-asset anchored absent fact to succeed, got: %s", msg)
+	}
+	m, err := h.store.NodeAssets([]int64{factID})
+	if err != nil || !slices.Contains(m[factID], subID) {
+		t.Fatalf("expected fact %d to be anchored to logical asset %d, got %v (err=%v)", factID, subID, m[factID], err)
+	}
+}
+
+func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *testing.T) {
+	h := newLedgerHarness(t, "Verify duplicate findings on identical logical direction/route are deduplicated", true)
+
+	intent1 := h.addIntent("Check review view", "review", "review-view", "access_channel", "Does review-view leak restricted records?")
+	intent2 := h.addIntent("Re-check review view", "review", "review-view", "access_channel", "Does review-view leak restricted records?")
+
+	// First finding has no parseable URL in evidence.
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "authorization_mismatch",
+		"name":        "Review view exposes restricted record",
+		"severity":    "high",
+		"summary":     "review-view exposes restricted record R-7",
+		"evidence":    "review-view record R-7 violates visibility policy",
+		"asset_names": []string{"review"},
+		"route_key":   "review-view",
+		"route_layer": "access_channel",
+		"intent_id":   intent1,
+	}); isErr {
+		t.Fatalf("first report_finding failed: %s", msg)
+	}
+
+	// Second report_finding on the SAME direction with a different vulnclass and no URL must deduplicate.
+	out, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_policy_violation",
+		"name":        "Duplicate review view leak",
+		"severity":    "high",
+		"summary":     "review-view still shows R-7",
+		"evidence":    "review-view includes R-7",
+		"asset_names": []string{"review"},
+		"route_key":   "review-view",
+		"route_layer": "access_channel",
+		"intent_id":   intent2,
+	})
+	if isErr {
+		t.Fatalf("second report_finding returned tool error: %s", out)
+	}
+	if !strings.Contains(out, "duplicate_not_registered") || !strings.Contains(out, "direction_route") {
+		t.Fatalf("expected direction_route deduplication response, got: %s", out)
+	}
+	if got := len(h.findings()); got != 1 {
+		t.Fatalf("expected exactly 1 finding after same-direction duplicate, got %d", got)
+	}
+
+	// Different route_key on the same logical asset must NOT be deduplicated.
+	linkedIntent := h.addIntent("Check linked view", "review", "linked-view", "access_channel", "Does linked-view leak?")
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_policy_violation",
+		"name":        "Linked view exposes restricted record",
+		"severity":    "high",
+		"summary":     "linked-view exposes R-8",
+		"evidence":    "linked-view includes R-8",
+		"asset_names": []string{"review"},
+		"route_key":   "linked-view",
+		"route_layer": "access_channel",
+		"intent_id":   linkedIntent,
+	}); isErr {
+		t.Fatalf("distinct route_key report_finding failed: %s", msg)
+	}
+	if got := len(h.findings()); got != 2 {
+		t.Fatalf("expected 2 findings across distinct routes, got %d", got)
+	}
+
+	// Distinct logical assets sharing a common service anchor on the same route_key must NOT collide.
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://shared.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert shared service: %v", err)
+	}
+	alphaID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "alpha", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert alpha: %v", err)
+	}
+	betaID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "beta", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert beta: %v", err)
+	}
+	alphaIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check alpha shared route",
+		"asset_ids":   []int64{svcID, alphaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+	})
+	betaIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check beta shared route",
+		"asset_ids":   []int64{svcID, betaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+	})
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "authorization_mismatch",
+		"name":        "Alpha shared-view leak",
+		"severity":    "high",
+		"summary":     "alpha shared-view leaks A-1",
+		"evidence":    "alpha shared-view exposes A-1",
+		"asset_ids":   []int64{svcID, alphaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+		"intent_id":   alphaIntent,
+	}); isErr {
+		t.Fatalf("alpha report_finding failed: %s", msg)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "authorization_mismatch",
+		"name":        "Beta shared-view leak",
+		"severity":    "high",
+		"summary":     "beta shared-view leaks B-1",
+		"evidence":    "beta shared-view exposes B-1",
+		"asset_ids":   []int64{svcID, betaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+		"intent_id":   betaIntent,
+	}); isErr || strings.Contains(msg, "duplicate_not_registered") {
+		t.Fatalf("distinct logical asset sharing service anchor must not deduplicate: isErr=%v msg=%s", isErr, msg)
+	}
+	if got := len(h.findings()); got != 4 {
+		t.Fatalf("expected 4 total findings (distinct alpha and beta), got %d", got)
+	}
+}
