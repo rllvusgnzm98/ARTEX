@@ -1422,7 +1422,8 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 		t.Fatalf("expected prove_goal to refuse met due to uncovered logical asset primary, got isErr=%v msg=%q", isErr, msg)
 	}
 
-	// Now investigate primary and record its absent observation.
+	// Now investigate primary and record its absent observation with confidence=inferred
+	// to ensure objective_evidence preserves inferred confidence instead of promoting it to observed.
 	primaryIntent := h.addIntentRaw(map[string]any{
 		"summary":     "Check primary control view",
 		"asset_ids":   []int64{primaryID},
@@ -1433,6 +1434,7 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 	if _, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Primary control view is clean with no policy mismatch",
 		"evidence":    "primary view omits excluded samples",
+		"confidence":  "inferred",
 		"observation": "absent",
 		"intent_id":   primaryIntent,
 	}); isErr {
@@ -1459,6 +1461,9 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 	for _, oe := range oeList {
 		if oe.EvidenceNodeID == negFacts[0].ID {
 			hasReconciledNeg = true
+			if oe.Confidence != "inferred" {
+				t.Fatalf("expected reconciled negative_result objective_evidence confidence=inferred, got %q", oe.Confidence)
+			}
 		}
 	}
 	if !hasReconciledNeg {

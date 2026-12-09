@@ -1016,9 +1016,20 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 		if anchors := t.evidenceAnchorIDs(node); len(anchors) > 0 {
 			scopeStatus = "in_scope"
 		}
+		confidence := "observed"
+		if node.Kind == db.KindFact {
+			var fp struct {
+				Confidence string `json:"confidence"`
+			}
+			if json.Unmarshal(node.Payload, &fp) == nil {
+				if c := strings.ToLower(strings.TrimSpace(fp.Confidence)); c != "" {
+					confidence = c
+				}
+			}
+		}
 		artifactIDs, provenance, _ := t.evidenceArtifactAttribution(node)
 		note := fmt.Sprintf("direction %s (%s)", formatDirectionEntry(d), strings.ToLower(strings.TrimSpace(d.Observation)))
-		_ = t.as.AddObjectiveEvidence(taskID, goalID, nodeID, proofType, "observed", provenance, scopeStatus, artifactIDs, note)
+		_ = t.as.AddObjectiveEvidence(taskID, goalID, nodeID, proofType, confidence, provenance, scopeStatus, artifactIDs, note)
 	}
 }
 
