@@ -722,6 +722,9 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			rep.CreatedScopeLimits = append(rep.CreatedScopeLimits, factID)
 		}
 	}
+	if refreshed, rerr := t.ts.ListDirectionsCtx(ctx); rerr == nil {
+		rep.Directions = refreshed
+	}
 	return rep, nil
 }
 

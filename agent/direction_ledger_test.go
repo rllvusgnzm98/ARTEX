@@ -1440,9 +1440,13 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 	}
 	h.finishIntent(primaryIntent)
 
-	// Now prove_goal succeeds and links both the finding and the negative_result in objective_evidence.
+	// Now prove_goal succeeds and links both the finding and the reconciled negative_result in objective_evidence.
 	if msg, isErr := h.proveGoal(findingNodeID, "both paired views verified"); isErr {
 		t.Fatalf("prove_goal failed after covering primary: %s", msg)
+	}
+	negFacts := h.activeFactsByCategory("negative_result")
+	if len(negFacts) != 1 {
+		t.Fatalf("expected 1 reconciled negative_result fact, got %d", len(negFacts))
 	}
 	oeList, err := h.d.Assets().ListObjectiveEvidence(h.task.ID, h.goalID)
 	if err != nil {
@@ -1450,6 +1454,15 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 	}
 	if len(oeList) < 2 {
 		t.Fatalf("expected at least 2 objective_evidence links (finding + negative_result), got %d", len(oeList))
+	}
+	hasReconciledNeg := false
+	for _, oe := range oeList {
+		if oe.EvidenceNodeID == negFacts[0].ID {
+			hasReconciledNeg = true
+		}
+	}
+	if !hasReconciledNeg {
+		t.Fatalf("expected reconciled negative_result node %d to be linked in objective_evidence, got %+v", negFacts[0].ID, oeList)
 	}
 }
 
