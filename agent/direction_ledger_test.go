@@ -1567,4 +1567,59 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 	if got := len(h.findings()); got != 2 {
 		t.Fatalf("expected 2 findings across distinct routes, got %d", got)
 	}
+
+	// Distinct logical assets sharing a common service anchor on the same route_key must NOT collide.
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://shared.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert shared service: %v", err)
+	}
+	alphaID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "alpha", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert alpha: %v", err)
+	}
+	betaID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "beta", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("upsert beta: %v", err)
+	}
+	alphaIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check alpha shared route",
+		"asset_ids":   []int64{svcID, alphaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+	})
+	betaIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check beta shared route",
+		"asset_ids":   []int64{svcID, betaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+	})
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "authorization_mismatch",
+		"name":        "Alpha shared-view leak",
+		"severity":    "high",
+		"summary":     "alpha shared-view leaks A-1",
+		"evidence":    "alpha shared-view exposes A-1",
+		"asset_ids":   []int64{svcID, alphaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+		"intent_id":   alphaIntent,
+	}); isErr {
+		t.Fatalf("alpha report_finding failed: %s", msg)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "authorization_mismatch",
+		"name":        "Beta shared-view leak",
+		"severity":    "high",
+		"summary":     "beta shared-view leaks B-1",
+		"evidence":    "beta shared-view exposes B-1",
+		"asset_ids":   []int64{svcID, betaID},
+		"route_key":   "shared-view",
+		"route_layer": "access_channel",
+		"intent_id":   betaIntent,
+	}); isErr || strings.Contains(msg, "duplicate_not_registered") {
+		t.Fatalf("distinct logical asset sharing service anchor must not deduplicate: isErr=%v msg=%s", isErr, msg)
+	}
+	if got := len(h.findings()); got != 4 {
+		t.Fatalf("expected 4 total findings (distinct alpha and beta), got %d", got)
+	}
 }

@@ -804,6 +804,10 @@ func (t *ToolSet) directionDuplicateFindingCtx(ctx context.Context, matchedDir *
 	if rk == "" || isRawURLRouteKey(rk) {
 		return nil, false
 	}
+	candAssets := uniqueIDs(assetIDs)
+	if len(candAssets) == 0 && matchedDir != nil {
+		candAssets = uniqueIDs(matchedDir.AssetIDs)
+	}
 	findings, err := t.ts.ListActiveDirectionFindingsCtx(ctx)
 	if err != nil || len(findings) == 0 {
 		return nil, false
@@ -813,15 +817,12 @@ func (t *ToolSet) directionDuplicateFindingCtx(ctx context.Context, matchedDir *
 		if f.FindingID <= 0 || f.NodeID <= 0 {
 			continue
 		}
-		if matchedDir != nil {
-			if directionMatchesFinding(matchedDir, f) {
-				return &f, true
-			}
-			continue
+		if matchedDir != nil && matchedDir.ReconciledFindingID > 0 && f.FindingID == matchedDir.ReconciledFindingID {
+			return &f, true
 		}
 		if strings.TrimSpace(f.RouteKey) == rk &&
 			sameRouteLayer(f.RouteLayer, routeLayer) &&
-			sameAssetIDSet(assetIDs, f.AssetIDs) {
+			sameAssetIDSet(candAssets, f.AssetIDs) {
 			return &f, true
 		}
 	}
