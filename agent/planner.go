@@ -419,7 +419,11 @@ const plannerGoalDispositionRules = `
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + plannerGoalDispositionRules + artifactSpec(workDir) + untrustedDataRule + plannerHoneypotRules + chainskel.PlannerMetaRules
+	rules := plannerGoalDispositionRules
+	if DirectionLedgerEnabled() {
+		rules += plannerDirectionLedgerRules
+	}
+	return body + rules + artifactSpec(workDir) + untrustedDataRule + plannerHoneypotRules + chainskel.PlannerMetaRules
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

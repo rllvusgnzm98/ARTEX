@@ -70,6 +70,7 @@ SELECT COALESCE(jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'state'
             'route_layer', n.payload->'route_layer')
     END,
     'category', CASE WHEN n.kind='fact' THEN n.payload->'category' END,
+    'observation', CASE WHEN n.kind='fact' THEN n.payload->'observation' END,
     'confidence', CASE WHEN n.kind='fact' THEN n.payload->'confidence' END,
     'evidence_ids', CASE WHEN n.kind='fact' THEN n.payload->'evidence_ids' END,
     'subject_provenance', CASE WHEN n.kind='fact' THEN n.payload->'subject_provenance' END,

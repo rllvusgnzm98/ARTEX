@@ -1822,3 +1822,37 @@ CREATE INDEX IF NOT EXISTS idx_operator_questions_task_status
     ON operator_questions(task_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_operator_questions_task_intent
     ON operator_questions(task_id, intent_id);
+
+-- =====================================================================
+-- 方向台账（direction_ledger，只追加 IF NOT EXISTS）
+-- =====================================================================
+-- 意图创建时登记任务内结构化探索方向（逻辑资产、route_key、route_layer、待回答问题），
+-- 同一方向只登记一次；record_fact 上报 observation 后由收尾归类器确定性落为
+-- pending finding / negative_result / scope_limit。
+CREATE TABLE IF NOT EXISTS direction_ledger (
+    id                    BIGSERIAL PRIMARY KEY,
+    task_id               BIGINT NOT NULL DEFAULT 0,
+    exploration_id        BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    logical_asset         TEXT NOT NULL DEFAULT '',
+    asset_ids             JSONB NOT NULL DEFAULT '[]'::jsonb,
+    route_key             TEXT NOT NULL DEFAULT '',
+    route_layer           TEXT NOT NULL DEFAULT '',
+    question              TEXT NOT NULL DEFAULT '',
+    intent_id             BIGINT NOT NULL DEFAULT 0,
+    observation           TEXT NOT NULL DEFAULT ''
+        CHECK (observation IN ('','present','absent','withheld','unreachable')),
+    observation_fact_id   BIGINT NOT NULL DEFAULT 0,
+    reconciled_kind       TEXT NOT NULL DEFAULT ''
+        CHECK (reconciled_kind IN ('','finding','negative_result','scope_limit')),
+    reconciled_node_id    BIGINT NOT NULL DEFAULT 0,
+    reconciled_finding_id BIGINT NOT NULL DEFAULT 0,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_direction_ledger_exp_dir
+    ON direction_ledger(exploration_id, lower(logical_asset), route_key, lower(route_layer));
+CREATE INDEX IF NOT EXISTS idx_direction_ledger_exp
+    ON direction_ledger(exploration_id, id);
+CREATE INDEX IF NOT EXISTS idx_direction_ledger_exp_intent
+    ON direction_ledger(exploration_id, intent_id);
+
