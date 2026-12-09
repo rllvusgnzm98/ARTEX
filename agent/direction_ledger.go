@@ -488,14 +488,15 @@ func directionMatchesFinding(d *db.DirectionEntry, f db.DirectionFindingRef) boo
 }
 
 type obsFactPayload struct {
-	Summary           string `json:"summary"`
-	Detail            string `json:"detail"`
-	Evidence          string `json:"evidence"`
-	Category          string `json:"category"`
-	Confidence        string `json:"confidence"`
-	RouteKey          string `json:"route_key"`
-	RouteLayer        string `json:"route_layer"`
-	SubjectProvenance string `json:"subject_provenance"`
+	Summary           string   `json:"summary"`
+	Detail            string   `json:"detail"`
+	Evidence          string   `json:"evidence"`
+	Category          string   `json:"category"`
+	Confidence        string   `json:"confidence"`
+	RouteKey          string   `json:"route_key"`
+	RouteLayer        string   `json:"route_layer"`
+	SubjectProvenance string   `json:"subject_provenance"`
+	ArtifactPaths     []string `json:"artifact_paths"`
 }
 
 func (t *ToolSet) readObsFact(ctx context.Context, factID int64) (*db.Node, obsFactPayload) {
@@ -714,6 +715,9 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 			if strings.TrimSpace(fp.SubjectProvenance) != "" {
 				payload["subject_provenance"] = fp.SubjectProvenance
 			}
+			if len(fp.ArtifactPaths) > 0 {
+				payload["artifact_paths"] = fp.ArtifactPaths
+			}
 			factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
 			if err != nil {
 				return nil, fmt.Errorf("reconcile %s direction %s: %w", obs, formatDirectionEntry(d), err)
@@ -765,6 +769,9 @@ func (t *ToolSet) reconcileDirectionAsNegativeCtx(ctx context.Context, d *db.Dir
 	}
 	if strings.TrimSpace(fp.SubjectProvenance) != "" {
 		payload["subject_provenance"] = fp.SubjectProvenance
+	}
+	if len(fp.ArtifactPaths) > 0 {
+		payload["artifact_paths"] = fp.ArtifactPaths
 	}
 	factID, err := t.ts.AddFactCtx(ctx, payload, "reconciler", d.AssetIDs, d.IntentID)
 	if err != nil {
