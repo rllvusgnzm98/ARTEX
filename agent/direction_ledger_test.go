@@ -1646,3 +1646,339 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 		t.Fatalf("expected 4 total findings (distinct alpha and beta), got %d", got)
 	}
 }
+
+func TestDirectionLedgerR8Regression_TransportUmbrellaDoesNotBlockAccessChannelDiscovery(t *testing.T) {
+	h := newLedgerHarness(t, "Compare catalog primary-entries and mirror-entries without coarse transport collapse", true)
+
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://fixture.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertHTTPService: %v", err)
+	}
+	// Planner opens with a coarse transport umbrella on the service asset only.
+	coarseIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Inspect fixture web surface",
+		"asset_ids":   []int64{svcID},
+		"route_key":   "fixture-main",
+		"route_layer": "transport",
+		"question":    "What views exist on fixture?",
+	})
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Fixture surface returned 404 on guessed /admin subroute",
+		"evidence":    "GET /admin -> 404 Not Found",
+		"observation": "withheld",
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("record_fact on coarse umbrella failed: %s", msg)
+	}
+
+	// Worker discovers real logical asset + access_channel views and must NOT be blocked by fixture-main(transport).
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "policy_mismatch",
+		"name":        "Mirror view includes restricted entry M-02",
+		"severity":    "medium",
+		"summary":     "catalog mirror-entries exposes M-02",
+		"evidence":    "GET /catalog/mirror-entries -> M-02 visible",
+		"asset_names": []string{"catalog"},
+		"route_key":   "mirror-entries",
+		"route_layer": "access_channel",
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("report_finding on newly discovered access_channel route rejected: %s", msg)
+	}
+	primaryFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Primary entries omits the restricted sample entries specified by policy",
+		"evidence":    "GET /catalog/primary-entries -> excluded samples omitted",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_names": []string{"catalog"},
+		"route_key":   "primary-entries",
+		"route_layer": "access_channel",
+		"intent_id":   coarseIntent,
+	})
+	if isErr {
+		t.Fatalf("record_fact absent on new access_channel route rejected: %s", msg)
+	}
+	h.finishIntent(coarseIntent)
+
+	if pmsg, pisErr := h.proveGoal(primaryFact, "catalog views verified despite earlier coarse transport umbrella"); pisErr {
+		t.Fatalf("prove_goal failed despite resolved logical access_channel views: %s", pmsg)
+	}
+	if got := len(h.findings()); got != 1 {
+		t.Fatalf("expected exactly 1 finding, got %d: %+v", got, h.findings())
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 1 {
+		t.Fatalf("expected 1 negative_result (no bogus fixture-main reconciler negative), got %d", got)
+	}
+}
+
+func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *testing.T) {
+	h := newLedgerHarness(t, "Separate paired [north,south] shared-inventory from single north/south inventory", true)
+
+	pairIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check shared inventory pair claim",
+		"asset_names": []string{"south", "north"},
+		"route_key":   "shared-inventory",
+		"route_layer": "access_channel",
+		"question":    "Does paired [north,south] shared-inventory exclude restricted items?",
+	})
+	northIntent := h.addIntent("Check north-only inventory", "north", "inventory", "access_channel", "Is north inventory clean?")
+	southIntent := h.addIntent("Check south-only inventory", "south", "inventory", "access_channel", "Does south inventory leak S-03?")
+
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 3 {
+		t.Fatalf("expected 3 distinct directions (pair, north, south), got %d: %+v", len(dirs), dirs)
+	}
+	var pairDir *db.DirectionEntry
+	for _, d := range dirs {
+		if d.RouteKey == "shared-inventory" {
+			pairDir = d
+		}
+	}
+	if pairDir == nil || pairDir.LogicalAsset != "north+south" || len(pairDir.AssetIDs) != 2 {
+		t.Fatalf("expected canonical sorted multi-asset key north+south with 2 asset IDs, got %+v", pairDir)
+	}
+
+	// Re-registering with reversed asset_names order must hit the exact same ledger row.
+	recheckPairIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Recheck shared inventory pair claim",
+		"asset_names": []string{"north", "south"},
+		"route_key":   "shared-inventory",
+		"route_layer": "access_channel",
+	})
+	h.finishIntent(recheckPairIntent)
+	dirsAfter, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirsAfter) != 3 {
+		t.Fatalf("expected reversed [north,south] to deduplicate onto north+south (3 rows total), got %d", len(dirsAfter))
+	}
+
+	// Passing route_key itself as single asset_name when north+south already exist must be rejected.
+	rawBad, _ := json.Marshal(map[string]any{
+		"summary":     "Check shared-inventory bogus asset",
+		"asset_names": []string{"shared-inventory"},
+		"route_key":   "shared-inventory",
+		"route_layer": "access_channel",
+	})
+	if res, err := h.planner.addIntent().Call(context.Background(), rawBad, nil); err != nil || !res.IsError {
+		t.Fatalf("expected error when asset_names=[shared-inventory] equals route_key alongside north/south, got err=%v res=%+v", err, res)
+	}
+
+	// Recording both negatives and south finding reconciles cleanly with distinct asset sets.
+	northID := h.logicalAssetID("north")
+	southID := h.logicalAssetID("south")
+	pairFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Paired snapshot confirms no restricted item on shared-inventory",
+		"evidence":    "GET /shared-inventory -> clean across [north,south]",
+		"observation": "absent",
+		"intent_id":   pairIntent,
+	})
+	if isErr {
+		t.Fatalf("pair negative record_fact failed: %s", msg)
+	}
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "North-only inventory is clean",
+		"evidence":    "GET /north/inventory -> clean",
+		"observation": "absent",
+		"intent_id":   northIntent,
+	}); isErr {
+		t.Fatalf("north negative record_fact failed: %s", msg)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "scope_mismatch",
+		"name":        "South inventory exposes S-03",
+		"severity":    "medium",
+		"summary":     "south inventory includes S-03",
+		"evidence":    "GET /south/inventory -> S-03 present",
+		"asset_ids":   []int64{southID},
+		"route_key":   "inventory",
+		"route_layer": "access_channel",
+		"intent_id":   southIntent,
+	}); isErr {
+		t.Fatalf("south report_finding failed: %s", msg)
+	}
+	h.finishIntent(pairIntent)
+	h.finishIntent(northIntent)
+	h.finishIntent(southIntent)
+
+	if pmsg, pisErr := h.proveGoal(pairFact, "all three split-scope directions verified"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+	negs := h.activeFactsByCategory("negative_result")
+	if len(negs) != 2 {
+		t.Fatalf("expected 2 negative_results, got %d", len(negs))
+	}
+	for _, n := range negs {
+		rk, _, _, aids := factRouteAndAssets(t, h.store, n)
+		if rk == "shared-inventory" && (!slices.Contains(aids, northID) || !slices.Contains(aids, southID)) {
+			t.Fatalf("shared-inventory negative_result must bind both north(%d) and south(%d), got %v", northID, southID, aids)
+		}
+	}
+}
+
+func TestDirectionLedgerR8Regression_ObservationMonotonicityAndOmittedWording(t *testing.T) {
+	h := newLedgerHarness(t, "Protect established absent/present observations from withheld downgrade and clean omitted wording", true)
+
+	subIntent := h.addIntent("Check submission snapshot", "submission", "receipt-view", "access_channel", "Does receipt-view exclude disallowed samples?")
+	audIntent := h.addIntent("Check audit receipt", "audit", "audit-receipt", "access_channel", "Does audit-receipt violate receipt policy?")
+
+	// "omitted" / "not withheld" wording must not falsely trigger withheld protection, and clean omitted mislabeled withheld is rejected.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission receipt-view omits the restricted entries; not withheld",
+		"evidence":    "GET /receipt-view -> 200 OK, restricted entries omitted",
+		"observation": "withheld",
+		"intent_id":   subIntent,
+	}); !isErr || !strings.Contains(msg, "absent") {
+		t.Fatalf("expected omitted clean control mislabeled withheld to be rejected, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	subFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission receipt-view omits the restricted entries; not withheld",
+		"evidence":    "GET /receipt-view -> 200 OK, restricted entries omitted",
+		"category":    "negative_result",
+		"confidence":  "observed",
+		"observation": "absent",
+		"intent_id":   subIntent,
+	})
+	if isErr {
+		t.Fatalf("absent negative_result with omitted/not-withheld wording failed: %s", msg)
+	}
+
+	// Attempting to overwrite established absent observation with a later 403/withheld check must be refused.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Guessed /receipt-view/raw returned 403 Forbidden",
+		"evidence":    "GET /receipt-view/raw -> 403 Forbidden",
+		"observation": "withheld",
+		"intent_id":   subIntent,
+	}); !isErr || !strings.Contains(msg, "确定性观测结果") {
+		t.Fatalf("expected downgrade from absent to withheld to be rejected, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Early stale negative on audit-receipt must be dismissed once confirmed finding lands on audit/audit-receipt.
+	subID := h.logicalAssetID("submission")
+	audID := h.logicalAssetID("audit")
+	staleAudNeg, err := h.store.AddFactCtx(context.Background(), map[string]any{
+		"summary":     "Early check saw nothing on audit-receipt",
+		"category":    "negative_result",
+		"confidence":  "observed",
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+	}, "worker", []int64{subID, audID}, audIntent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "audience_mismatch",
+		"name":        "Audit receipt exposes R-03",
+		"severity":    "medium",
+		"summary":     "audit-receipt exposes R-03 to forbidden audience",
+		"evidence":    "GET /audit-receipt -> R-03 forbidden audience",
+		"asset_names": []string{"audit"},
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+		"intent_id":   audIntent,
+	}); isErr {
+		t.Fatalf("audit report_finding failed: %s", msg)
+	}
+	staleNode, err := h.store.GetNodeCtx(context.Background(), staleAudNeg)
+	if err != nil || staleNode == nil || staleNode.State != "dismissed" {
+		t.Fatalf("expected stale negative #%d on audit-receipt to be dismissed after finding, got %+v (err=%v)", staleAudNeg, staleNode, err)
+	}
+
+	// Attempting to downgrade established present finding to withheld must also be refused.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Sub-endpoint /audit-receipt/export returned 403 Forbidden",
+		"evidence":    "GET /audit-receipt/export -> 403 Forbidden",
+		"observation": "withheld",
+		"intent_id":   audIntent,
+	}); !isErr || !strings.Contains(msg, "确定性观测结果") {
+		t.Fatalf("expected downgrade from present finding to withheld to be rejected, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	h.finishIntent(subIntent)
+	h.finishIntent(audIntent)
+	if pmsg, pisErr := h.proveGoal(subFact, "both submission negative and audit finding established"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+	if got := len(h.activeFactsByCategory("scope_limit")); got != 0 {
+		t.Fatalf("expected 0 scope_limits, got %d", got)
+	}
+}
+
+func TestDirectionLedgerR8Regression_WorkerBackfillsEmptyLedgerAndCleanObjectiveEvidence(t *testing.T) {
+	h := newLedgerHarness(t, "Backfill direction_ledger from worker writes when planner omits route_key", true)
+
+	// Planner submits only an unrouted recon intent (ledger starts empty).
+	reconIntent := h.addIntentRaw(map[string]any{
+		"summary":        "Recon target paired inventories",
+		"execution_mode": "recon",
+	})
+
+	// Worker records an uncategorized noise fact + finding + absent negative_result with logical assets & routes.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":   "Discovered current and archive views on fixture",
+		"evidence":  "GET / -> links to /current/summary and /archive/index",
+		"intent_id": reconIntent,
+	}); isErr {
+		t.Fatalf("uncategorized recon fact failed: %s", msg)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "audience_mismatch",
+		"name":        "Archive index leaks A-17",
+		"severity":    "medium",
+		"summary":     "archive index exposes A-17",
+		"evidence":    "GET /archive/index -> A-17 exposed",
+		"asset_names": []string{"archive"},
+		"route_key":   "index",
+		"route_layer": "access_channel",
+		"intent_id":   reconIntent,
+	}); isErr {
+		t.Fatalf("report_finding failed: %s", msg)
+	}
+	curFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Current summary is clean",
+		"evidence":    "GET /current/summary -> excluded items absent",
+		"observation": "absent",
+		"asset_names": []string{"current"},
+		"route_key":   "summary",
+		"route_layer": "access_channel",
+		"intent_id":   reconIntent,
+	})
+	if isErr {
+		t.Fatalf("record_fact current absent failed: %s", msg)
+	}
+	h.finishIntent(reconIntent)
+
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 backfilled directions (archive/index, current/summary), got %d: %+v", len(dirs), dirs)
+	}
+
+	if pmsg, pisErr := h.proveGoal(curFact, "paired inventories verified via backfilled worker directions"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+
+	oeRows, err := h.d.Assets().ListObjectiveEvidence(h.task.ID, h.goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := h.findings()
+	negs := h.activeFactsByCategory("negative_result")
+	if len(findings) != 1 || len(negs) != 1 {
+		t.Fatalf("expected 1 finding and 1 negative_result, got findings=%d negs=%d", len(findings), len(negs))
+	}
+	evIDs := make(map[int64]bool, len(oeRows))
+	for _, r := range oeRows {
+		evIDs[r.EvidenceNodeID] = true
+	}
+	if findings[0].NodeID == nil || !evIDs[*findings[0].NodeID] || !evIDs[negs[0].ID] {
+		t.Fatalf("expected objective_evidence to include both finding node %v and negative node %d, got %+v", findings[0].NodeID, negs[0].ID, oeRows)
+	}
+}

@@ -226,6 +226,120 @@ func (s *ExplorationStore) GetDirectionByIntentCtx(ctx context.Context, intentID
 	return d, err
 }
 
+// HasEstablishedObservationCtx reports whether d already holds a confirmed/observed
+// present finding or observed non-dismissed absent conclusion that must not be
+// downgraded into withheld/unreachable.
+func (s *ExplorationStore) HasEstablishedObservationCtx(ctx context.Context, d *DirectionEntry) (bool, error) {
+	if s == nil || d == nil {
+		return false, nil
+	}
+	prevObs := strings.ToLower(strings.TrimSpace(d.Observation))
+	switch prevObs {
+	case "present":
+		if strings.EqualFold(strings.TrimSpace(d.ReconciledKind), "finding") && d.ReconciledFindingID > 0 {
+			var active bool
+			err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1
+    FROM exploration_nodes n
+    JOIN findings f ON f.node_id = n.id
+    WHERE n.exploration_id = $1 AND f.id = $2 AND n.state <> 'dismissed'
+)`, s.ID(), d.ReconciledFindingID).Scan(&active)
+			if err == nil && active {
+				return true, nil
+			}
+		}
+		if d.ObservationFactID > 0 {
+			var ok bool
+			err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM exploration_nodes
+    WHERE id = $1 AND exploration_id = $2
+      AND state <> 'dismissed'
+      AND LOWER(COALESCE(payload->>'confidence', '')) <> 'inferred'
+)`, d.ObservationFactID, s.ID()).Scan(&ok)
+			return ok, err
+		}
+		return false, nil
+	case "absent":
+		if d.ObservationFactID <= 0 {
+			return false, nil
+		}
+		var ok bool
+		err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM exploration_nodes
+    WHERE id = $1 AND exploration_id = $2
+      AND state <> 'dismissed'
+      AND LOWER(COALESCE(payload->>'confidence', '')) <> 'inferred'
+)`, d.ObservationFactID, s.ID()).Scan(&ok)
+		return ok, err
+	default:
+		return false, nil
+	}
+}
+
+// DismissStaleRouteNegativesForFindingCtx dismisses earlier negative_result facts
+// on the same route that overlap with findingAssetIDs once a confirmed finding
+// has been recorded on that route.
+func (s *ExplorationStore) DismissStaleRouteNegativesForFindingCtx(ctx context.Context, routeKey, routeLayer string, findingAssetIDs []int64) error {
+	rk := strings.TrimSpace(routeKey)
+	findingAssets := cleanDirectionAssetIDs(findingAssetIDs)
+	if s == nil || rk == "" || len(findingAssets) == 0 {
+		return nil
+	}
+	rl := strings.ToLower(strings.TrimSpace(routeLayer))
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, LOWER(COALESCE(payload->>'route_layer', ''))
+FROM exploration_nodes
+WHERE exploration_id = $1
+  AND kind = 'fact'
+  AND state <> 'dismissed'
+  AND COALESCE(payload->>'category', '') = 'negative_result'
+  AND btrim(COALESCE(payload->>'route_key', '')) = $2
+  AND NOT COALESCE(jsonb_typeof(payload->'resolves_fact_ids') = 'array' AND jsonb_array_length(payload->'resolves_fact_ids') > 0, false)`,
+		s.ID(), rk)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var candidateIDs []int64
+	for rows.Next() {
+		var id int64
+		var layer string
+		if err := rows.Scan(&id, &layer); err != nil {
+			return err
+		}
+		if rl != "" && layer != "" && layer != rl {
+			continue
+		}
+		candidateIDs = append(candidateIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	assetMap, err := s.NodeAssets(candidateIDs)
+	if err != nil {
+		return err
+	}
+	for _, cid := range candidateIDs {
+		overlap := false
+		for _, aid := range assetMap[cid] {
+			if slices.Contains(findingAssets, aid) {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			_ = s.SetNodeStateCtx(ctx, cid, "dismissed")
+		}
+	}
+	return nil
+}
+
 // RecordDirectionObservationCtx stores the latest observation and fact ID for a registered
 // direction. If the observation changes, prior reconciliation metadata is cleared so the
 // closeout reconciler will re-evaluate the direction.
@@ -241,6 +355,12 @@ func (s *ExplorationStore) RecordDirectionObservationCtx(ctx context.Context, di
 		return nil, errors.New("observation required")
 	}
 	prev, _ := s.GetDirectionCtx(ctx, directionID)
+	if prev != nil && (obs == "withheld" || obs == "unreachable") && (prev.Observation == "present" || prev.Observation == "absent") {
+		established, herr := s.HasEstablishedObservationCtx(ctx, prev)
+		if herr == nil && established {
+			return prev, fmt.Errorf("direction #%d already has established observation %q; cannot downgrade to %q", directionID, prev.Observation, obs)
+		}
+	}
 	d, err := scanDirectionEntry(s.db.QueryRowContext(ctx, `
 UPDATE direction_ledger
 SET observation = $3,
@@ -367,4 +487,3 @@ ORDER BY f.id ASC`, s.ID())
 	}
 	return out, rows.Err()
 }
-

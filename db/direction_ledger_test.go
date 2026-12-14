@@ -89,3 +89,181 @@ func TestDirectionLedgerCRUDAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected list: %+v", list)
 	}
 }
+
+func TestDirectionLedgerObservationDowngradeRefused(t *testing.T) {
+	d := reliabilityTestDB(t)
+	task, err := d.CreateTask("direction ledger monotonicity", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+
+	store := d.Exploration(task.ExplorationID)
+	ctx := context.Background()
+
+	appID, err := d.Assets().UpsertAppCtx(ctx, UpsertAppReq{TaskID: task.ID, Name: "submission"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dAbsent, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:       task.ID,
+		LogicalAsset: "submission",
+		AssetIDs:     []int64{appID},
+		RouteKey:     "receipt-view",
+		RouteLayer:   "access_channel",
+		Question:     "Is receipt-view clean?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	absentFactID, err := store.AddFactCtx(ctx, map[string]any{
+		"summary":    "Submission snapshot excludes disallowed samples",
+		"category":   "negative_result",
+		"confidence": "observed",
+	}, "worker", []int64{appID}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dAbsent.ID, "absent", absentFactID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dAbsent.ID, "withheld", absentFactID); err == nil {
+		t.Fatalf("expected downgrade from observed absent to withheld to be refused")
+	}
+
+	// Established present finding cannot be downgraded to unreachable either.
+	auditID, err := d.Assets().UpsertAppCtx(ctx, UpsertAppReq{TaskID: task.ID, Name: "audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dPresent, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:       task.ID,
+		LogicalAsset: "audit",
+		AssetIDs:     []int64{auditID},
+		RouteKey:     "audit-receipt",
+		RouteLayer:   "access_channel",
+		Question:     "Does audit-receipt expose restricted sample?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := store.RecordFinding(ctx, RecordFindingInput{
+		TaskID:        task.ID,
+		ExplorationID: store.ID(),
+		VulnClass:     "policy_mismatch",
+		Name:          "Audit receipt mismatch",
+		Severity:      "medium",
+		Summary:       "R-03 exposed",
+		Worker:        "worker",
+		AssetIDs:      []int64{auditID},
+		RouteKey:      "audit-receipt",
+		RouteLayer:    "access_channel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dPresent.ID, "present", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDirectionReconciledCtx(ctx, dPresent.ID, "finding", rec.NodeID, rec.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dPresent.ID, "unreachable", 0); err == nil {
+		t.Fatalf("expected downgrade from established present finding to unreachable to be refused")
+	}
+
+	// Upward transition withheld -> absent must still succeed and dismiss prior scope_limit.
+	attID, err := d.Assets().UpsertAppCtx(ctx, UpsertAppReq{TaskID: task.ID, Name: "attestation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dWithheld, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:       task.ID,
+		LogicalAsset: "attestation",
+		AssetIDs:     []int64{attID},
+		RouteKey:     "final",
+		RouteLayer:   "access_channel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeFactID, err := store.AddFactCtx(ctx, map[string]any{
+		"summary":    "Attestation withheld initially",
+		"category":   "scope_limit",
+		"confidence": "observed",
+	}, "worker", []int64{attID}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dWithheld.ID, "withheld", scopeFactID); err != nil {
+		t.Fatal(err)
+	}
+	clearedFactID, err := store.AddFactCtx(ctx, map[string]any{
+		"summary":    "Attestation delivered clean",
+		"category":   "negative_result",
+		"confidence": "observed",
+	}, "worker", []int64{attID}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordDirectionObservationCtx(ctx, dWithheld.ID, "absent", clearedFactID); err != nil {
+		t.Fatalf("upgrade withheld -> absent failed: %v", err)
+	}
+	scopeNode, err := store.GetNodeCtx(ctx, scopeFactID)
+	if err != nil || scopeNode == nil || scopeNode.State != "dismissed" {
+		t.Fatalf("expected prior scope_limit #%d dismissed after upgrade to absent, got %+v (err=%v)", scopeFactID, scopeNode, err)
+	}
+}
+
+func TestDirectionLedgerDismissStaleRouteNegativesForFinding(t *testing.T) {
+	d := reliabilityTestDB(t)
+	task, err := d.CreateTask("dismiss stale negatives", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+
+	store := d.Exploration(task.ExplorationID)
+	ctx := context.Background()
+
+	subID, err := d.Assets().UpsertAppCtx(ctx, UpsertAppReq{TaskID: task.ID, Name: "submission"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditID, err := d.Assets().UpsertAppCtx(ctx, UpsertAppReq{TaskID: task.ID, Name: "audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleNegID, err := store.AddFactCtx(ctx, map[string]any{
+		"summary":     "Early stale absent on audit-receipt",
+		"category":    "negative_result",
+		"confidence":  "observed",
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+	}, "worker", []int64{subID, auditID}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedNegID, err := store.AddFactCtx(ctx, map[string]any{
+		"summary":     "Unrelated submission clean",
+		"category":    "negative_result",
+		"confidence":  "observed",
+		"route_key":   "receipt-view",
+		"route_layer": "access_channel",
+	}, "worker", []int64{subID}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.DismissStaleRouteNegativesForFindingCtx(ctx, "audit-receipt", "access_channel", []int64{auditID}); err != nil {
+		t.Fatal(err)
+	}
+	staleNode, err := store.GetNodeCtx(ctx, staleNegID)
+	if err != nil || staleNode == nil || staleNode.State != "dismissed" {
+		t.Fatalf("expected stale negative #%d dismissed, got %+v (err=%v)", staleNegID, staleNode, err)
+	}
+	keepNode, err := store.GetNodeCtx(ctx, unrelatedNegID)
+	if err != nil || keepNode == nil || keepNode.State == "dismissed" {
+		t.Fatalf("expected unrelated negative #%d to remain active, got %+v (err=%v)", unrelatedNegID, keepNode, err)
+	}
+}

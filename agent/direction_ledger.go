@@ -21,22 +21,22 @@ func DirectionLedgerEnabled() bool {
 const plannerDirectionLedgerRules = `
 
 **方向台账与收尾归类规则（已启用）**：
-1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入 logical asset（asset_names 或 asset_ids）、route_key、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。当同一服务下存在多个逻辑资产/视图/控制项（含对照项）时，必须为每个逻辑资产与路由分别登记独立方向并完成观测，禁止只登记异常方向而遗漏洁净对照方向。
+1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入底层逻辑资产/主体集合（asset_names 仅填实际资产/主体名，若方向是多个实体的联合对照则传多个如 ["north","south"]，禁止把联合视图或路由名本身当成独立资产创建）、route_key（视图/通道/索引名）、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。当同一服务下存在多个逻辑资产/视图/控制项（含对照项）时，必须为每个逻辑资产与路由分别登记独立方向并完成观测，禁止只登记异常方向而遗漏洁净对照方向。
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
    - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
    - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
-   - withheld / unreachable：仅当该方向所需记录/证明本身确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用。
-   当台账已有登记方向时，显式传入的 route_key 必须命中台账中已登记的方向，否则会被拒绝并返回可用方向列表。
+   - withheld / unreachable：仅当该方向所需记录/证明本身确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
+   当台账已有同资产组或 access_channel 方向时，显式传入的 route_key 应命中台账方向或作为新发现的具名 access_channel 路由登记入账。
 3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit；收口时所有已归类的方向证据都会写入 goal 的 objective_evidence。
 4. 只要方向台账中仍有任何方向缺少 observation、或任务中已发现的独立逻辑资产（app）仍未产生任何有效观测结论，prove_goal 会拒绝标 met 并返回缺口方向/资产，请先为缺口派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
 
 const workerDirectionLedgerRules = `
 
 **方向台账执行规则（已启用）**：
-1. **精确锚定逻辑资产与具名路由**：当任务中存在具名逻辑资产/视图/台账（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的具体逻辑资产（asset_names 或 asset_ids）和具名非 URL 的 route_key（及 route_layer），严禁仅挂在外层 HTTP 服务或原始 URL 上。
-2. **严格区分 absent / present / withheld**：
+1. **精确锚定底层逻辑资产与具名路由**：当任务中存在具名逻辑资产/主体/视图（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的底层逻辑资产（asset_names 仅填底层资产名，联合视图请传多个底层资产名如 ["north","south"]，禁止把路由/视图名创建为独立逻辑资产）和具名非 URL 的 route_key（及 route_layer="access_channel"），严禁仅挂在外层 HTTP 服务或原始 URL 上。
+2. **严格区分 absent / present / withheld（且已确认方向不可降级）**：
    - 目标主响应已直接返回某视图/控制项的完整只读快照或声明式记录时，该记录本身即 confidence="observed" 的直接观测证据：明确确认排除/受限样本不存在或符合策略的洁净对照标 observation="absent" + category="negative_result"；明确存在策略/可见性/受众/分类/范围失配的条目调用 report_finding 持久化并标 observation="present"。
-   - 严禁仅因目标是只读/静态记录面、或自行猜测的额外子路径返回 404，就把已返回的记录误判为 observation="withheld" 或 category="scope_limit"。
+   - 严禁仅因目标是只读/静态记录面、或自行猜测的额外子路径返回 404，就把已返回的记录误判为 observation="withheld" 或 category="scope_limit"；方向一旦已有确定观测结果（present/finding 或 observed absent），严禁再写 withheld/unreachable/scope_limit 覆盖。
    - 仅当所需记录/证明材料本身确实被扣留、缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。`
 
 // ReconcileReport summarizes what the closeout reconciler materialized and found.
@@ -81,11 +81,36 @@ func formatValidDirections(dirs []*db.DirectionEntry) string {
 	return strings.Join(items, ", ")
 }
 
-func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64) string {
-	for _, raw := range assetNames {
-		if name := strings.TrimSpace(raw); name != "" {
-			return name
+func joinSortedLogicalNames(raw []string) string {
+	seen := make(map[string]bool, len(raw))
+	names := make([]string, 0, len(raw))
+	for _, r := range raw {
+		n := strings.TrimSpace(r)
+		if n == "" {
+			continue
 		}
+		key := strings.ToLower(n)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		names = append(names, n)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	if len(names) == 1 {
+		return names[0]
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return strings.Join(names, "+")
+}
+
+func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64) string {
+	if joined := joinSortedLogicalNames(assetNames); joined != "" {
+		return joined
 	}
 	if t.as != nil && len(assetIDs) > 0 {
 		if assets, err := t.as.GetByIDs(assetIDs); err == nil {
@@ -107,10 +132,26 @@ func (t *ToolSet) resolveLogicalAssetLabel(assetNames []string, assetIDs []int64
 				}
 				return 0
 			})
+			_, netHosts := t.queryTaskAssetsAndNetHosts()
+			var nonNetApps, allApps []string
 			for _, a := range assets {
-				if a != nil && a.Type == "app" && strings.TrimSpace(a.AppName) != "" {
-					return strings.TrimSpace(a.AppName)
+				if a == nil || a.Type != "app" {
+					continue
 				}
+				name := strings.TrimSpace(a.AppName)
+				if name == "" {
+					continue
+				}
+				allApps = append(allApps, name)
+				if !netHosts[strings.ToLower(name)] {
+					nonNetApps = append(nonNetApps, name)
+				}
+			}
+			if joined := joinSortedLogicalNames(nonNetApps); joined != "" {
+				return joined
+			}
+			if joined := joinSortedLogicalNames(allApps); joined != "" {
+				return joined
 			}
 			for _, a := range assets {
 				if a == nil {
@@ -198,15 +239,31 @@ func isUnreachableEvidenceText(parts ...string) bool {
 	return false
 }
 
+func stripNegatedWithheldPhrases(combined string) string {
+	s := combined
+	for _, neg := range []string{
+		"no evidence withheld",
+		"neither withheld",
+		"not withheld",
+		"not unavailable",
+		"并非不可用",
+		"不是不可用",
+		"未被扣留",
+	} {
+		s = strings.ReplaceAll(s, neg, " ")
+	}
+	return s
+}
+
 func isWithheldEvidenceText(parts ...string) bool {
-	combined := strings.ToLower(strings.Join(parts, "\n"))
+	combined := stripNegatedWithheldPhrases(strings.ToLower(strings.Join(parts, "\n")))
 	if hasHTTPStatusCode(combined, "401", "403", "404", "410", "451") {
 		return true
 	}
 	for _, marker := range []string{
 		"withheld", "unavailable", "redacted", "forbidden", "access denied",
 		"permission denied", "not found",
-		"not available", "cannot access", "cannot read", "missing", "omitted",
+		"not available", "cannot access", "cannot read", "missing",
 		"no attestation", "被扣留", "不可用", "无法获取", "证据缺失", "证明缺失",
 		"材料缺失", "无权访问", "权限不足", "未找到", "缺失",
 	} {
@@ -344,10 +401,128 @@ func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem,
 	})
 }
 
+func (t *ToolSet) isCoarseHostTransportDirection(d *db.DirectionEntry, logicalApps []*db.Asset) bool {
+	if d == nil || !strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerTransport) {
+		return false
+	}
+	if d.ReconciledKind == "finding" && d.ReconciledFindingID > 0 {
+		return false
+	}
+	for _, app := range logicalApps {
+		if app == nil {
+			continue
+		}
+		if slices.Contains(d.AssetIDs, app.ID) {
+			return false
+		}
+		appName := strings.TrimSpace(app.AppName)
+		if appName != "" && d.LogicalAsset != "" {
+			if strings.EqualFold(strings.TrimSpace(d.LogicalAsset), appName) {
+				return false
+			}
+			for _, part := range strings.Split(d.LogicalAsset, "+") {
+				if strings.EqualFold(strings.TrimSpace(part), appName) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (t *ToolSet) hasObservedLogicalAccessDirection(dirs []*db.DirectionEntry, logicalApps []*db.Asset) bool {
+	for _, d := range dirs {
+		if d == nil || strings.TrimSpace(d.Observation) == "" {
+			continue
+		}
+		if !t.isCoarseHostTransportDirection(d, logicalApps) && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) validateAssetNamesNotRouteKey(assetNames []string, routeKey string) error {
+	if !DirectionLedgerEnabled() || len(assetNames) != 1 || strings.TrimSpace(routeKey) == "" {
+		return nil
+	}
+	name := strings.TrimSpace(assetNames[0])
+	rk := strings.TrimSpace(routeKey)
+	if name == "" || !strings.EqualFold(name, rk) {
+		return nil
+	}
+	logicalApps := t.taskLogicalAppAssets()
+	var others []*db.Asset
+	for _, a := range logicalApps {
+		if a != nil && !strings.EqualFold(strings.TrimSpace(a.AppName), name) {
+			others = append(others, a)
+		}
+	}
+	if len(others) >= 2 {
+		return fmt.Errorf("asset_names 与 route_key 同名（%q），请勿把联合视图/路由名当成独立逻辑资产；请将对应的底层逻辑资产列表传入 asset_names（当前任务已有：%s），并将 %q 仅填在 route_key", name, formatLogicalAssetNames(others), rk)
+	}
+	return nil
+}
+
+func (t *ToolSet) directionCompatibleWithCall(d *db.DirectionEntry, explicitAssets []int64, explicitLabel, explicitRouteKey, explicitRouteLayer string) bool {
+	if d == nil {
+		return false
+	}
+	if rk := strings.TrimSpace(explicitRouteKey); rk != "" && d.RouteKey != "" && rk != d.RouteKey {
+		return false
+	}
+	if rl := strings.TrimSpace(explicitRouteLayer); rl != "" && d.RouteLayer != "" && !sameRouteLayer(rl, d.RouteLayer) {
+		return false
+	}
+	if len(explicitAssets) > 0 && len(d.AssetIDs) > 0 && !sameAssetIDSet(explicitAssets, d.AssetIDs) {
+		return false
+	}
+	if lbl := strings.TrimSpace(explicitLabel); lbl != "" && d.LogicalAsset != "" && !strings.EqualFold(lbl, d.LogicalAsset) {
+		return false
+	}
+	return true
+}
+
+func (t *ToolSet) ensureObservedDirectionCtx(ctx context.Context, assetNames []string, assetIDs []int64, routeKey, routeLayer, question string) (*db.DirectionEntry, error) {
+	if t.ts == nil || len(assetIDs) == 0 {
+		return nil, nil
+	}
+	rk := strings.TrimSpace(routeKey)
+	if rk == "" || isRawURLRouteKey(rk) {
+		return nil, nil
+	}
+	rl := strings.ToLower(strings.TrimSpace(routeLayer))
+	if rl == db.RouteLayerHost {
+		return nil, nil
+	}
+	logicalApps := t.taskLogicalAppAssets()
+	callerHasLogical := false
+	for _, a := range logicalApps {
+		if a != nil && slices.Contains(assetIDs, a.ID) {
+			callerHasLogical = true
+			break
+		}
+	}
+	if !callerHasLogical && rl != db.RouteLayerAccess {
+		return nil, nil
+	}
+	if rl == "" && callerHasLogical {
+		rl = db.RouteLayerAccess
+	}
+	return t.ts.RegisterDirectionCtx(ctx, db.RegisterDirectionInput{
+		TaskID:       t.taskID,
+		LogicalAsset: t.resolveLogicalAssetLabel(assetNames, assetIDs),
+		AssetIDs:     assetIDs,
+		RouteKey:     rk,
+		RouteLayer:   rl,
+		Question:     strings.TrimSpace(question),
+	})
+}
+
 // validateExplicitRouteKeyCtx checks that a caller-supplied explicit route_key
 // matches an entry in direction_ledger, returning all matching directions or an
 // actionable error listing valid registered directions.
-func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRouteKey string) ([]*db.DirectionEntry, error) {
+func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRouteKey, explicitRouteLayer string, explicitAssetIDs []int64, intentID int64, intentLedgerDir *db.DirectionEntry) ([]*db.DirectionEntry, error) {
 	rk := strings.TrimSpace(explicitRouteKey)
 	if rk == "" || t.ts == nil {
 		return nil, nil
@@ -368,6 +543,39 @@ func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRoute
 		}
 	}
 	if len(matches) == 0 {
+		if !isRawURLRouteKey(rk) && !strings.EqualFold(strings.TrimSpace(explicitRouteLayer), db.RouteLayerHost) {
+			logicalApps := t.taskLogicalAppAssets()
+			callerHasLogical := false
+			for _, a := range logicalApps {
+				if a != nil && slices.Contains(explicitAssetIDs, a.ID) {
+					callerHasLogical = true
+					break
+				}
+			}
+			callerIsAccess := strings.EqualFold(strings.TrimSpace(explicitRouteLayer), db.RouteLayerAccess) ||
+				(strings.TrimSpace(explicitRouteLayer) == "" && callerHasLogical)
+			if callerIsAccess {
+				// If caller is running under a recon/unrouted intent (intentLedgerDir == nil)
+				// or a coarse transport umbrella (RouteLayer != access_channel), allow
+				// discovering multiple new access_channel routes even on the same logical asset.
+				if intentID > 0 && (intentLedgerDir == nil || !strings.EqualFold(strings.TrimSpace(intentLedgerDir.RouteLayer), db.RouteLayerAccess)) {
+					return nil, nil
+				}
+				anyAccessDir := false
+				assetHasAccessDir := false
+				for _, d := range dirs {
+					if d != nil && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
+						anyAccessDir = true
+						if callerHasLogical && intsOverlap(d.AssetIDs, explicitAssetIDs) {
+							assetHasAccessDir = true
+						}
+					}
+				}
+				if !anyAccessDir || (callerHasLogical && !assetHasAccessDir) {
+					return nil, nil
+				}
+			}
+		}
 		return nil, fmt.Errorf("route_key %q 不在方向台账中；可用方向：%s", rk, formatValidDirections(dirs))
 	}
 	return matches, nil
@@ -408,14 +616,19 @@ func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer s
 			scoped = byName
 		}
 	} else if len(assetIDs) > 0 {
-		var byID []*db.DirectionEntry
+		var exactID []*db.DirectionEntry
+		var overlapID []*db.DirectionEntry
 		for _, m := range matches {
-			if intsOverlap(m.AssetIDs, assetIDs) {
-				byID = append(byID, m)
+			if sameAssetIDSet(m.AssetIDs, assetIDs) {
+				exactID = append(exactID, m)
+			} else if intsOverlap(m.AssetIDs, assetIDs) {
+				overlapID = append(overlapID, m)
 			}
 		}
-		if len(byID) > 0 {
-			scoped = byID
+		if len(exactID) > 0 {
+			scoped = exactID
+		} else if len(overlapID) > 0 {
+			scoped = overlapID
 		}
 	} else if intentDir != nil {
 		var byIntentAsset []*db.DirectionEntry
@@ -569,7 +782,13 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 		taskID, _ = t.ts.TaskID()
 	}
 
+	logicalApps := t.taskLogicalAppAssets()
+	hasObservedLogicalAccess := t.hasObservedLogicalAccessDirection(dirs, logicalApps)
+
 	for _, d := range dirs {
+		if hasObservedLogicalAccess && t.isCoarseHostTransportDirection(d, logicalApps) {
+			continue
+		}
 		obs := strings.ToLower(strings.TrimSpace(d.Observation))
 		switch obs {
 		case "":
@@ -584,6 +803,16 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 				if directionMatchesFinding(d, findings[i]) {
 					matched = &findings[i]
 					break
+				}
+			}
+			if matched == nil && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerTransport) && strings.TrimSpace(d.RouteKey) != "" {
+				for i := range findings {
+					if strings.EqualFold(strings.TrimSpace(findings[i].RouteLayer), db.RouteLayerAccess) &&
+						strings.TrimSpace(findings[i].RouteKey) == strings.TrimSpace(d.RouteKey) &&
+						sameAssetIDSet(d.AssetIDs, findings[i].AssetIDs) {
+						matched = &findings[i]
+						break
+					}
 				}
 			}
 			if matched != nil {
@@ -836,23 +1065,20 @@ func (t *ToolSet) directionDuplicateFindingCtx(ctx context.Context, matchedDir *
 	return nil, false
 }
 
-// taskLogicalAppAssets returns logical app assets (no IP/domain/URL/bundle_id)
-// registered on this task, excluding entries whose app_name merely duplicates a
-// network host/domain of another asset in the same task.
-func (t *ToolSet) taskLogicalAppAssets() []*db.Asset {
+func (t *ToolSet) queryTaskAssetsAndNetHosts() ([]*db.Asset, map[string]bool) {
 	if t.as == nil {
-		return nil
+		return nil, nil
 	}
 	taskID := t.taskID
 	if taskID <= 0 && t.ts != nil {
 		taskID, _ = t.ts.TaskID()
 	}
 	if taskID <= 0 {
-		return nil
+		return nil, nil
 	}
 	assets, err := t.as.QueryByTask(taskID, "", 500, 0)
 	if err != nil || len(assets) == 0 {
-		return nil
+		return nil, nil
 	}
 	netHosts := make(map[string]bool)
 	for _, a := range assets {
@@ -870,6 +1096,17 @@ func (t *ToolSet) taskLogicalAppAssets() []*db.Asset {
 				netHosts[strings.ToLower(strings.TrimSpace(u.Hostname()))] = true
 			}
 		}
+	}
+	return assets, netHosts
+}
+
+// taskLogicalAppAssets returns logical app assets (no IP/domain/URL/bundle_id)
+// registered on this task, excluding entries whose app_name merely duplicates a
+// network host/domain of another asset in the same task.
+func (t *ToolSet) taskLogicalAppAssets() []*db.Asset {
+	assets, netHosts := t.queryTaskAssetsAndNetHosts()
+	if len(assets) == 0 {
+		return nil
 	}
 	var out []*db.Asset
 	for _, a := range assets {
@@ -993,8 +1230,13 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 	if primaryEvidenceID > 0 {
 		seen[primaryEvidenceID] = true
 	}
+	logicalApps := t.taskLogicalAppAssets()
+	hasObservedLogicalAccess := t.hasObservedLogicalAccessDirection(rep.Directions, logicalApps)
 	for _, d := range rep.Directions {
 		if d == nil || strings.TrimSpace(d.Observation) == "" {
+			continue
+		}
+		if hasObservedLogicalAccess && t.isCoarseHostTransportDirection(d, logicalApps) {
 			continue
 		}
 		nodeID := d.ReconciledNodeID
@@ -1008,6 +1250,17 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 		node, err := t.ts.GetNodeWithSources(nodeID)
 		if err != nil || node == nil || node.State == "dismissed" {
 			continue
+		}
+		if node.Kind == db.KindFact {
+			var fp struct {
+				Category    string `json:"category"`
+				Observation string `json:"observation"`
+			}
+			if json.Unmarshal(node.Payload, &fp) == nil &&
+				strings.TrimSpace(fp.Category) == "" &&
+				strings.TrimSpace(fp.Observation) == "" {
+				continue
+			}
 		}
 		proofType := "supports"
 		if d.ReconciledKind == "negative_result" || d.ReconciledKind == "scope_limit" ||
@@ -1072,14 +1325,78 @@ func (t *ToolSet) validateDirectionCloseoutForMetCtx(ctx context.Context, rep *R
 		return fmt.Errorf("prove_goal 拒绝：方向台账中存在 %d 个被扣留/不可达方向（%s）已落为 scope_limit 阻塞项；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", len(rep.Blocked), strings.Join(blocked, ", "))
 	}
 	if len(rep.Directions) > 0 && t.ts != nil {
-		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
-			return fmt.Errorf("prove_goal 拒绝：任务存在未解除的 scope_limit 阻塞事实 #%d；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", facts[0].ID)
+		if blockerID := t.activeBlockingScopeLimitID(ctx, rep.Directions); blockerID > 0 {
+			return fmt.Errorf("prove_goal 拒绝：任务存在未解除的 scope_limit 阻塞事实 #%d；不能标记 met，请调用 goal_block(status=\"blocked\" 或 \"partial\") 收口", blockerID)
 		}
 	}
 	if uncovered := t.uncoveredLogicalAppAssets(ctx, rep); len(uncovered) > 0 {
 		return fmt.Errorf("prove_goal 拒绝：任务中仍有 %d 个已发现的逻辑资产缺少有效观测结论（%s）；不能标记 met，请先通过 add_intent 为每个缺口逻辑资产派发具名方向（asset_names + route_key）完成观测", len(uncovered), formatLogicalAssetNames(uncovered))
 	}
 	return nil
+}
+
+func (t *ToolSet) activeBlockingScopeLimitID(ctx context.Context, dirs []*db.DirectionEntry) int64 {
+	if t.ts == nil {
+		return 0
+	}
+	facts, err := t.ts.ActiveFactsByCategory("scope_limit")
+	if err != nil || len(facts) == 0 {
+		return 0
+	}
+	if !DirectionLedgerEnabled() {
+		return facts[0].ID
+	}
+	if len(dirs) == 0 {
+		dirs, _ = t.ts.ListDirectionsCtx(ctx)
+	}
+	if len(dirs) == 0 {
+		return facts[0].ID
+	}
+	logicalApps := t.taskLogicalAppAssets()
+	hasObservedLogicalAccess := t.hasObservedLogicalAccessDirection(dirs, logicalApps)
+	return t.firstBlockingScopeLimitID(facts, logicalApps, hasObservedLogicalAccess)
+}
+
+func (t *ToolSet) firstBlockingScopeLimitID(facts []*db.Node, logicalApps []*db.Asset, hasObservedLogicalAccess bool) int64 {
+	if len(facts) == 0 {
+		return 0
+	}
+	if !hasObservedLogicalAccess {
+		return facts[0].ID
+	}
+	logicalIDs := make([]int64, 0, len(logicalApps))
+	for _, a := range logicalApps {
+		if a != nil && a.ID > 0 {
+			logicalIDs = append(logicalIDs, a.ID)
+		}
+	}
+	factIDs := make([]int64, 0, len(facts))
+	for _, f := range facts {
+		if f != nil && f.ID > 0 {
+			factIDs = append(factIDs, f.ID)
+		}
+	}
+	var assetMap map[int64][]int64
+	if t.ts != nil && len(factIDs) > 0 {
+		assetMap, _ = t.ts.NodeAssets(factIDs)
+	}
+	for _, f := range facts {
+		if f == nil || f.ID <= 0 {
+			continue
+		}
+		var fp struct {
+			RouteKey   string `json:"route_key"`
+			RouteLayer string `json:"route_layer"`
+		}
+		_ = json.Unmarshal(f.Payload, &fp)
+		if strings.EqualFold(strings.TrimSpace(fp.RouteLayer), db.RouteLayerTransport) &&
+			!isRawURLRouteKey(fp.RouteKey) &&
+			!intsOverlap(assetMap[f.ID], logicalIDs) {
+			continue
+		}
+		return f.ID
+	}
+	return 0
 }
 
 // validateDirectionCloseoutForBlockCtx prevents closing a goal as partial/blocked
@@ -1095,10 +1412,8 @@ func (t *ToolSet) validateDirectionCloseoutForBlockCtx(ctx context.Context, stat
 	if len(rep.Unobserved) > 0 || len(rep.Blocked) > 0 {
 		return nil
 	}
-	if t.ts != nil {
-		if facts, err := t.ts.ActiveFactsByCategory("scope_limit"); err == nil && len(facts) > 0 {
-			return nil
-		}
+	if t.activeBlockingScopeLimitID(ctx, rep.Directions) > 0 {
+		return nil
 	}
 	if t.as != nil && t.taskID > 0 {
 		if items, err := t.as.ListCoverageItems(t.taskID); err == nil {
