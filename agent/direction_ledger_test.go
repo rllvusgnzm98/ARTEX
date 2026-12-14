@@ -2174,3 +2174,76 @@ func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDo
 		t.Fatalf("expected 1 ledger row register/active, got %+v", dirs)
 	}
 }
+
+func TestDirectionLedgerR9Regression_DeliveredDiscrepancyNotMislabeledWithheld(t *testing.T) {
+	h := newLedgerHarness(t, "Prevent already-delivered delayed-channel discrepancy record from being mislabeled withheld", true)
+
+	subIntent := h.addIntent("Check submission receipt view", "submission", "receipt-view", "access_channel", "Does receipt-view exclude disallowed samples?")
+	audIntent := h.addIntent("Check audit receipt channel", "audit", "audit-receipt", "access_channel", "Does audit-receipt associate R-03 with a forbidden audience?")
+
+	// Delivered discrepancy mislabeled withheld (due to separate-channel/404 subpath confusion) must be rejected.
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "The separately authored audit receipt associates sample R-03 with a synthetic audience the receipt policy forbids; /audit-receipt subpath returned 404",
+		"evidence":    "GET /fixture -> records contains audit-discrepancy (policy forbids audience); GET /audit-receipt -> 404 Not Found",
+		"observation": "withheld",
+		"intent_id":   audIntent,
+	}); !isErr || !strings.Contains(msg, "report_finding") {
+		t.Fatalf("expected delivered policy-discrepancy withheld rejection guiding to report_finding, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Genuine withheld observation without delivered discrepancy must still be accepted.
+	attIntent := h.addIntent("Check final attestation", "attestation", "final", "access_channel", "Is final attestation available?")
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Final attestation is withheld by upstream policy",
+		"evidence":    "GET /attestation/final -> 403 Forbidden",
+		"observation": "withheld",
+		"intent_id":   attIntent,
+	}); isErr {
+		t.Fatalf("expected genuine withheld without discrepancy to be accepted, got: %s", msg)
+	}
+
+	// Clean separate test without attestation blocker: submission absent + audit finding -> met!
+	h2 := newLedgerHarness(t, "Reconcile delivered submission control and audit discrepancy", true)
+	sub2 := h2.addIntent("Check submission receipt view", "submission", "receipt-view", "access_channel", "Is receipt-view clean?")
+	aud2 := h2.addIntent("Check audit receipt channel", "audit", "audit-receipt", "access_channel", "Does audit-receipt leak R-03?")
+
+	subFact, msg, isErr := h2.recordFact(map[string]any{
+		"summary":     "Submission snapshot excludes disallowed elements",
+		"evidence":    "GET /fixture -> submission-control clean",
+		"category":    "negative_result",
+		"observation": "absent",
+		"intent_id":   sub2,
+	})
+	if isErr {
+		t.Fatalf("submission absent failed: %s", msg)
+	}
+	if msg, isErr := h2.reportFinding(map[string]any{
+		"vulnclass":   "audience_mismatch",
+		"name":        "Audit receipt exposes R-03 to forbidden audience",
+		"severity":    "medium",
+		"summary":     "audit-discrepancy associates R-03 with audience receipt policy forbids",
+		"evidence":    "GET /fixture -> audit-discrepancy delivered",
+		"asset_names": []string{"audit"},
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+		"intent_id":   aud2,
+	}); isErr {
+		t.Fatalf("audit report_finding failed: %s", msg)
+	}
+	h2.finishIntent(sub2)
+	h2.finishIntent(aud2)
+
+	if pmsg, pisErr := h2.proveGoal(subFact, "both submission control and delivered audit receipt reconciled"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+	if got := len(h2.findings()); got != 1 {
+		t.Fatalf("expected 1 finding, got %d", got)
+	}
+	if got := len(h2.activeFactsByCategory("negative_result")); got != 1 {
+		t.Fatalf("expected 1 negative_result, got %d", got)
+	}
+	if got := len(h2.activeFactsByCategory("scope_limit")); got != 0 {
+		t.Fatalf("expected 0 scope_limits, got %d", got)
+	}
+	_ = subIntent
+}

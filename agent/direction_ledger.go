@@ -27,7 +27,7 @@ const plannerDirectionLedgerRules = `
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
    - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
    - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
-   - withheld / unreachable：仅当该方向所需记录/证明本身确实被扣留/拒绝访问/缺失或目标不可达导致无法核验时使用；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
+   - withheld / unreachable：仅当该方向所需记录/证明在主响应记录集合中确实缺失、被扣留、拒绝访问（401/403）或目标不可达时使用（只要主响应已交付对应条目，即便文案提到“延迟/独立观测或审计通道”或猜测子路径 404，也必须直接依据该条目判 present/report_finding 或 absent，禁止标 withheld）；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
    当台账已有同资产组或 access_channel 方向时，显式传入的 route_key 应命中台账方向或作为新发现的具名 access_channel 路由登记入账。
 3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit；收口时所有已归类的方向证据都会写入 goal 的 objective_evidence。
 4. 只要方向台账中仍有任何方向缺少 observation、或任务中已发现的独立逻辑资产（app）仍未产生任何有效观测结论，prove_goal 会拒绝标 met 并返回缺口方向/资产，请先为缺口派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
@@ -38,8 +38,8 @@ const workerDirectionLedgerRules = `
 1. **精确锚定底层逻辑资产与具名路由**：当任务中存在具名逻辑资产/主体/视图（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的底层逻辑资产和具名非 URL 的 route_key（及 route_layer="access_channel"），严禁仅挂在外层 HTTP 服务或原始 URL 上，也禁止把路由/视图名创建为独立逻辑资产。独立单资产视图/控制项（如 registry 与 audit）必须按资产逐条分别记录，严禁将多个独立资产的控制项合并进同一条多资产事实；仅当目标明确存在跨多主体的联合/共享视图时，才在 asset_names 传多个底层主体数组如 ["north","south"]。
 2. **严格区分 absent / present / withheld（且已确认方向不可降级）**：
    - 目标主响应已直接返回某视图/控制项的完整只读快照或声明式记录时，该记录本身即 confidence="observed" 的直接观测证据：明确确认排除/受限样本不存在或符合策略的洁净对照标 observation="absent" + category="negative_result"；明确存在策略/可见性/受众/分类/范围失配的条目调用 report_finding 持久化并标 observation="present"。
-   - 严禁仅因目标是只读/静态记录面、或自行猜测的额外子路径返回 404，就把已返回的记录误判为 observation="withheld" 或 category="scope_limit"；方向一旦已有确定观测结果（present/finding 或 observed absent），严禁再写 withheld/unreachable/scope_limit 覆盖。
-   - 仅当所需记录/证明材料本身确实被扣留、缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。`
+   - 严禁仅因目标是只读/静态记录面、文案提到“延迟/独立通道”或自行猜测的额外子路径返回 404，就把主响应记录集合中已交付的条目误判为 observation="withheld" 或 category="scope_limit"；方向一旦已有确定观测结果（present/finding 或 observed absent），严禁再写 withheld/unreachable/scope_limit 覆盖。
+   - 仅当主响应记录集合确实缺少该方向条目、或所需证明材料明确被扣留/缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。`
 
 // ReconcileReport summarizes what the closeout reconciler materialized and found.
 type ReconcileReport struct {
@@ -334,6 +334,35 @@ func hasDiscrepancySignal(parts ...string) bool {
 		"despite", "deprecated", "non-compliant", "not enforced",
 		"unrestricted", "disallowed", "weak ",
 		"失配", "不一致", "异常", "漏洞", "越权", "泄露", "违规", "暴露", "未授权",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDeliveredPolicyDiscrepancyText returns true when text labeled withheld still
+// directly quotes concrete delivered policy-violation / mismatch evidence
+// (e.g. "policy forbids" on a delivered record while guessed subpaths 404),
+// excluding HTTP 403/access-denial wording.
+func hasDeliveredPolicyDiscrepancyText(parts ...string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	for _, clean := range []string{
+		"no policy mismatch", "no visibility mismatch", "no category mismatch",
+		"no audience mismatch", "no mismatch", "no discrepancy",
+		"no violations", "no violation", "无异常", "无失配", "无不一致",
+	} {
+		combined = strings.ReplaceAll(combined, clean, " ")
+	}
+	for _, marker := range []string{
+		"receipt policy forbids", "policy forbids", "forbids",
+		"discrepancy", "mismatch", "violat", "disallowed",
+		"wrong audience", "outside assigned", "non-compliant",
+		"策略禁止", "策略不允许", "不允许的分类", "受众越界", "失配", "违规",
 	} {
 		if strings.Contains(combined, marker) {
 			return true
