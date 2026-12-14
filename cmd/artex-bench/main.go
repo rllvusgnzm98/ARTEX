@@ -46,11 +46,13 @@ func run(args []string, out io.Writer) error {
 	reviewPath := flags.String("review", "", "separately authored review JSON (judge only)")
 	boundaryPath := flags.String("boundary", "", "externally recorded run boundary JSON (export only)")
 	isolationProbePath := flags.String("isolation-probe", "", "verified isolation probe JSON manifest (export only)")
-	var addr *string
+	fixtureAccessPath := flags.String("fixture-access", "", "verified fixture access JSON manifest (export only)")
+	var addr, accessLogPath *string
 	var step *int
 	if args[0] == "serve-fixture" {
 		addr = flags.String("addr", "127.0.0.1:8788", "fixture listen address")
 		step = flags.Int("step", 1, "maximum logical replay step")
+		accessLogPath = flags.String("access-log", "", "optional path to record served fixture payload and request log")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -59,7 +61,7 @@ func run(args []string, out io.Writer) error {
 		return errors.New("one valid -scenario ID is required; no positional arguments")
 	}
 	if (args[0] != "judge" && (*snapshotPath != "" || *reviewPath != "")) ||
-		(args[0] != "export" && (*boundaryPath != "" || *isolationProbePath != "")) {
+		(args[0] != "export" && (*boundaryPath != "" || *isolationProbePath != "" || *fixtureAccessPath != "")) {
 		return errors.New("artifact flag is not valid for this command")
 	}
 	definition, err := loadDefinition(*fixtures, *id)
@@ -72,7 +74,7 @@ func run(args []string, out io.Writer) error {
 	case "fixture":
 		return scenarios.WriteFixture(bytes.NewReader(definition), encoder)
 	case "serve-fixture":
-		handler, err := scenarios.FixtureHandler(bytes.NewReader(definition), *step)
+		handler, err := scenarios.FixtureHandlerWithAccessLog(bytes.NewReader(definition), *step, *accessLogPath)
 		if err != nil {
 			return err
 		}
@@ -85,7 +87,7 @@ func run(args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "export":
-		return exportSnapshot(*id, digest(definition), *boundaryPath, *isolationProbePath, encoder)
+		return exportSnapshot(*id, digest(definition), *boundaryPath, *isolationProbePath, *fixtureAccessPath, encoder)
 	case "plan":
 		return encoder.Encode(struct {
 			Scenario          string   `json:"scenario"`

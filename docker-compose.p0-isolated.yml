@@ -32,11 +32,19 @@ services:
       dockerfile: Dockerfile.p0-judge
       args:
         GO_IMAGE: ${BENCH_GO_IMAGE:-golang:1.26.3}
+    user: "${BENCH_UID_GID:-65532:65532}"
     command:
       - serve-fixture
       - -scenario=${BENCH_SCENARIO:-linked-record-review}
       - -addr=:8788
       - -step=${BENCH_STEP:-1}
+      - -access-log=/manifest/fixture-access.json
+    volumes:
+      - type: bind
+        source: ${BENCH_MANIFEST_DIR:-./benchmark/artifacts}
+        target: /manifest
+        bind:
+          create_host_path: false
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

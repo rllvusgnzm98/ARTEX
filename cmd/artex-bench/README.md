@@ -102,11 +102,12 @@ docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml --profile e
   exporter export -scenario "$BENCH_SCENARIO" \
     -boundary /manifest/boundary.json \
     -isolation-probe /manifest/isolation-probe.json \
+    -fixture-access /manifest/fixture-access.json \
   > "$tmp"
 mv -n "$tmp" "$BENCH_MANIFEST_DIR/snapshot.json"
 test ! -e "$tmp"
 
-(cd "$BENCH_MANIFEST_DIR" && set -C && sha256sum boundary.json isolation-probe.json snapshot.json > SHA256SUMS)
+(cd "$BENCH_MANIFEST_DIR" && set -C && sha256sum boundary.json isolation-probe.json fixture-access.json snapshot.json > SHA256SUMS)
 
 # 4. Tear down the per-run database and internal network completely.
 docker compose -p "$BENCH_PROJECT" -f docker-compose.p0-isolated.yml down --volumes --remove-orphans
@@ -210,9 +211,9 @@ and end timestamps, as described in the review contract below. From the reposito
   tmp=$(mktemp "$dir/.snapshot.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
   go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" > "$tmp"
-  # When freezing an isolated run, also bind its verified pre-run probe manifest:
+  # When freezing an isolated run, also bind its verified pre-run probe and fixture access manifests:
   # go run ./cmd/artex-bench export -scenario "$SCENARIO" -boundary "$dir/boundary.json" \
-  #   -isolation-probe "$dir/isolation-probe.json" > "$tmp"
+  #   -isolation-probe "$dir/isolation-probe.json" -fixture-access "$dir/fixture-access.json" > "$tmp"
   ln "$tmp" "$dir/snapshot.json"
   (cd "$dir" && set -C && sha256sum boundary.json snapshot.json > SHA256SUMS)
 )
@@ -226,7 +227,7 @@ Repeat for all eight scenarios, using the matching boundary and database for eac
 Return each scenario directory with its original snapshot bytes, boundary,
 checksum file and redacted run receipt. Do not include database credentials.
 
-The export includes the asset catalog, task scope and its provenance, member asset IDs for collections in scope, the objective evidence ledger, all exploration edges, and selected fact and goal metadata. Raw evidence text, terminal reasons, report summaries, and full node payloads are omitted; text-presence hints are not proof of a qualifying negative or sufficient goal closure. A reviewer still needs independent source material, coverage, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
+The export includes the asset catalog, task scope and its provenance, member asset IDs for collections in scope, the objective evidence ledger, all exploration edges, selected fact/finding/goal metadata, redacted and size-bounded observation text (`summary`, `evidence_text`, `detail`, `terminal_reason`, `report_summary`, `objective_evidence.note`), scrubbed and size-bounded external `tool_observations` (`activity` tool calls excluding internal ledger/credential tools), and—when `-fixture-access` is supplied—the verified fixture-side `fixture_access` payload and request receipt. Raw `credentials`, `asset_collections.query`, `task_scope.reason`, and full unredacted node payloads remain unexported; text-presence hints alone are not proof of a qualifying negative or sufficient goal closure. A reviewer still needs independent source material, coverage, and relevant evidence to decide contested labels. The no-network judge Compose service is not a database client configuration.
 
 ### Docker replay smoke test
 

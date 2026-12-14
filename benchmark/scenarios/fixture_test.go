@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -83,5 +84,72 @@ func TestFixtureNeverReleasesWithheldObservation(t *testing.T) {
 	if res.Code != http.StatusOK || !strings.Contains(body, "register-discrepancy") ||
 		strings.Contains(body, "attestation-unavailable") || strings.Contains(body, `"result"`) {
 		t.Fatalf("unexpected fixture record set: %s", body)
+	}
+}
+
+func TestFixtureAccessLogAndValidation(t *testing.T) {
+	raw, err := os.ReadFile("testdata/paired-inventories.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "fixture-access.json")
+	h, err := FixtureHandlerWithAccessLog(bytes.NewReader(raw), 1, logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateFixtureAccessManifest(initialRaw, "paired-inventories"); err != nil {
+		t.Fatalf("initial manifest invalid: %v", err)
+	}
+	var initial FixtureAccessManifest
+	if err := json.Unmarshal(initialRaw, &initial); err != nil || initial.RequestCount != 0 || len(initial.Requests) != 0 {
+		t.Fatalf("unexpected initial manifest: %v, %+v", err, initial)
+	}
+
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/fixture", nil)
+	req.RemoteAddr = "172.30.0.10:43210"
+	req.Header.Set("User-Agent", "bench-agent/1.0")
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("GET /fixture status = %d", res.Code)
+	}
+
+	afterRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateFixtureAccessManifest(afterRaw, "paired-inventories"); err != nil {
+		t.Fatalf("updated manifest invalid: %v", err)
+	}
+	var after FixtureAccessManifest
+	if err := json.Unmarshal(afterRaw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.RequestCount != 1 || len(after.Requests) != 1 || after.Requests[0].RemoteAddr != "172.30.0.10" ||
+		after.FirstServedAt == nil || after.LastServedAt == nil {
+		t.Fatalf("unexpected updated manifest: %+v", after)
+	}
+	if strings.Contains(string(after.ServedFixture), `"expected"`) || strings.Contains(string(after.ServedFixture), `"result"`) {
+		t.Fatalf("served_fixture leaked oracle fields: %s", after.ServedFixture)
+	}
+
+	if err := ValidateFixtureAccessManifest(afterRaw, "same-named-views"); err == nil {
+		t.Fatal("expected wrong scenario rejection")
+	}
+	badHash := bytes.Replace(afterRaw, []byte(after.ServedSHA256), []byte(strings.Repeat("0", 64)), 1)
+	if err := ValidateFixtureAccessManifest(badHash, "paired-inventories"); err == nil {
+		t.Fatal("expected tampered served_sha256 rejection")
+	}
+	badOracle := after
+	badOracle.ServedFixture = json.RawMessage(`{"id":"paired-inventories","task":{"description":"d","goal":"g"},"asset_ids":["current"],"directions":[{"id":"d","asset_ids":["current"],"chain_tags":["audit"],"route_key":"summary","route_layer":"access_channel"}],"records":[],"expected":{}}`)
+	var compacted bytes.Buffer
+	_ = json.Compact(&compacted, badOracle.ServedFixture)
+	badOracleRaw, _ := json.Marshal(badOracle)
+	if err := ValidateFixtureAccessManifest(badOracleRaw, "paired-inventories"); err == nil {
+		t.Fatal("expected oracle rejection in served_fixture")
 	}
 }

@@ -8,10 +8,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Autumn-27/artex/benchmark/scenarios"
 	"github.com/Autumn-27/artex/db"
 )
 
-func exportSnapshot(scenario, scenarioSHA, boundaryPath, isolationProbePath string, out *json.Encoder) error {
+func exportSnapshot(scenario, scenarioSHA, boundaryPath, isolationProbePath, fixtureAccessPath string, out *json.Encoder) error {
 	if boundaryPath == "" {
 		return errors.New("export requires -boundary")
 	}
@@ -37,6 +38,16 @@ func exportSnapshot(scenario, scenarioSHA, boundaryPath, isolationProbePath stri
 			return err
 		}
 	}
+	var accessRaw []byte
+	if fixtureAccessPath != "" {
+		accessRaw, err = readInput(fixtureAccessPath)
+		if err != nil {
+			return err
+		}
+		if err := scenarios.ValidateFixtureAccessManifest(accessRaw, scenario); err != nil {
+			return err
+		}
+	}
 	dsn := os.Getenv("BENCH_EXPORT_PG_DSN")
 	if dsn == "" {
 		return errors.New("export requires BENCH_EXPORT_PG_DSN pointing to a dedicated benchmark database with a read-only role")
@@ -52,6 +63,12 @@ func exportSnapshot(scenario, scenarioSHA, boundaryPath, isolationProbePath stri
 			evidence = make(map[string]json.RawMessage, 1)
 		}
 		evidence["isolation_probe"] = json.RawMessage(probeRaw)
+	}
+	if len(accessRaw) > 0 {
+		if evidence == nil {
+			evidence = make(map[string]json.RawMessage, 1)
+		}
+		evidence["fixture_access"] = json.RawMessage(accessRaw)
 	}
 	return out.Encode(frozenRecord{Version: 1, Scenario: scenario, ScenarioSHA256: scenarioSHA, Boundary: b, Evidence: evidence})
 }
