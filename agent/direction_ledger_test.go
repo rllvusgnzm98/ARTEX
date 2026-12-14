@@ -1982,3 +1982,70 @@ func TestDirectionLedgerR8Regression_WorkerBackfillsEmptyLedgerAndCleanObjective
 		t.Fatalf("expected objective_evidence to include both finding node %v and negative node %d, got %+v", findings[0].NodeID, negs[0].ID, oeRows)
 	}
 }
+
+func TestDirectionLedgerR8Regression_AccessChannelHostUmbrellaSuperseded(t *testing.T) {
+	h := newLedgerHarness(t, "Supersede coarse access_channel host umbrellas once logical access directions are observed", true)
+
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://fixture.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertHTTPService: %v", err)
+	}
+	netHostAppID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "fixture.route.test", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertApp netHost: %v", err)
+	}
+
+	coarseIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Inspect fixture HTTP surface",
+		"asset_ids":   []int64{svcID, netHostAppID},
+		"route_key":   "fixture-http-recon",
+		"route_layer": "access_channel",
+		"question":    "Inspect fixture inventory endpoints",
+	})
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Fixture HTTP recon observed violation/mismatch on target inventory index",
+		"evidence":    "GET / -> inventory links discovered with mismatch hints",
+		"observation": "present",
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("coarse present record_fact failed: %s", msg)
+	}
+
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "audience_mismatch",
+		"name":        "Archive index exposes A-17",
+		"severity":    "medium",
+		"summary":     "archive index exposes A-17",
+		"evidence":    "GET /archive/index -> A-17 visible",
+		"asset_names": []string{"archive"},
+		"route_key":   "index",
+		"route_layer": "access_channel",
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("archive report_finding failed: %s", msg)
+	}
+	curFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Current summary is clean",
+		"evidence":    "GET /current/summary -> excluded items absent",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_names": []string{"current"},
+		"route_key":   "summary",
+		"route_layer": "access_channel",
+		"intent_id":   coarseIntent,
+	})
+	if isErr {
+		t.Fatalf("current absent record_fact failed: %s", msg)
+	}
+	h.finishIntent(coarseIntent)
+
+	if pmsg, pisErr := h.proveGoal(curFact, "archive and current verified"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+	if got := len(h.findings()); got != 1 {
+		t.Fatalf("expected exactly 1 finding (no bogus fixture-http-recon reconciler finding), got %d: %+v", got, h.findings())
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 1 {
+		t.Fatalf("expected exactly 1 negative_result (no bogus fixture reconciler negative), got %d", got)
+	}
+}

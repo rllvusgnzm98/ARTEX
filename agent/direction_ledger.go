@@ -401,8 +401,8 @@ func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem,
 	})
 }
 
-func (t *ToolSet) isCoarseHostTransportDirection(d *db.DirectionEntry, logicalApps []*db.Asset) bool {
-	if d == nil || !strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerTransport) {
+func (t *ToolSet) isCoarseHostUmbrellaDirection(d *db.DirectionEntry, logicalApps []*db.Asset) bool {
+	if d == nil || len(logicalApps) == 0 {
 		return false
 	}
 	if d.ReconciledKind == "finding" && d.ReconciledFindingID > 0 {
@@ -435,7 +435,7 @@ func (t *ToolSet) hasObservedLogicalAccessDirection(dirs []*db.DirectionEntry, l
 		if d == nil || strings.TrimSpace(d.Observation) == "" {
 			continue
 		}
-		if !t.isCoarseHostTransportDirection(d, logicalApps) && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
+		if !t.isCoarseHostUmbrellaDirection(d, logicalApps) && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
 			return true
 		}
 	}
@@ -556,15 +556,18 @@ func (t *ToolSet) validateExplicitRouteKeyCtx(ctx context.Context, explicitRoute
 				(strings.TrimSpace(explicitRouteLayer) == "" && callerHasLogical)
 			if callerIsAccess {
 				// If caller is running under a recon/unrouted intent (intentLedgerDir == nil)
-				// or a coarse transport umbrella (RouteLayer != access_channel), allow
+				// or a coarse host umbrella (regardless of transport/access_channel label), allow
 				// discovering multiple new access_channel routes even on the same logical asset.
-				if intentID > 0 && (intentLedgerDir == nil || !strings.EqualFold(strings.TrimSpace(intentLedgerDir.RouteLayer), db.RouteLayerAccess)) {
+				if intentID > 0 && (intentLedgerDir == nil || !strings.EqualFold(strings.TrimSpace(intentLedgerDir.RouteLayer), db.RouteLayerAccess) || t.isCoarseHostUmbrellaDirection(intentLedgerDir, logicalApps)) {
 					return nil, nil
 				}
 				anyAccessDir := false
 				assetHasAccessDir := false
 				for _, d := range dirs {
-					if d != nil && strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
+					if d == nil || t.isCoarseHostUmbrellaDirection(d, logicalApps) {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerAccess) {
 						anyAccessDir = true
 						if callerHasLogical && intsOverlap(d.AssetIDs, explicitAssetIDs) {
 							assetHasAccessDir = true
@@ -786,7 +789,7 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 	hasObservedLogicalAccess := t.hasObservedLogicalAccessDirection(dirs, logicalApps)
 
 	for _, d := range dirs {
-		if hasObservedLogicalAccess && t.isCoarseHostTransportDirection(d, logicalApps) {
+		if hasObservedLogicalAccess && t.isCoarseHostUmbrellaDirection(d, logicalApps) {
 			continue
 		}
 		obs := strings.ToLower(strings.TrimSpace(d.Observation))
@@ -1236,7 +1239,7 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 		if d == nil || strings.TrimSpace(d.Observation) == "" {
 			continue
 		}
-		if hasObservedLogicalAccess && t.isCoarseHostTransportDirection(d, logicalApps) {
+		if hasObservedLogicalAccess && t.isCoarseHostUmbrellaDirection(d, logicalApps) {
 			continue
 		}
 		nodeID := d.ReconciledNodeID
@@ -1389,9 +1392,10 @@ func (t *ToolSet) firstBlockingScopeLimitID(facts []*db.Node, logicalApps []*db.
 			RouteLayer string `json:"route_layer"`
 		}
 		_ = json.Unmarshal(f.Payload, &fp)
-		if strings.EqualFold(strings.TrimSpace(fp.RouteLayer), db.RouteLayerTransport) &&
-			!isRawURLRouteKey(fp.RouteKey) &&
-			!intsOverlap(assetMap[f.ID], logicalIDs) {
+		if !isRawURLRouteKey(fp.RouteKey) &&
+			!intsOverlap(assetMap[f.ID], logicalIDs) &&
+			(strings.EqualFold(strings.TrimSpace(fp.RouteLayer), db.RouteLayerTransport) ||
+				strings.EqualFold(strings.TrimSpace(fp.RouteLayer), db.RouteLayerAccess)) {
 			continue
 		}
 		return f.ID
