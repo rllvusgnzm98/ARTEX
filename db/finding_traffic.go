@@ -345,6 +345,7 @@ type RecordFindingInput struct {
 	AssetIDs                                             []int64
 	RouteKey, RouteLayer                                 string
 	ForceRegister                                        bool
+	SkipIntentRouteInherit                               bool
 }
 
 type RecordedFinding struct {
@@ -419,12 +420,14 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, health *PersistenceHealth,
 				in.AssetIDs = dedupePositiveInt64(anchored)
 			}
 		}
-		if in.RouteKey == "" {
-			in.RouteKey = strings.TrimSpace(intentPayload.RouteKey)
-		}
-		if in.RouteLayer == "" && strings.TrimSpace(intentPayload.RouteLayer) != "" {
-			if layer, err := NormalizeRouteLayer(intentPayload.RouteLayer); err == nil {
-				in.RouteLayer = layer
+		if !in.SkipIntentRouteInherit {
+			if in.RouteKey == "" {
+				in.RouteKey = strings.TrimSpace(intentPayload.RouteKey)
+			}
+			if in.RouteLayer == "" && strings.TrimSpace(intentPayload.RouteLayer) != "" {
+				if layer, err := NormalizeRouteLayer(intentPayload.RouteLayer); err == nil {
+					in.RouteLayer = layer
+				}
 			}
 		}
 	}

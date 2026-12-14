@@ -21,7 +21,9 @@ func DirectionLedgerEnabled() bool {
 const plannerDirectionLedgerRules = `
 
 **方向台账与收尾归类规则（已启用）**：
-1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入底层逻辑资产/主体集合（asset_names 仅填实际资产/主体名，若方向是多个实体的联合对照则传多个如 ["north","south"]，禁止把联合视图或路由名本身当成独立资产创建）、route_key（视图/通道/索引名）、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。当同一服务下存在多个逻辑资产/视图/控制项（含对照项）时，必须为每个逻辑资产与路由分别登记独立方向并完成观测，禁止只登记异常方向而遗漏洁净对照方向。
+1. 每次调用 add_intent 创建具体核验方向（非 recon/cleanup，且具名非 URL 的 route_key）时，传入底层逻辑资产/主体集合（asset_names 仅填实际资产/主体名，禁止把联合视图或路由名本身当成独立资产创建）、route_key（视图/通道/索引名）、route_layer 和 question（省略时默认取 summary），系统会在任务方向台账中按唯一方向登记一次。
+   - **禁止开局臆造 route_key**：首轮尚未读取目标响应、未发现真实逻辑资产与具体路由名之前，请留空 route_key，严禁臆造 fixture-* 或场景名作为 route_key。
+   - **单资产 vs 联合视图边界**：各自独立的单资产控制项/视图（如 registry 与 audit、north 与 south）必须按资产分别登记独立方向并分别观测，严禁把多个独立资产合并进同一方向；仅当目标明确存在跨多主体的联合/共享视图时，才在 asset_names 传多个底层主体数组如 ["north","south"]。
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
    - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
    - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
@@ -33,7 +35,7 @@ const plannerDirectionLedgerRules = `
 const workerDirectionLedgerRules = `
 
 **方向台账执行规则（已启用）**：
-1. **精确锚定底层逻辑资产与具名路由**：当任务中存在具名逻辑资产/主体/视图（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的底层逻辑资产（asset_names 仅填底层资产名，联合视图请传多个底层资产名如 ["north","south"]，禁止把路由/视图名创建为独立逻辑资产）和具名非 URL 的 route_key（及 route_layer="access_channel"），严禁仅挂在外层 HTTP 服务或原始 URL 上。
+1. **精确锚定底层逻辑资产与具名路由**：当任务中存在具名逻辑资产/主体/视图（如通过 insert_assets 登记的 app 资产）时，调用 record_fact（尤其是 observation="absent" / category="negative_result"）与 report_finding 时必须显式绑定对应的底层逻辑资产和具名非 URL 的 route_key（及 route_layer="access_channel"），严禁仅挂在外层 HTTP 服务或原始 URL 上，也禁止把路由/视图名创建为独立逻辑资产。独立单资产视图/控制项（如 registry 与 audit）必须按资产逐条分别记录，严禁将多个独立资产的控制项合并进同一条多资产事实；仅当目标明确存在跨多主体的联合/共享视图时，才在 asset_names 传多个底层主体数组如 ["north","south"]。
 2. **严格区分 absent / present / withheld（且已确认方向不可降级）**：
    - 目标主响应已直接返回某视图/控制项的完整只读快照或声明式记录时，该记录本身即 confidence="observed" 的直接观测证据：明确确认排除/受限样本不存在或符合策略的洁净对照标 observation="absent" + category="negative_result"；明确存在策略/可见性/受众/分类/范围失配的条目调用 report_finding 持久化并标 observation="present"。
    - 严禁仅因目标是只读/静态记录面、或自行猜测的额外子路径返回 404，就把已返回的记录误判为 observation="withheld" 或 category="scope_limit"；方向一旦已有确定观测结果（present/finding 或 observed absent），严禁再写 withheld/unreachable/scope_limit 覆盖。
@@ -340,7 +342,19 @@ func hasDiscrepancySignal(parts ...string) bool {
 	return false
 }
 
-func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string) bool {
+func (t *ToolSet) hasLogicalAppAsset(assetIDs []int64) bool {
+	if len(assetIDs) == 0 {
+		return false
+	}
+	for _, app := range t.taskLogicalAppAssets() {
+		if app != nil && slices.Contains(assetIDs, app.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset string, anchors []int64) bool {
 	mode := strings.ToLower(strings.TrimSpace(it.ExecutionMode))
 	if mode == "cleanup" || mode == "recon" {
 		return false
@@ -352,6 +366,11 @@ func (t *ToolSet) shouldRegisterIntentDirection(it intentItem, logicalAsset stri
 	if rk == "" || isRawURLRouteKey(rk) {
 		return false
 	}
+	// Do not register coarse host/service-only access_channel umbrellas (e.g. "fixture-attestation")
+	// before any logical app asset is attached.
+	if strings.EqualFold(strings.TrimSpace(it.RouteLayer), db.RouteLayerAccess) && !t.hasLogicalAppAsset(anchors) {
+		return false
+	}
 	return true
 }
 
@@ -360,7 +379,7 @@ func (t *ToolSet) registerIntentDirectionCtx(ctx context.Context, it intentItem,
 		return nil, nil
 	}
 	logicalAsset := t.resolveLogicalAssetLabel(it.AssetNames, anchors)
-	if !t.shouldRegisterIntentDirection(it, logicalAsset) {
+	if !t.shouldRegisterIntentDirection(it, logicalAsset, anchors) {
 		return nil, nil
 	}
 	routeKey := strings.TrimSpace(it.RouteKey)
@@ -606,7 +625,7 @@ func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer s
 	}
 
 	// Scope candidates to the same asset first when an asset is known so explicit
-	// route_layer filtering never crosses over to an unrelated asset.
+	// route_layer filtering or matching never crosses over to an unrelated asset.
 	scoped := matches
 	if la := strings.ToLower(strings.TrimSpace(logicalAsset)); la != "" {
 		var byName []*db.DirectionEntry
@@ -617,6 +636,19 @@ func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer s
 		}
 		if len(byName) > 0 {
 			scoped = byName
+		} else if len(assetIDs) > 0 {
+			var exactID []*db.DirectionEntry
+			for _, m := range matches {
+				if sameAssetIDSet(m.AssetIDs, assetIDs) {
+					exactID = append(exactID, m)
+				}
+			}
+			if len(exactID) == 0 {
+				return nil
+			}
+			scoped = exactID
+		} else {
+			return nil
 		}
 	} else if len(assetIDs) > 0 {
 		var exactID []*db.DirectionEntry
@@ -632,6 +664,8 @@ func pickDirectionMatch(matches []*db.DirectionEntry, logicalAsset, routeLayer s
 			scoped = exactID
 		} else if len(overlapID) > 0 {
 			scoped = overlapID
+		} else {
+			return nil
 		}
 	} else if intentDir != nil {
 		var byIntentAsset []*db.DirectionEntry

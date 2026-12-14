@@ -2393,6 +2393,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 			}
 		}
+		var coarseUpstream bool
 		if intentID > 0 {
 			if DirectionLedgerEnabled() && matchedDir == nil && intentLedgerDir != nil &&
 				t.directionCompatibleWithCall(intentLedgerDir, assetIDs, callerLabel, routeKey, routeLayer) {
@@ -2414,14 +2415,17 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					RouteLayer string  `json:"route_layer"`
 				}
 				_ = json.Unmarshal(node.Payload, &ip)
-				if len(assetIDs) == 0 {
-					if declared := uniqueIDs(ip.AssetIDs); len(declared) > 0 {
-						assetIDs = declared
-					} else if m, err := t.ts.NodeAssets([]int64{intentID}); err == nil && len(m[intentID]) > 0 {
-						assetIDs = uniqueIDs(m[intentID])
+				intentAnchors := uniqueIDs(ip.AssetIDs)
+				if len(intentAnchors) == 0 {
+					if m, err := t.ts.NodeAssets([]int64{intentID}); err == nil && len(m[intentID]) > 0 {
+						intentAnchors = uniqueIDs(m[intentID])
 					}
 				}
-				if routeKey == "" {
+				if len(assetIDs) == 0 {
+					assetIDs = intentAnchors
+				}
+				coarseUpstream = DirectionLedgerEnabled() && t.hasLogicalAppAsset(assetIDs) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
+				if routeKey == "" && !coarseUpstream {
 					routeKey = strings.TrimSpace(ip.RouteKey)
 				}
 				if routeLayer == "" && strings.TrimSpace(ip.RouteLayer) != "" {
@@ -2439,7 +2443,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, RouteKey: routeKey, RouteLayer: routeLayer, ForceRegister: a.ForceRegister}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, RouteKey: routeKey, RouteLayer: routeLayer, ForceRegister: a.ForceRegister, SkipIntentRouteInherit: coarseUpstream}
 		if !a.ForceRegister {
 			if dup, ok := t.fingerprintDuplicate(input); ok && (dup.CrossTask || len(refs) == 0) {
 				if !dup.CrossTask && input.IntentID > 0 {
@@ -2805,10 +2809,17 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			ledgerDir = intentLedgerDir
 		}
 	}
+	intentAnchors := uniqueIDs(intentDir.AssetIDs)
+	if len(intentAnchors) == 0 && intent > 0 && t.ts != nil {
+		if m, err := t.ts.NodeAssets([]int64{intent}); err == nil && len(m[intent]) > 0 {
+			intentAnchors = uniqueIDs(m[intent])
+		}
+	}
+	coarseFactUpstream := DirectionLedgerEnabled() && t.hasLogicalAppAsset(factAssets) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
 	if routeKey == "" {
 		if ledgerDir != nil && ledgerDir.RouteKey != "" {
 			routeKey = ledgerDir.RouteKey
-		} else {
+		} else if !coarseFactUpstream {
 			routeKey = strings.TrimSpace(intentDir.RouteKey)
 		}
 	}

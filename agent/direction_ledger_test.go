@@ -2049,3 +2049,128 @@ func TestDirectionLedgerR8Regression_AccessChannelHostUmbrellaSuperseded(t *test
 		t.Fatalf("expected exactly 1 negative_result (no bogus fixture reconciler negative), got %d", got)
 	}
 }
+
+func TestDirectionLedgerR9Regression_SameRouteKeyDistinctAssetsDoNotCrossHijack(t *testing.T) {
+	h := newLedgerHarness(t, "Keep north/inventory negative isolated from south/inventory finding", true)
+
+	reconIntent := h.addIntentRaw(map[string]any{
+		"summary": "Check north and south inventories",
+	})
+	northFact, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "North inventory clean",
+		"evidence":    "GET /north/inventory -> clean",
+		"category":    "negative_result",
+		"observation": "absent",
+		"asset_names": []string{"north"},
+		"route_key":   "inventory",
+		"route_layer": "access_channel",
+		"intent_id":   reconIntent,
+	})
+	if isErr {
+		t.Fatalf("north record_fact failed: %s", msg)
+	}
+
+	// Recording finding on south/inventory MUST NOT match or overwrite north/inventory.
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "scope_mismatch",
+		"name":        "South inventory exposes S-03",
+		"severity":    "medium",
+		"summary":     "south inventory exposes S-03",
+		"evidence":    "GET /south/inventory -> S-03 exposed",
+		"asset_names": []string{"south"},
+		"route_key":   "inventory",
+		"route_layer": "access_channel",
+		"intent_id":   reconIntent,
+	}); isErr {
+		t.Fatalf("south report_finding failed: %s", msg)
+	}
+	h.finishIntent(reconIntent)
+
+	northNode, err := h.store.GetNodeCtx(context.Background(), northFact)
+	if err != nil || northNode == nil || northNode.State == "dismissed" {
+		t.Fatalf("expected north/inventory negative #%d to stay confirmed, got %+v (err=%v)", northFact, northNode, err)
+	}
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("expected 2 isolated directions (north/inventory, south/inventory), got %d: %+v (err=%v)", len(dirs), dirs, err)
+	}
+	obsByAsset := map[string]string{}
+	for _, d := range dirs {
+		obsByAsset[d.LogicalAsset] = d.Observation
+	}
+	if obsByAsset["north"] != "absent" || obsByAsset["south"] != "present" {
+		t.Fatalf("expected north=absent, south=present, got %+v", obsByAsset)
+	}
+
+	southID := h.logicalAssetID("south")
+	findings := h.findings()
+	if len(findings) != 1 || !slices.Contains(findings[0].AssetIDs, southID) {
+		t.Fatalf("expected 1 finding anchored to south(%d), got %+v", southID, findings)
+	}
+	if pmsg, pisErr := h.proveGoal(northFact, "both north and south inventory verified"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+}
+
+func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDoesNotLeakRouteKey(t *testing.T) {
+	h := newLedgerHarness(t, "Prevent coarse host-only access_channel intent from polluting ledger or leaking route_key", true)
+
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://fixture.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertHTTPService: %v", err)
+	}
+	coarseIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Check fixture attestation surface",
+		"asset_ids":   []int64{svcID},
+		"route_key":   "fixture-attestation",
+		"route_layer": "access_channel",
+	})
+
+	dirs, err := h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 0 {
+		t.Fatalf("expected coarse host-only access_channel intent not to register into ledger, got %+v", dirs)
+	}
+
+	// Finding on logical asset "register" omitting route_key must NOT inherit "fixture-attestation".
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_mismatch",
+		"name":        "Register visibility issue (unrouted check)",
+		"severity":    "medium",
+		"summary":     "register leaks Q-04",
+		"evidence":    "GET /register/active -> Q-04 exposed",
+		"asset_names": []string{"register"},
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("unrouted register report_finding failed: %s", msg)
+	}
+	for _, f := range h.findings() {
+		if f.RouteKey == "fixture-attestation" {
+			t.Fatalf("finding must not inherit coarse upstream route_key fixture-attestation: %+v", f)
+		}
+	}
+
+	// Explicitly anchored finding with real route_key="active" succeeds and registers cleanly.
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_mismatch",
+		"name":        "Active register exposes Q-04",
+		"severity":    "medium",
+		"summary":     "register active leaks Q-04",
+		"evidence":    "GET /register/active -> Q-04 visible",
+		"asset_names": []string{"register"},
+		"route_key":   "active",
+		"route_layer": "access_channel",
+		"intent_id":   coarseIntent,
+	}); isErr {
+		t.Fatalf("explicit active report_finding failed: %s", msg)
+	}
+	dirs, err = h.store.ListDirectionsCtx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 || dirs[0].LogicalAsset != "register" || dirs[0].RouteKey != "active" {
+		t.Fatalf("expected 1 ledger row register/active, got %+v", dirs)
+	}
+}
