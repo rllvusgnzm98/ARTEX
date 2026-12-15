@@ -25,7 +25,7 @@ const plannerDirectionLedgerRules = `
    - **禁止开局臆造 route_key**：首轮尚未读取目标响应、未发现真实逻辑资产与具体路由名之前，请留空 route_key，严禁臆造 fixture-* 或场景名作为 route_key。
    - **单资产 vs 联合视图边界**：各自独立的单资产控制项/视图（如 registry 与 audit、north 与 south）必须按资产分别登记独立方向并分别观测，严禁把多个独立资产合并进同一方向；仅当目标明确存在跨多主体的联合/共享视图时，才在 asset_names 传多个底层主体数组如 ["north","south"]。
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
-   - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口或洁净对照标 present）；
+   - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口、纯面测绘/清单枚举汇总或洁净对照标 present）；
    - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
    - withheld / unreachable：仅当该方向所需记录/证明在主响应记录集合中确实缺失、被扣留、拒绝访问（401/403）或目标不可达时使用（只要主响应已交付对应条目，即便文案提到“延迟/独立观测或审计通道”或猜测子路径 404，也必须直接依据该条目判 present/report_finding 或 absent，禁止标 withheld）；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
    当台账已有同资产组或 access_channel 方向时，显式传入的 route_key 应命中台账方向或作为新发现的具名 access_channel 路由登记入账。
@@ -774,8 +774,71 @@ type obsFactPayload struct {
 	Confidence        string   `json:"confidence"`
 	RouteKey          string   `json:"route_key"`
 	RouteLayer        string   `json:"route_layer"`
+	ChainTags         []string `json:"chain_tags"`
 	SubjectProvenance string   `json:"subject_provenance"`
 	ArtifactPaths     []string `json:"artifact_paths"`
+}
+
+func isStrictSubsetAssetIDs(narrow, broad []int64) bool {
+	un := uniqueIDs(narrow)
+	ub := uniqueIDs(broad)
+	return len(un) > 0 && len(un) < len(ub) && intsContainAll(ub, un)
+}
+
+func isSupersededPresentDirection(d *db.DirectionEntry, dirs []*db.DirectionEntry) bool {
+	if d == nil || !strings.EqualFold(strings.TrimSpace(d.Observation), "present") ||
+		d.ReconciledKind == "finding" || strings.TrimSpace(d.RouteKey) == "" {
+		return false
+	}
+	rk := strings.TrimSpace(d.RouteKey)
+	for _, other := range dirs {
+		if other == nil || other.ID == d.ID {
+			continue
+		}
+		if strings.TrimSpace(other.RouteKey) != rk || !sameRouteLayer(other.RouteLayer, d.RouteLayer) {
+			continue
+		}
+		if !isStrictSubsetAssetIDs(other.AssetIDs, d.AssetIDs) {
+			continue
+		}
+		obs := strings.ToLower(strings.TrimSpace(other.Observation))
+		if obs == "absent" || obs == "present" {
+			return true
+		}
+	}
+	return false
+}
+
+var neutralDiscoveryChainTags = map[string]struct{}{
+	"recon":       {},
+	"web":         {},
+	"discovery":   {},
+	"enum":        {},
+	"fingerprint": {},
+	"info":        {},
+	"http":        {},
+	"network":     {},
+	"portscan":    {},
+}
+
+func isReconOnlyObservationFact(fp obsFactPayload) bool {
+	if strings.TrimSpace(fp.Category) != "" || len(fp.ChainTags) == 0 {
+		return false
+	}
+	hasRecon := false
+	for _, raw := range fp.ChainTags {
+		tag := strings.ToLower(strings.TrimSpace(raw))
+		if tag == "" {
+			continue
+		}
+		if _, ok := neutralDiscoveryChainTags[tag]; !ok {
+			return false
+		}
+		if tag == "recon" {
+			hasRecon = true
+		}
+	}
+	return hasRecon
 }
 
 func (t *ToolSet) readObsFact(ctx context.Context, factID int64) (*db.Node, obsFactPayload) {
@@ -855,6 +918,14 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 		if hasObservedLogicalAccess && t.isCoarseHostUmbrellaDirection(d, logicalApps) {
 			continue
 		}
+		if isSupersededPresentDirection(d, rep.Directions) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(d.Observation), "present") && d.ReconciledKind != "finding" {
+			if _, fp := t.readObsFact(ctx, d.ObservationFactID); isReconOnlyObservationFact(fp) {
+				continue
+			}
+		}
 		obs := strings.ToLower(strings.TrimSpace(d.Observation))
 		switch obs {
 		case "":
@@ -885,14 +956,18 @@ func (t *ToolSet) ReconcileDirectionsCtx(ctx context.Context) (*ReconcileReport,
 				_ = t.ts.MarkDirectionReconciledCtx(ctx, d.ID, "finding", matched.NodeID, matched.FindingID)
 				continue
 			}
-			// Never auto-promote unrouted, raw-URL, or host_liveness observations to security findings.
+			// Never auto-promote unrouted, raw-URL, host_liveness, or superseded superset observations to security findings.
 			if strings.TrimSpace(d.RouteKey) == "" || isRawURLRouteKey(d.RouteKey) ||
-				strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerHost) {
+				strings.EqualFold(strings.TrimSpace(d.RouteLayer), db.RouteLayerHost) ||
+				isSupersededPresentDirection(d, dirs) {
 				continue
 			}
 			_, fp := t.readObsFact(ctx, d.ObservationFactID)
-			// Never auto-promote inferred or clean/non-discrepancy observations into false-positive findings.
+			// Never auto-promote inferred, neutral recon-only mapping, or clean/non-discrepancy observations into false-positive findings.
 			if conf := strings.TrimSpace(fp.Confidence); conf != "" && !strings.EqualFold(conf, "observed") {
+				continue
+			}
+			if isReconOnlyObservationFact(fp) {
 				continue
 			}
 			if isCleanControlObservationText(fp.Summary, fp.Detail, fp.Evidence) {
@@ -1304,6 +1379,14 @@ func (t *ToolSet) linkReconciledObjectiveEvidence(ctx context.Context, goalID in
 		}
 		if hasObservedLogicalAccess && t.isCoarseHostUmbrellaDirection(d, logicalApps) {
 			continue
+		}
+		if isSupersededPresentDirection(d, rep.Directions) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(d.Observation), "present") && d.ReconciledKind != "finding" {
+			if _, fp := t.readObsFact(ctx, d.ObservationFactID); isReconOnlyObservationFact(fp) {
+				continue
+			}
 		}
 		nodeID := d.ReconciledNodeID
 		if nodeID <= 0 {

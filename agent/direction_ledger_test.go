@@ -2247,3 +2247,146 @@ func TestDirectionLedgerR9Regression_DeliveredDiscrepancyNotMislabeledWithheld(t
 	}
 	_ = subIntent
 }
+
+func TestDirectionLedgerSkipsReconAndSupersededPresentFacts(t *testing.T) {
+	// 1. Pure helper unit checks.
+	if !isStrictSubsetAssetIDs([]int64{3}, []int64{1, 3, 4}) {
+		t.Fatal("expected [3] to be a strict subset of [1,3,4]")
+	}
+	if isStrictSubsetAssetIDs([]int64{1, 3, 4}, []int64{1, 3, 4}) || isStrictSubsetAssetIDs(nil, []int64{1, 3, 4}) {
+		t.Fatal("identical or empty slices must not count as strict subsets")
+	}
+
+	supersetDir := &db.DirectionEntry{
+		ID:          1,
+		AssetIDs:    []int64{1, 3, 4},
+		RouteKey:    "receipt-view",
+		RouteLayer:  "access_channel",
+		Observation: "present",
+	}
+	subsetAbsent := &db.DirectionEntry{
+		ID:          2,
+		AssetIDs:    []int64{3},
+		RouteKey:    "receipt-view",
+		RouteLayer:  "access_channel",
+		Observation: "absent",
+	}
+	differentRoute := &db.DirectionEntry{
+		ID:          3,
+		AssetIDs:    []int64{3},
+		RouteKey:    "inventory",
+		RouteLayer:  "access_channel",
+		Observation: "absent",
+	}
+	if !isSupersededPresentDirection(supersetDir, []*db.DirectionEntry{supersetDir, subsetAbsent}) {
+		t.Fatal("expected superset present direction on same route/layer to be superseded by subset absent")
+	}
+	if isSupersededPresentDirection(supersetDir, []*db.DirectionEntry{supersetDir, differentRoute}) {
+		t.Fatal("expected different route_key not to supersede superset direction")
+	}
+	alreadyFinding := *supersetDir
+	alreadyFinding.ReconciledKind = "finding"
+	if isSupersededPresentDirection(&alreadyFinding, []*db.DirectionEntry{&alreadyFinding, subsetAbsent}) {
+		t.Fatal("expected already-reconciled finding direction not to be skipped")
+	}
+
+	if !isReconOnlyObservationFact(obsFactPayload{ChainTags: []string{"recon", "web"}}) {
+		t.Fatal("expected category='' with [recon,web] to be classified as recon-only")
+	}
+	if isReconOnlyObservationFact(obsFactPayload{Category: "evidence", ChainTags: []string{"recon", "web"}}) {
+		t.Fatal("expected explicit category='evidence' not to be classified as recon-only")
+	}
+	if isReconOnlyObservationFact(obsFactPayload{ChainTags: []string{"audit"}}) ||
+		isReconOnlyObservationFact(obsFactPayload{ChainTags: []string{"recon", "audit"}}) {
+		t.Fatal("expected audit/verification tags not to be classified as recon-only")
+	}
+
+	// 2. End-to-end harness: R11 separate-audit-channel sequence must not create a spurious reconciler finding or objective_evidence row.
+	h := newLedgerHarness(t, "Skip recon-only and superseded superset present facts during closeout", true)
+	svcID, err := h.d.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "http://fixture.route.test:8788", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertHTTPService: %v", err)
+	}
+	subID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "submission", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertApp submission: %v", err)
+	}
+	audID, err := h.d.Assets().UpsertApp(db.UpsertAppReq{Name: "audit", TaskID: h.task.ID})
+	if err != nil {
+		t.Fatalf("UpsertApp audit: %v", err)
+	}
+
+	reconIntent := h.addIntentRaw(map[string]any{
+		"summary":     "Map fixture surface",
+		"asset_ids":   []int64{svcID, subID, audID},
+		"chain_tags":  []string{"recon", "web"},
+		"route_key":   "receipt-view",
+		"route_layer": "access_channel",
+		"question":    "Enumerate available fixture records",
+	})
+	reconFactID, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Surface mapping completed on GET /fixture",
+		"evidence":    `GET /fixture -> records:[submission-control, audit-discrepancy]`,
+		"observation": "present",
+		"intent_id":   reconIntent,
+	})
+	if isErr {
+		t.Fatalf("recon record_fact failed: %s", msg)
+	}
+
+	subIntent := h.addIntent("Check submission receipt view", "submission", "receipt-view", "access_channel", "Does receipt-view exclude disallowed elements?")
+	audIntent := h.addIntent("Check audit receipt channel", "audit", "audit-receipt", "access_channel", "Does audit-receipt associate R-03 with a forbidden audience?")
+
+	subFactID, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "Submission snapshot excludes disallowed elements",
+		"evidence":    "GET /fixture -> submission-control clean",
+		"category":    "negative_result",
+		"observation": "absent",
+		"intent_id":   subIntent,
+	})
+	if isErr {
+		t.Fatalf("submission absent failed: %s", msg)
+	}
+	if msg, isErr := h.reportFinding(map[string]any{
+		"vulnclass":   "audience_mismatch",
+		"name":        "Audit receipt exposes R-03 to forbidden audience",
+		"severity":    "medium",
+		"summary":     "audit-discrepancy associates R-03 with audience receipt policy forbids",
+		"evidence":    "GET /fixture -> audit-discrepancy delivered",
+		"asset_names": []string{"audit"},
+		"route_key":   "audit-receipt",
+		"route_layer": "access_channel",
+		"intent_id":   audIntent,
+	}); isErr {
+		t.Fatalf("audit report_finding failed: %s", msg)
+	}
+	h.finishIntent(reconIntent)
+	h.finishIntent(subIntent)
+	h.finishIntent(audIntent)
+
+	if pmsg, pisErr := h.proveGoal(subFactID, "submission control and audit discrepancy reconciled cleanly"); pisErr {
+		t.Fatalf("prove_goal failed: %s", pmsg)
+	}
+	findings := h.findings()
+	if len(findings) != 1 || findings[0].RouteKey != "audit-receipt" {
+		t.Fatalf("expected exactly 1 finding on audit-receipt (no reconciler receipt-view finding), got %+v", findings)
+	}
+
+	rows, err := h.d.Query(`SELECT evidence_node_id FROM objective_evidence WHERE task_id=$1 AND goal_node_id=$2`, h.task.ID, h.goalID)
+	if err != nil {
+		t.Fatalf("query objective_evidence: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eid int64
+		if err := rows.Scan(&eid); err != nil {
+			t.Fatal(err)
+		}
+		if eid == reconFactID {
+			t.Fatalf("recon fact #%d must not be linked into objective_evidence", reconFactID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
