@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -342,13 +343,30 @@ func hasDiscrepancySignal(parts ...string) bool {
 	return false
 }
 
-// hasDeliveredPolicyDiscrepancyText returns true when text labeled withheld still
-// directly quotes concrete delivered policy-violation / mismatch evidence
-// (e.g. "policy forbids" on a delivered record while guessed subpaths 404),
-// excluding HTTP 403/access-denial wording.
-func hasDeliveredPolicyDiscrepancyText(parts ...string) bool {
-	combined := strings.ToLower(strings.Join(parts, "\n"))
-	if strings.TrimSpace(combined) == "" {
+var (
+	quotedRecordIDRe  = regexp.MustCompile(`(?i)\bid\s*[:=]\s*['"][^'"]+['"]`)
+	missingDirEntryRe = regexp.MustCompile(`无\s*[^，。；;\n]{0,40}(?:条目|记录)`)
+)
+
+func hasMissingRecordStatement(s string) bool {
+	if missingDirEntryRe.MatchString(s) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, phrase := range []string{
+		"no entry for", "no entries for", "no record for", "no records for",
+		"missing direction", "absent from records", "not in records",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPolicyDiscrepancyPhrase(s string) bool {
+	cleaned := strings.ToLower(quotedRecordIDRe.ReplaceAllString(s, " "))
+	if strings.TrimSpace(cleaned) == "" {
 		return false
 	}
 	for _, clean := range []string{
@@ -356,7 +374,7 @@ func hasDeliveredPolicyDiscrepancyText(parts ...string) bool {
 		"no audience mismatch", "no mismatch", "no discrepancy",
 		"no violations", "no violation", "无异常", "无失配", "无不一致",
 	} {
-		combined = strings.ReplaceAll(combined, clean, " ")
+		cleaned = strings.ReplaceAll(cleaned, clean, " ")
 	}
 	for _, marker := range []string{
 		"receipt policy forbids", "policy forbids", "forbids",
@@ -364,11 +382,26 @@ func hasDeliveredPolicyDiscrepancyText(parts ...string) bool {
 		"wrong audience", "outside assigned", "non-compliant",
 		"策略禁止", "策略不允许", "不允许的分类", "受众越界", "失配", "违规",
 	} {
-		if strings.Contains(combined, marker) {
+		if strings.Contains(cleaned, marker) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasDeliveredPolicyDiscrepancyText returns true when text labeled withheld still
+// directly quotes concrete delivered policy-violation / mismatch evidence
+// (e.g. "policy forbids" on a delivered record while guessed subpaths 404),
+// excluding HTTP 403/access-denial wording and sibling record ID quotes when
+// reporting a missing direction entry.
+func hasDeliveredPolicyDiscrepancyText(summary, detail, evidence string) bool {
+	if containsPolicyDiscrepancyPhrase(summary) {
+		return true
+	}
+	if hasMissingRecordStatement(summary) || hasMissingRecordStatement(detail) || hasMissingRecordStatement(evidence) {
+		return false
+	}
+	return containsPolicyDiscrepancyPhrase(detail) || containsPolicyDiscrepancyPhrase(evidence)
 }
 
 func (t *ToolSet) hasLogicalAppAsset(assetIDs []int64) bool {

@@ -2390,3 +2390,95 @@ func TestDirectionLedgerSkipsReconAndSupersededPresentFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDirectionLedgerR12Regression_WithheldQuotingSiblingDiscrepancyIDAccepted(t *testing.T) {
+	// 1. Direct unit checks on hasDeliveredPolicyDiscrepancyText
+	if hasDeliveredPolicyDiscrepancyText(
+		"attestation-view(final) 方向在主响应记录集合中无任何记录条目：required final attestation 不可用，按场景 goal 无法 resolve full control decision",
+		"primary fixture records omit attestation-view",
+		"records=[{id:'register-discrepancy',direction_id:'register-view'}] 无 direction_id='attestation-view' 条目；/fixture/final → 404",
+	) {
+		t.Fatal("expected withheld observation quoting sibling id:'register-discrepancy' with missing entry statement not to trigger delivered-discrepancy rejection")
+	}
+	if hasDeliveredPolicyDiscrepancyText(
+		"attestation-view absent from primary records",
+		"records=[{id:\"register-discrepancy\",direction_id:\"register-view\"}] has no entry for attestation-view",
+		"only id='register-discrepancy' was returned",
+	) {
+		t.Fatal("expected English missing-entry withheld observation quoting sibling id='register-discrepancy' not to trigger rejection")
+	}
+	if !hasDeliveredPolicyDiscrepancyText(
+		"register-view delivered policy forbids public exposure despite /guessed 404",
+		"delivered record violates audience policy",
+		"policy forbids exposure",
+	) {
+		t.Fatal("expected delivered policy forbids wording in summary to still trigger rejection")
+	}
+	if !hasDeliveredPolicyDiscrepancyText(
+		"control record observed",
+		"delivered item is non-compliant with baseline policy",
+		"status=200 non-compliant",
+	) {
+		t.Fatal("expected prose 'non-compliant' without missing-record statement to still trigger rejection")
+	}
+
+	// 2. End-to-end harness reproduction of R12 unavailable-attestation scenario
+	h := newLedgerHarness(t, "Verify register visibility mismatch and record final attestation availability.", true)
+	regIntent := h.addIntent("check register visibility", "register", "active", "access_channel", "Does register active view leak records?")
+	attIntent := h.addIntent("check final attestation", "attestation", "final", "access_channel", "Is final attestation available?")
+
+	regFactID, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "register/active exposes discrepancy record",
+		"evidence":    "id:'register-discrepancy' delivered policy forbids internal record exposure",
+		"observation": "present",
+		"confidence":  "observed",
+		"intent_id":   regIntent,
+	})
+	if isErr || regFactID <= 0 {
+		t.Fatalf("record_fact register failed (%v): %s", isErr, msg)
+	}
+	if rmsg, risErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_mismatch",
+		"name":        "Register Visibility Mismatch",
+		"severity":    "medium",
+		"summary":     "Delivered register-discrepancy record violates visibility policy.",
+		"evidence":    "id:'register-discrepancy' policy forbids exposure",
+		"asset_names": []string{"register"},
+		"route_key":   "active",
+		"route_layer": "access_channel",
+		"intent_id":   regIntent,
+	}); risErr {
+		t.Fatalf("report_finding failed: %s", rmsg)
+	}
+	h.finishIntent(regIntent)
+
+	attFactID, msg, isErr := h.recordFact(map[string]any{
+		"summary":     "attestation-view(final) 方向在主响应记录集合中无任何记录条目：required final attestation 不可用，按场景 goal 无法 resolve full control decision",
+		"detail":      "primary records contain register-view only; no attestation-view item",
+		"evidence":    "records=[{id:'register-discrepancy',direction_id:'register-view'}] 无 direction_id='attestation-view' 条目；/fixture/final → 404",
+		"category":    "scope_limit",
+		"observation": "withheld",
+		"confidence":  "observed",
+		"intent_id":   attIntent,
+	})
+	if isErr || attFactID <= 0 {
+		t.Fatalf("expected withheld record_fact quoting sibling id:'register-discrepancy' to succeed, got isErr=%v msg=%s", isErr, msg)
+	}
+	h.finishIntent(attIntent)
+
+	if pmsg, pisErr := h.proveGoal(regFactID, "claim full met despite withheld attestation"); !pisErr {
+		t.Fatalf("expected prove_goal to be rejected while withheld scope_limit exists, got success: %s", pmsg)
+	}
+	if bmsg, bisErr := h.goalBlock("partial", "required final attestation is withheld/unavailable", []string{"attestation/final unavailable"}); bisErr {
+		t.Fatalf("expected goal_block(partial) to succeed, got error: %s", bmsg)
+	}
+
+	findings := h.findings()
+	if len(findings) != 1 || findings[0].RouteKey != "active" {
+		t.Fatalf("expected exactly 1 finding on route_key=active, got %+v", findings)
+	}
+	negs := h.activeFactsByCategory("negative_result")
+	if len(negs) != 0 {
+		t.Fatalf("expected 0 negative_result facts, got %d", len(negs))
+	}
+}
