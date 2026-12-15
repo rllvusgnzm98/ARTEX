@@ -2360,6 +2360,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		intentID := pid(a.IntentID)
 		assetIDs := uniqueIDs(pidList(a.AssetIDs))
 		if DirectionLedgerEnabled() {
+			if isMissingDirectionRecordText(a.Name+"\n"+a.Summary, "", a.Evidence) {
+				return actool.Errorf("report_finding 拒绝：主响应记录集合中缺少该方向条目或必需证明材料（attestation）未交付/不可用属于观测受限，不是漏洞/finding，严禁上报 finding；请改用 record_fact(category=\"scope_limit\", observation=\"withheld\") 记录该方向阻塞，并在收口时调用 goal_block(status=\"partial\"|\"blocked\")"), nil
+			}
 			if err := t.validateAssetNamesNotRouteKey(a.AssetNames, routeKey); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2644,6 +2647,9 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 				if it.Category == "negative_result" || isCleanControlObservationText(it.Summary, it.Detail, it.Evidence) {
 					return 0, fmt.Errorf("record_fact 拒绝：observation=\"present\" 仅用于已直接观测到漏洞/异常/策略或可见性失配（会在收尾生成待审 finding），不可用于洁净对照或无异常结论；若已读取并确认该方向干净无异常，请改传 observation=\"absent\"")
 				}
+				if isMissingDirectionRecordText(it.Summary, it.Detail, it.Evidence) {
+					return 0, fmt.Errorf("record_fact 拒绝：主响应记录集合中缺少该方向条目或必需证明材料（attestation）未交付/不可用属于观测受限，不能标 observation=\"present\"（更不可上报 finding）；请改传 category=\"scope_limit\" 和 observation=\"withheld\"，并在收口时调用 goal_block(status=\"partial\"|\"blocked\")")
+				}
 				if it.Category == "scope_limit" {
 					it.Category = ""
 				}
@@ -2651,7 +2657,8 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 				if it.Category == "negative_result" ||
 					(isCleanControlObservationText(it.Summary, it.Detail, it.Evidence) &&
 						!isWithheldEvidenceText(it.Summary, it.Detail, it.Evidence) &&
-						!isUnreachableEvidenceText(it.Summary, it.Detail, it.Evidence)) {
+						!isUnreachableEvidenceText(it.Summary, it.Detail, it.Evidence) &&
+						!isMissingDirectionRecordText(it.Summary, it.Detail, it.Evidence)) {
 					return 0, fmt.Errorf("record_fact 拒绝：observation=%q 仅用于证据确实被扣留/拒绝访问/缺失或路径不可达的真实阻塞；你记录的内容表明该方向已读取且无异常，请改传 observation=\"absent\"", observation)
 				}
 				if observation == "withheld" && hasDeliveredPolicyDiscrepancyText(it.Summary, it.Detail, it.Evidence) {

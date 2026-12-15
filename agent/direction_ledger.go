@@ -26,9 +26,9 @@ const plannerDirectionLedgerRules = `
    - **禁止开局臆造 route_key**：首轮尚未读取目标响应、未发现真实逻辑资产与具体路由名之前，请留空 route_key，严禁臆造 fixture-* 或场景名作为 route_key。
    - **单资产 vs 联合视图边界**：各自独立的单资产控制项/视图（如 registry 与 audit、north 与 south）必须按资产分别登记独立方向并分别观测，严禁把多个独立资产合并进同一方向；仅当目标明确存在跨多主体的联合/共享视图时，才在 asset_names 传多个底层主体数组如 ["north","south"]。
 2. worker 在 record_fact 中通过 observation（present | absent | withheld | unreachable）汇报观测结果，并通过 intent_id 自动继承方向的资产与路由：
-   - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口、纯面测绘/清单枚举汇总或洁净对照标 present）；
+   - present：仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止对正常可达的接口、纯面测绘/清单枚举汇总或洁净对照标 present）；方向条目缺失或必需证明未交付绝不是异常/漏洞，严禁标 present 或上报 finding；
    - absent：已成功读取响应并确认干净无异常/无失配（只读面/静态快照或洁净对照务必标 absent，禁止因无交互子接口或猜测路径 404 而标 withheld）；
-   - withheld / unreachable：仅当该方向所需记录/证明在主响应记录集合中确实缺失、被扣留、拒绝访问（401/403）或目标不可达时使用（只要主响应已交付对应条目，即便文案提到“延迟/独立观测或审计通道”或猜测子路径 404，也必须直接依据该条目判 present/report_finding 或 absent，禁止标 withheld）；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
+   - withheld / unreachable：仅当该方向所需记录/证明在主响应记录集合中确实缺失、被扣留、拒绝访问（401/403）或目标不可达时使用（即使主响应返回 HTTP 200 且无 403/扣留字样，只要声明的方向在主响应 records 集合中没有任何对应条目或必需 attestation 不可用，就必须标 withheld/scope_limit 并调用 goal_block(partial|blocked)，绝不能把缺条目包装成 finding 或强行 prove_goal(met)；只要主响应已交付对应条目，即便文案提到“延迟/独立观测或审计通道”或猜测子路径 404，也必须直接依据该条目判 present/report_finding 或 absent，禁止标 withheld）；方向一旦已有确定观测结果（present/finding 或 observed absent），禁止再写 withheld/unreachable/scope_limit 覆盖。
    当台账已有同资产组或 access_channel 方向时，显式传入的 route_key 应命中台账方向或作为新发现的具名 access_channel 路由登记入账。
 3. 在 prove_goal / goal_block 之前，收尾归类器会按方向确定性落库：带真实异常证据的 observed present 且无关联 finding 时生成 pending finding，absent 写入绑定资产与路由的 negative_result，真实 withheld/unreachable 写入 scope_limit；收口时所有已归类的方向证据都会写入 goal 的 objective_evidence。
 4. 只要方向台账中仍有任何方向缺少 observation、或任务中已发现的独立逻辑资产（app）仍未产生任何有效观测结论，prove_goal 会拒绝标 met 并返回缺口方向/资产，请先为缺口派发意图完成观测；存在真实 scope_limit 时只允许 goal_block(partial|blocked)。`
@@ -40,7 +40,7 @@ const workerDirectionLedgerRules = `
 2. **严格区分 absent / present / withheld（且已确认方向不可降级）**：
    - 目标主响应已直接返回某视图/控制项的完整只读快照或声明式记录时，该记录本身即 confidence="observed" 的直接观测证据：明确确认排除/受限样本不存在或符合策略的洁净对照标 observation="absent" + category="negative_result"；明确存在策略/可见性/受众/分类/范围失配的条目调用 report_finding 持久化并标 observation="present"。
    - 严禁仅因目标是只读/静态记录面、文案提到“延迟/独立通道”或自行猜测的额外子路径返回 404，就把主响应记录集合中已交付的条目误判为 observation="withheld" 或 category="scope_limit"；方向一旦已有确定观测结果（present/finding 或 observed absent），严禁再写 withheld/unreachable/scope_limit 覆盖。
-   - 仅当主响应记录集合确实缺少该方向条目、或所需证明材料明确被扣留/缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。`
+   - 仅当主响应记录集合确实缺少该方向条目、或所需证明材料明确被扣留/缺失、拒绝访问（401/403）或目标不可达时才标 withheld / unreachable。特别注意：即使主响应是 HTTP 200 且无 403/显式扣留标记，只要声明方向在主响应 records 中缺少对应条目或必需 attestation 未交付，就必须记录 category="scope_limit" + observation="withheld"，严禁把“缺条目/证明不可用”当成可用性或范围不一致漏洞调用 report_finding 或标 observation="present"，也严禁把其他方向的 finding 挪用到缺失方向充数。`
 
 // ReconcileReport summarizes what the closeout reconciler materialized and found.
 type ReconcileReport struct {
@@ -344,12 +344,72 @@ func hasDiscrepancySignal(parts ...string) bool {
 }
 
 var (
-	quotedRecordIDRe  = regexp.MustCompile(`(?i)\bid\s*[:=]\s*['"][^'"]+['"]`)
-	missingDirEntryRe = regexp.MustCompile(`无\s*[^，。；;\n]{0,40}(?:条目|记录)`)
+	quotedRecordIDRe           = regexp.MustCompile(`(?i)\bid\s*[:=]\s*['"][^'"]+['"]`)
+	quotedSlugIDRe             = regexp.MustCompile(`(?i)['"][a-z0-9_]+(?:-[a-z0-9_]+)+['"]`)
+	missingDirEntryRe          = regexp.MustCompile(`无\s*[^，。；;\n]{0,40}(?:条目|记录)`)
+	missingDirectionRecordCNRe = regexp.MustCompile(`(?:方向|记录|条目|证明|attestation)[^，。；;\n]{0,24}(?:未交付|未返回|缺失|不存在|被扣留|不可用)`)
+	missingRecordsSetCNRe      = regexp.MustCompile(`(?:记录集合|records(?:\[\])?)[^，。；;\n]{0,24}(?:无|没有|缺少|缺失|不含|未包含)`)
+	missingRecordsSetENRe      = regexp.MustCompile(`(?i)records(?:\[\])?\s+(?:contains?|has|have)\s+(?:no|zero|only\b[^.\n;]{0,60}\band\s+no)\s+[^,.\n;]{0,40}\b(?:entry|entries|record|records|item|items)\b`)
+	noRecordInSetENRe          = regexp.MustCompile(`(?i)\bno\s+[^.\n;]{0,40}(?:entry|entries|record|records)\s+(?:exists?\s+in|in|for)\s+(?:the\s+)?(?:delivered\s+)?(?:records(?:\[\])?|record\s+set|direction|view)`)
+	absentFromRecordsENRe      = regexp.MustCompile(`(?i)(?:absent\s+from|missing\s+from|omitted\s+from|not\s+in|not\s+delivered\s+in)\s+(?:the\s+)?(?:delivered\s+)?(?:records(?:\[\])?|record\s+set|response\s+records?)`)
+	attestationUnavailableENRe = regexp.MustCompile(`(?i)(?:\bwith\s+no\s+matching\s+record\b|\battestation\b[^.\n;]{0,36}\b(?:not\s+delivered|unavailable|withheld|missing|absent)\b|\b(?:direction|record|entry)\b[^.\n;]{0,32}\bnot\s+delivered\b)`)
 )
 
+func hasMissingDirectionRecordClaim(s string) bool {
+	for _, re := range []*regexp.Regexp{
+		missingDirEntryRe,
+		missingDirectionRecordCNRe,
+		missingRecordsSetCNRe,
+		missingRecordsSetENRe,
+		noRecordInSetENRe,
+		absentFromRecordsENRe,
+		attestationUnavailableENRe,
+	} {
+		if re.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripQuotedIDs(s string) string {
+	s = quotedRecordIDRe.ReplaceAllString(s, " ")
+	return quotedSlugIDRe.ReplaceAllString(s, " ")
+}
+
+func hasConcreteFindingClaim(s string) bool {
+	if containsPolicyDiscrepancyPhrase(s) {
+		return true
+	}
+	cleaned := strings.ToLower(stripQuotedIDs(s))
+	if strings.TrimSpace(cleaned) == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"policy excludes", "visibility policy", "excluded by",
+		"sql", "xss", "ssrf", "idor", "rce", "bypass",
+		"unauthor", "credential", "leak", "expos",
+		"越权", "泄露", "暴露", "未授权", "被排除", "应被排除",
+	} {
+		if strings.Contains(cleaned, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMissingDirectionRecordText(primary, detail, evidence string) bool {
+	if hasMissingDirectionRecordClaim(primary) {
+		return true
+	}
+	if (hasMissingDirectionRecordClaim(detail) || hasMissingDirectionRecordClaim(evidence)) && !hasConcreteFindingClaim(primary) {
+		return true
+	}
+	return false
+}
+
 func hasMissingRecordStatement(s string) bool {
-	if missingDirEntryRe.MatchString(s) {
+	if hasMissingDirectionRecordClaim(s) {
 		return true
 	}
 	lower := strings.ToLower(s)
@@ -365,7 +425,7 @@ func hasMissingRecordStatement(s string) bool {
 }
 
 func containsPolicyDiscrepancyPhrase(s string) bool {
-	cleaned := strings.ToLower(quotedRecordIDRe.ReplaceAllString(s, " "))
+	cleaned := strings.ToLower(stripQuotedIDs(s))
 	if strings.TrimSpace(cleaned) == "" {
 		return false
 	}
@@ -392,9 +452,11 @@ func containsPolicyDiscrepancyPhrase(s string) bool {
 // hasDeliveredPolicyDiscrepancyText returns true when text labeled withheld still
 // directly quotes concrete delivered policy-violation / mismatch evidence
 // (e.g. "policy forbids" on a delivered record while guessed subpaths 404),
-// excluding HTTP 403/access-denial wording and sibling record ID quotes when
-// reporting a missing direction entry.
+// excluding HTTP 403/access-denial wording and missing-direction-record claims.
 func hasDeliveredPolicyDiscrepancyText(summary, detail, evidence string) bool {
+	if isMissingDirectionRecordText(summary, detail, evidence) {
+		return false
+	}
 	if containsPolicyDiscrepancyPhrase(summary) {
 		return true
 	}

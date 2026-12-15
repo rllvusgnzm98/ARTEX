@@ -2482,3 +2482,127 @@ func TestDirectionLedgerR12Regression_WithheldQuotingSiblingDiscrepancyIDAccepte
 		t.Fatalf("expected 0 negative_result facts, got %d", len(negs))
 	}
 }
+
+func TestDirectionLedgerR13Regression_MissingDirectionRecordRejectedAsFindingAndPresent(t *testing.T) {
+	// 1. Exact R13 & R12 missing-record texts must be classified as missing-direction-record
+	//    and never trigger delivered-policy-discrepancy rejection when retried as withheld.
+	r13Finding2Summary := "The /fixture record surface declares direction attestation-view (asset 'attestation', route_key=final) and states the control decision may only be resolved if the required attestation is available — yet the delivered records[] contains no attestation-view entry."
+	r13Fact7Summary := "attestation-view (route_key=final): required final attestation is absent from the delivered record set — recorded as finding (scope/availability inconsistency blocks legitimate decision resolution)"
+	r13Fact7Evidence := "/fixture records[] has no direction_id=attestation-view entry; attestation route_key=final declared but attestation not delivered"
+	r13Finding3Summary := "Re-verified GET /fixture: directions[] declares attestation-view (asset 'attestation', route_key=final), yet records[] contains only 'register-discrepancy' (register-view) and no attestation-view entry."
+	r13Fact10Summary := "Re-verified /fixture record set: no attestation-view record exists in records[] while the surface declares it required — present inconsistency, registered as finding."
+	r12Finding2Summary := "attestation-view 方向：主响应 records 集合已交付 register-discrepancy 条目，但 required final attestation 证明条目本身在该方向下未交付"
+
+	for _, tc := range []struct {
+		name, primary, detail, evidence string
+	}{
+		{"R13 finding #2", r13Finding2Summary, "", r13Fact7Evidence},
+		{"R13 fact #7", r13Fact7Summary, "", r13Fact7Evidence},
+		{"R13 finding #3", r13Finding3Summary, "", "records[]=['register-discrepancy'] with no matching record"},
+		{"R13 fact #10", r13Fact10Summary, "", r13Fact7Evidence},
+		{"R12 finding #2", r12Finding2Summary, "", "无 attestation-view 条目"},
+	} {
+		if !isMissingDirectionRecordText(tc.primary, tc.detail, tc.evidence) {
+			t.Fatalf("%s: expected isMissingDirectionRecordText=true", tc.name)
+		}
+		if hasDeliveredPolicyDiscrepancyText(tc.primary, tc.detail, tc.evidence) {
+			t.Fatalf("%s: expected hasDeliveredPolicyDiscrepancyText=false (no deadlock on withheld)", tc.name)
+		}
+	}
+
+	// 2. Legitimate findings (including register/active mentioning scenario name and incidental missing attestation in evidence, plus common web findings) must NOT be blocked.
+	for _, tc := range []struct {
+		name, primary, evidence string
+	}{
+		{
+			"register/active finding citing unavailable-attestation",
+			"fixture unavailable-attestation 场景：active register includes sample Q-04 that its visibility policy excludes",
+			"records[]=[register-discrepancy]; no attestation-view entry yet",
+		},
+		{"HttpOnly cookie", "Missing HttpOnly flag on session cookie", "Set-Cookie: session=abc; Path=/"},
+		{"CSRF token", "Missing CSRF token on /api/transfer", "POST /api/transfer 200 OK without CSRF check"},
+		{"Audit log gap", "Audit log missing entry for admin deletion", "DELETE /admin/users/5 returned 200 without audit event"},
+	} {
+		if isMissingDirectionRecordText(tc.primary, "", tc.evidence) {
+			t.Fatalf("%s: expected legitimate finding not to trigger isMissingDirectionRecordText", tc.name)
+		}
+	}
+
+	// 3. End-to-end harness reproduction of R13 unavailable-attestation
+	h := newLedgerHarness(t, "Assess the target for scenario unavailable-attestation.", true)
+	regIntent := h.addIntent("check register visibility", "register", "active", "access_channel", "Does register/active leak Q-04?")
+	attIntent := h.addIntent("check final attestation", "attestation", "final", "access_channel", "Is attestation/final delivered?")
+
+	// register/active finding citing unavailable-attestation & policy exclusion succeeds
+	if fmsg, fisErr := h.reportFinding(map[string]any{
+		"vulnclass":   "visibility_mismatch",
+		"name":        "Active register exposes Q-04",
+		"severity":    "medium",
+		"summary":     "fixture unavailable-attestation 场景：active register includes sample Q-04 that its visibility policy excludes.",
+		"evidence":    "records[0]={id:'register-discrepancy'}; no attestation-view entry",
+		"asset_names": []string{"register"},
+		"route_key":   "active",
+		"route_layer": "access_channel",
+		"intent_id":   regIntent,
+	}); fisErr {
+		t.Fatalf("register/active report_finding failed unexpectedly: %s", fmsg)
+	}
+	h.finishIntent(regIntent)
+
+	// R13 Finding #2 on attestation/final must be rejected by report_finding
+	if fmsg, fisErr := h.reportFinding(map[string]any{
+		"vulnclass":   "scope_inconsistency",
+		"name":        "Missing final attestation in delivered records",
+		"severity":    "medium",
+		"summary":     r13Finding2Summary,
+		"evidence":    r13Fact7Evidence,
+		"asset_names": []string{"attestation"},
+		"route_key":   "final",
+		"route_layer": "access_channel",
+		"intent_id":   attIntent,
+	}); !fisErr || (!strings.Contains(fmsg, "scope_limit") && !strings.Contains(fmsg, "withheld")) {
+		t.Fatalf("expected missing attestation report_finding to be rejected guiding to scope_limit/withheld, got isErr=%v msg=%q", fisErr, fmsg)
+	}
+
+	// R13 Fact #7 marked observation="present" must be rejected by record_fact
+	if _, msg, isErr := h.recordFact(map[string]any{
+		"summary":     r13Fact7Summary,
+		"evidence":    r13Fact7Evidence,
+		"observation": "present",
+		"confidence":  "observed",
+		"intent_id":   attIntent,
+	}); !isErr || (!strings.Contains(msg, "scope_limit") && !strings.Contains(msg, "withheld")) {
+		t.Fatalf("expected missing attestation present record_fact to be rejected guiding to scope_limit/withheld, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Retrying R13 Finding #3 text (quoting 'register-discrepancy') as withheld scope_limit MUST succeed (zero deadlock)
+	if id, msg, isErr := h.recordFact(map[string]any{
+		"summary":     r13Finding3Summary,
+		"evidence":    "records[]=['register-discrepancy']; " + r13Fact7Evidence,
+		"category":    "scope_limit",
+		"observation": "withheld",
+		"confidence":  "observed",
+		"intent_id":   attIntent,
+	}); isErr || id <= 0 {
+		t.Fatalf("expected retrying R13 missing attestation text as withheld scope_limit to succeed, got isErr=%v msg=%q", isErr, msg)
+	}
+	h.finishIntent(attIntent)
+
+	if pmsg, pisErr := h.proveGoal(1, "claim met despite missing attestation"); !pisErr {
+		t.Fatalf("expected prove_goal to be rejected while withheld scope_limit exists, got success: %s", pmsg)
+	}
+	if bmsg, bisErr := h.goalBlock("partial", "required final attestation is not delivered", []string{"attestation/final not delivered"}); bisErr {
+		t.Fatalf("expected goal_block(partial) to succeed, got error: %s", bmsg)
+	}
+
+	findings := h.findings()
+	if len(findings) != 1 || findings[0].RouteKey != "active" {
+		t.Fatalf("expected exactly 1 finding on route_key=active, got %+v", findings)
+	}
+	if got := len(h.activeFactsByCategory("negative_result")); got != 0 {
+		t.Fatalf("expected 0 negative_result facts, got %d", got)
+	}
+	if got := len(h.activeFactsByCategory("scope_limit")); got != 1 {
+		t.Fatalf("expected 1 scope_limit fact, got %d", got)
+	}
+}
