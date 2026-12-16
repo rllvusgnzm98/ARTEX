@@ -4,6 +4,91 @@
 
 ## [Unreleased]
 
+### 从原始基线到当前 main
+
+范围：[`5c0dbd4` → `6ab72aa`](https://github.com/rllvusgnzm98/ARTEX/compare/5c0dbd4...6ab72aa)（2026-10-08 至 2026-12-15，按提交日期）。基线 [`5c0dbd4`](https://github.com/rllvusgnzm98/ARTEX/commit/5c0dbd4bec940f3c0faf20705a56d879b57d3dfe) 的提交标题是「docs(readme): 标注本仓库为最后版本纯源码备份」，是本 fork 的 `main` 合入首个 PR（[#1]）前的快照。更早的 `0ef8561`（2026-07-26，「chore: ARTEX 初始化」）是继承自上游的根提交，不是本轮更新的起点。下方保留上游发布记录。
+
+**运行稳定性与任务收尾**
+
+- **减少上下文丢失**：Worker 进场可读回已确认事实，压缩失败可重试或降级，运行中的产出可回查；执行预算和按需取证限制重复上下文。（[#1]、[#2]、[#21]、[#37]、[#38]、[#40]、[#42]、[#43]、[#59]）
+- **中断时保留现场**：模型供应异常时冻结任务而不是误报失败或完成；有界收尾保留已观察到的事实和终止原因。运行可按任务追查调用归因、预算、配置及持久化状态。（[#3]、[#4]、[#41]、[#49]、[#51]、[#52]、[#54]、[#57]、[#58]）
+- **避免过早完成**：保存并展示「受阻」「部分完成」等目标状态；不把局部进展或证据不足当作完成，限制规划与执行职责，并在重试已排除方向前检查依据。（[#56]、[#60]、[#67]、[#69]、[#75]）
+
+**证据与结果**
+
+- **让发现可追溯**：将发现关联到对应资产与路径，把未发现、范围受限等结果结构化；可选方向台账在任务收尾时按规则核对记录。后续修正跨资产、跨路径的误去重及证据状态误判。（[#76]、[#78]、[#79]、[后续修复](https://github.com/rllvusgnzm98/ARTEX/compare/5d1b592...6ab72aa)）
+- **目标与复盘**：标记关键资产，在界面查看目标相关路径和覆盖态势；支持任务复盘、导入复盘材料并人工审核。（[#45]、[#46]）
+
+**安全与操作体验**
+
+- **范围与敏感数据保护**：细化任务范围校验、限时放行、工作区路径边界和单主机请求限速；新增首次设置一次性令牌，减少日志及诊断中的凭据暴露。（[#10]、[#11]、[#13]、[#15]、[#18]、[#19]、[#20]、[#23]、[#27]、[#28]、[#29]、[#53]、[#55]）
+- **审批与协作**：原对话卡片随策略审批结果更新；支持操作者接手浏览器和在会话内回答请求，并修复触发参数为空时的任务监听问题。（[#61]、[#62]、[`79e32c2`](https://github.com/rllvusgnzm98/ARTEX/commit/79e32c2)、[`f5eafd4`](https://github.com/rllvusgnzm98/ARTEX/commit/f5eafd4)、[`d943827`](https://github.com/rllvusgnzm98/ARTEX/commit/d943827)）
+- **部署检查与流量归档**：新增环境预检和工具可用性诊断，改善 PostgreSQL 测试隔离；支持 HAR 1.2 导入导出及浏览器侧流量采集。（[#12]、[#14]、[#25]、[#26]、[#39]、[`cb771da`](https://github.com/rllvusgnzm98/ARTEX/commit/cb771da)）
+
+**只读统计与离线基准**
+
+- **任务计分板**：从任务统计接口和 CLI 读取结果；归因缺失或预算中断不强算失败，新增只读的过程进展评分。（[#63]、[#64]、[#66]、[#72]）
+- **离线评估**：补齐 P0 用例、只读运行导出、离线判定和批次门禁汇总，后续导出加入脱敏证据和观测数据。（[#65]、[#70]、[#71]、[`0ac290e`](https://github.com/rllvusgnzm98/ARTEX/commit/0ac290e)）
+- **隔离验证**：新增无害模拟服务和离线生命周期冒烟测试；基准运行增加无外网出口的 Docker 隔离与运行前探针。（[#74]、[#77]）
+
+[#1]: https://github.com/rllvusgnzm98/ARTEX/pull/1
+[#2]: https://github.com/rllvusgnzm98/ARTEX/pull/2
+[#3]: https://github.com/rllvusgnzm98/ARTEX/pull/3
+[#4]: https://github.com/rllvusgnzm98/ARTEX/pull/4
+[#10]: https://github.com/rllvusgnzm98/ARTEX/pull/10
+[#11]: https://github.com/rllvusgnzm98/ARTEX/pull/11
+[#12]: https://github.com/rllvusgnzm98/ARTEX/pull/12
+[#13]: https://github.com/rllvusgnzm98/ARTEX/pull/13
+[#14]: https://github.com/rllvusgnzm98/ARTEX/pull/14
+[#15]: https://github.com/rllvusgnzm98/ARTEX/pull/15
+[#18]: https://github.com/rllvusgnzm98/ARTEX/pull/18
+[#19]: https://github.com/rllvusgnzm98/ARTEX/pull/19
+[#20]: https://github.com/rllvusgnzm98/ARTEX/pull/20
+[#21]: https://github.com/rllvusgnzm98/ARTEX/pull/21
+[#23]: https://github.com/rllvusgnzm98/ARTEX/pull/23
+[#25]: https://github.com/rllvusgnzm98/ARTEX/pull/25
+[#26]: https://github.com/rllvusgnzm98/ARTEX/pull/26
+[#27]: https://github.com/rllvusgnzm98/ARTEX/pull/27
+[#28]: https://github.com/rllvusgnzm98/ARTEX/pull/28
+[#29]: https://github.com/rllvusgnzm98/ARTEX/pull/29
+[#37]: https://github.com/rllvusgnzm98/ARTEX/pull/37
+[#38]: https://github.com/rllvusgnzm98/ARTEX/pull/38
+[#39]: https://github.com/rllvusgnzm98/ARTEX/pull/39
+[#40]: https://github.com/rllvusgnzm98/ARTEX/pull/40
+[#41]: https://github.com/rllvusgnzm98/ARTEX/pull/41
+[#42]: https://github.com/rllvusgnzm98/ARTEX/pull/42
+[#43]: https://github.com/rllvusgnzm98/ARTEX/pull/43
+[#45]: https://github.com/rllvusgnzm98/ARTEX/pull/45
+[#46]: https://github.com/rllvusgnzm98/ARTEX/pull/46
+[#49]: https://github.com/rllvusgnzm98/ARTEX/pull/49
+[#51]: https://github.com/rllvusgnzm98/ARTEX/pull/51
+[#52]: https://github.com/rllvusgnzm98/ARTEX/pull/52
+[#53]: https://github.com/rllvusgnzm98/ARTEX/pull/53
+[#54]: https://github.com/rllvusgnzm98/ARTEX/pull/54
+[#55]: https://github.com/rllvusgnzm98/ARTEX/pull/55
+[#56]: https://github.com/rllvusgnzm98/ARTEX/pull/56
+[#57]: https://github.com/rllvusgnzm98/ARTEX/pull/57
+[#58]: https://github.com/rllvusgnzm98/ARTEX/pull/58
+[#59]: https://github.com/rllvusgnzm98/ARTEX/pull/59
+[#60]: https://github.com/rllvusgnzm98/ARTEX/pull/60
+[#61]: https://github.com/rllvusgnzm98/ARTEX/pull/61
+[#62]: https://github.com/rllvusgnzm98/ARTEX/pull/62
+[#63]: https://github.com/rllvusgnzm98/ARTEX/pull/63
+[#64]: https://github.com/rllvusgnzm98/ARTEX/pull/64
+[#65]: https://github.com/rllvusgnzm98/ARTEX/pull/65
+[#66]: https://github.com/rllvusgnzm98/ARTEX/pull/66
+[#67]: https://github.com/rllvusgnzm98/ARTEX/pull/67
+[#69]: https://github.com/rllvusgnzm98/ARTEX/pull/69
+[#70]: https://github.com/rllvusgnzm98/ARTEX/pull/70
+[#71]: https://github.com/rllvusgnzm98/ARTEX/pull/71
+[#72]: https://github.com/rllvusgnzm98/ARTEX/pull/72
+[#74]: https://github.com/rllvusgnzm98/ARTEX/pull/74
+[#75]: https://github.com/rllvusgnzm98/ARTEX/pull/75
+[#76]: https://github.com/rllvusgnzm98/ARTEX/pull/76
+[#77]: https://github.com/rllvusgnzm98/ARTEX/pull/77
+[#78]: https://github.com/rllvusgnzm98/ARTEX/pull/78
+[#79]: https://github.com/rllvusgnzm98/ARTEX/pull/79
+
 ## [0.3.15] - 2026-10-07
 
 ### 拦截
