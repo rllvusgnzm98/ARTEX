@@ -14,14 +14,14 @@ ARTEX is a self-hosted, AI-driven penetration-testing platform: a single Go bina
 | Guardrails | `guard/` (RoE scope, egress, honeypot, tarpit), `intercept/` (allow/deny/ask rules, credential redaction), `honeydetect/` | The controls that keep agents in scope and away from the platform's own infra. |
 | Offensive Infra | `session/` (HTTP shell footholds, encryption), `tunnel/` (SOCKS/port-forward processes), `traffic/` (go-mitmproxy recorder), `server/taskproxy.go`, `stage/` + `GET /s/{token}/{name}` | Talks to and is reachable by target machines. |
 | Data Stores | `db/`, credential store (AES-GCM, key = `data/jwt.key`), workspace (`server/workspace.go`), `evidence/`, `report/` | Findings, assets, credentials, traffic, task archives. |
-| Updater & Packaging | `selfupdate/`, `server/update.go`, `install.sh`, `update.sh`, `build.sh`, `Dockerfile`, `packaging/` | Downloads/replaces the binary; supply chain for tool manifests (`tools-manifest.sh`). |
+| Deployment & Packaging | `install.sh`, `update.sh`, `build.sh`, `Dockerfile`, `packaging/` | Deployment scripts and tool manifest supply chain (`tools-manifest.sh`). |
 
 ## Trust boundaries & entry points
 1. **Network → API (8787)**: unauthenticated: `/api/auth/status|init|login|refresh|rotate-key|change-password` (prefix-exempt in `requireAuth`), `/api/health`, `GET /s/{token}/{name}` (stage download, random token), the UI shell. Everything else under `/api/` requires a valid JWT. First-run `/api/auth/init` is open until the admin password is set.
 2. **Browser → API**: CORS `Access-Control-Allow-Origin: *`; token accepted via cookie and query string (CSRF / token leakage surface).
 3. **Targets → Platform**: data returned by targets (HTTP responses, banners, shell output, files) flows into LLM context, the traffic index, findings, and the UI (prompt injection, stored XSS, parser bugs). Footholds/tunnels/stage downloads accept connections from target hosts.
 4. **LLM agent → Host**: agents run commands and tools on the ARTEX host; `guard/` + `intercept/` are the only barriers between a (possibly prompt-injected) agent and the host, the platform's own infrastructure, and out-of-scope systems.
-5. **Third parties**: LLM providers, ScopeSentry sync (`server/sync_scopesentry.go`), MCP servers (`mcphttp/`), update server (`selfupdate/`), notification webhooks (`notify/`).
+5. **Third parties**: LLM providers, ScopeSentry sync (`server/sync_scopesentry.go`), MCP servers (`mcphttp/`), notification webhooks (`notify/`).
 
 ## Assets
 - **[user] Most critical: the ARTEX host itself** — no RCE or escape from agents/attackers onto the host.
@@ -35,7 +35,7 @@ ARTEX is a self-hosted, AI-driven penetration-testing platform: a single Go bina
 - **[user] Unauthenticated network attacker** reaching 8787: exposure is unknown, so treat it as internet-exposed.
 - **[user] Hostile target (in scope)**: a system under test that returns malicious content to inject prompts, break out of RoE scope/egress controls, exploit parsers, or attack the operator's browser via stored data.
 - **Malicious web page** in the operator's browser (CSRF / cross-origin reads given CORS `*`).
-- **Compromised upstream** (update server, tool downloads, skills, MCP servers).
+- **Compromised upstream** (release artifacts, tool downloads, skills, MCP servers).
 - **[user] Not an attacker:** the authenticated admin operator is fully trusted (single admin password; no multi-user/role model).
 
 ## Existing controls
@@ -49,7 +49,7 @@ ARTEX is a self-hosted, AI-driven penetration-testing platform: a single Go bina
 - Tool manifests pinned with hashes; `artex doctor -strict-tools`.
 
 ## Out of scope / accepted risk
-- **[user]** Features that execute commands by design when the authenticated admin invokes them (custom tools, workspace writes, self-update, tunnels, agent shell tools) are accepted risk. Abuse of them by anyone other than the admin (an unauthenticated attacker, a hostile target via prompt injection) is still in scope.
+- **[user]** Features that execute commands by design when the authenticated admin invokes them (custom tools, workspace writes, tunnels, agent shell tools) are accepted risk. Abuse of them by anyone other than the admin (an unauthenticated attacker, a hostile target via prompt injection) is still in scope.
 
 ## Infrastructure
 - **[user]** No separate infrastructure repository; deployed with the repo's `Dockerfile` / `docker-compose.yml` (8787 published on all interfaces).
