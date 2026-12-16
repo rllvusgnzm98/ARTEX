@@ -9,8 +9,6 @@
 # 与 start.sh 的关系：
 #   systemd 模式下不要再套 start.sh —— 守护职责（崩溃重拉、开机自启）
 #   已移交给 systemd，ExecStart 直接跑 artex 本体。
-#   页面「一键更新」换装后 artex 以退出码 75 退出；Restart=on-failure
-#   会把它重新拉起，新版二进制由 artex 自己在启动时完成校验/换装（selfupdate 包）。
 #   退出码 0（用户正常停止 / systemctl stop）视为正常退出，不再拉起。
 #   start.sh 保留给无 systemd 的环境（macOS、Windows、Docker ENTRYPOINT）。
 #
@@ -36,7 +34,7 @@ WorkingDirectory=/opt/artex
 # ARTEX_PG_DSN 等不便写进单元文件的环境变量。
 EnvironmentFile=-/etc/artex.env
 ExecStart=/opt/artex/artex -addr :8787 -proxy 127.0.0.1:8788
-# 崩溃/自更新重拉：固定 5s 间隔
+# 崩溃重拉：固定 5s 间隔
 Restart=on-failure
 RestartSec=5s
 # 内存上限按需开启（默认不设）。探索任务吃内存时建议：

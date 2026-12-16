@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 移除
+
+- 上游仓库已删除，移除应用内的版本检查与自动更新。顶栏仍显示当前运行版本，手动部署更新流程不变。
+
 ### 从原始基线到当前 main
 
 范围：[`5c0dbd4` → `6ab72aa`](https://github.com/rllvusgnzm98/ARTEX/compare/5c0dbd4...6ab72aa)（2026-10-08 至 2026-12-15，按提交日期）。基线 [`5c0dbd4`](https://github.com/rllvusgnzm98/ARTEX/commit/5c0dbd4bec940f3c0faf20705a56d879b57d3dfe) 的提交标题是「docs(readme): 标注本仓库为最后版本纯源码备份」，是本 fork 的 `main` 合入首个 PR（[#1]）前的快照。更早的 `0ef8561`（2026-07-26，「chore: ARTEX 初始化」）是继承自上游的根提交，不是本轮更新的起点。下方保留上游发布记录。
