@@ -257,6 +257,15 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	return f, length, err
 }
 
+// ResolveTrafficRoute resolves the recorded HTTP method and raw URL for an
+// exchange ID in MITM traffic storage without modifying any traffic state.
+func (s *Store) ResolveTrafficRoute(ctx context.Context, trafficID string) (method, rawURL string, ok bool) {
+	if s == nil || s.Traffic == nil {
+		return "", "", false
+	}
+	return s.Traffic.ExchangeRoute(ctx, trafficID)
+}
+
 // CopySnapshots is used by both report downloads and portable task archives.
 // The destination owns real copies, never links into either disposable store.
 func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, dest string) error {

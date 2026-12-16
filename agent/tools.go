@@ -154,7 +154,17 @@ type ToolSet struct {
 	// runDir is the per-intent worker directory used by handoff_update. Empty for
 	// planner/main tools, where the handoff tool must be unavailable rather than
 	// silently writing into a task-level directory.
-	runDir string
+	runDir     string
+	reqTracker *RequestRouteTracker
+}
+
+func (t *ToolSet) requestTracker() *RequestRouteTracker {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if t.reqTracker == nil {
+		t.reqTracker = newRequestRouteTracker()
+	}
+	return t.reqTracker
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -1369,10 +1379,45 @@ type intentItem struct {
 	Priority      int               `json:"priority"`
 	ChainTags     []string          `json:"chain_tags"`
 	ExecutionMode string            `json:"execution_mode"`
-	RouteKey      string            `json:"route_key"`
-	RouteLayer    string            `json:"route_layer"`
+	DirectionID   json.RawMessage   `json:"direction_id"`
 	Question      string            `json:"question"`
 	NestedIntents json.RawMessage   `json:"intents"`
+}
+
+func hasNonEmptyNames(names []string) bool {
+	for _, raw := range names {
+		if strings.TrimSpace(raw) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) existingLogicalAssetIDs(names []string) []int64 {
+	if len(names) == 0 || t.as == nil {
+		return nil
+	}
+	apps := t.taskLogicalAppAssets()
+	if len(apps) == 0 {
+		return nil
+	}
+	byName := make(map[string]int64, len(apps))
+	for _, a := range apps {
+		if a == nil || a.ID <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(a.AppName)
+		if key != "" {
+			byName[key] = a.ID
+		}
+	}
+	var ids []int64
+	for _, raw := range names {
+		if id := byName[strings.TrimSpace(raw)]; id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return uniqueIDs(ids)
 }
 
 func (t *ToolSet) resolveLogicalAssetNamesCtx(ctx context.Context, names []string) ([]int64, error) {
@@ -1491,20 +1536,28 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
-		return 0, err
-	}
-	anchors := uniqueIDs(pidList(it.AssetIDs))
-	if DirectionLedgerEnabled() {
-		if err := t.validateAssetNamesNotRouteKey(it.AssetNames, it.RouteKey); err != nil {
-			return 0, err
-		}
+	anchors := uniqueIDs(append(pidList(it.AssetIDs), t.existingLogicalAssetIDs(it.AssetNames)...))
+	resDir, dirErr := t.resolveIntentDirectionCtx(ctx, pid(it.DirectionID), anchors, it.AssetNames, it.Summary, it.Question, execMode)
+	if dirErr != nil {
+		return 0, dirErr
 	}
 	if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, it.AssetNames); err != nil {
 		return 0, err
 	} else if len(resolved) > 0 {
+		prevLen := len(anchors)
 		anchors = uniqueIDs(append(anchors, resolved...))
+		if len(anchors) > prevLen && resDir.Dir != nil && DirectionLedgerEnabled() && resDir.Dir.RouteLayer != db.RouteLayerHost {
+			q := strings.TrimSpace(it.Question)
+			if q == "" {
+				q = strings.TrimSpace(it.Summary)
+			}
+			if updated, uerr := t.ensureRealDirectionRegisteredCtx(ctx, resDir.Dir.ID, t.resolveLogicalAssetLabel(it.AssetNames, anchors), anchors, resDir.RouteKey, resDir.RouteLayer, q, db.DirectionOriginIntent); uerr == nil && updated != nil {
+				resDir.Dir = updated
+			}
+		}
 	}
+	routeKey := resDir.RouteKey
+	routeLayer := resDir.RouteLayer
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
@@ -1544,13 +1597,13 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 			}
 		}
 	}
-	if t.as != nil && targetFacingIntentMode(execMode) && strings.TrimSpace(it.RouteKey) != "" {
+	if t.as != nil && targetFacingIntentMode(execMode) && strings.TrimSpace(routeKey) != "" {
 		var layers []string
-		if strings.TrimSpace(it.RouteLayer) != "" {
-			layers = append(layers, it.RouteLayer)
+		if strings.TrimSpace(routeLayer) != "" {
+			layers = append(layers, routeLayer)
 		}
-		if !t.as.RouteAllowsTarget(t.taskID, it.RouteKey, layers...) {
-			return 0, fmt.Errorf("意图「%s」使用的 route %s(%s) 当前不可用于 target-facing 执行（dead/recovery）：请改派 recovery/offline/cleanup intent", it.Summary, it.RouteKey, strings.TrimSpace(it.RouteLayer))
+		if !t.as.RouteAllowsTarget(t.taskID, routeKey, layers...) {
+			return 0, fmt.Errorf("意图「%s」使用的 route %s(%s) 当前不可用于 target-facing 执行（dead/recovery）：请改派 recovery/offline/cleanup intent", it.Summary, routeKey, strings.TrimSpace(routeLayer))
 		}
 	}
 	if t.as != nil && len(anchors) > 0 && targetFacingIntentMode(execMode) {
@@ -1589,7 +1642,7 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 	// 已有「带证据、confidence!=inferred」的 negative_result，且同方向已存在 >=2 条意图
 	// （原始方向 + 一次复核）时，拒绝再派，逼 planner 换方向而非反复撞同一否定结论。
 	if targetFacingIntentMode(execMode) && t.ts != nil {
-		prior, hasNeg, err := t.ts.DirectionNegativeRecheck(anchors, tags, it.RouteKey, it.RouteLayer)
+		prior, hasNeg, err := t.ts.DirectionNegativeRecheck(anchors, tags, routeKey, routeLayer)
 		if err != nil {
 			return 0, fmt.Errorf("否定方向复核校验失败，target-facing 意图已 fail closed：%w", err)
 		}
@@ -1607,27 +1660,19 @@ func (t *ToolSet) addOneIntentCtx(ctx context.Context, it intentItem) (int64, er
 	if required := chainskel.RequiredSkillsForIntent(mustJSON(payload)); len(required) > 0 {
 		payload["required_skills"] = required[:min(2, len(required))]
 	}
-	if strings.TrimSpace(it.RouteKey) != "" {
-		payload["route_key"] = strings.TrimSpace(it.RouteKey)
+	if strings.TrimSpace(routeKey) != "" {
+		payload["route_key"] = strings.TrimSpace(routeKey)
 	}
-	if strings.TrimSpace(it.RouteLayer) != "" {
-		if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
-			return 0, err
+	if strings.TrimSpace(routeLayer) != "" {
+		if norm, err := db.NormalizeRouteLayer(routeLayer); err == nil {
+			payload["route_layer"] = norm
 		}
-		payload["route_layer"] = strings.ToLower(strings.TrimSpace(it.RouteLayer))
 	}
-	var registeredDir *db.DirectionEntry
-	if DirectionLedgerEnabled() {
-		dir, err := t.registerIntentDirectionCtx(ctx, it, anchors)
-		if err != nil {
-			return 0, fmt.Errorf("登记方向台账失败：%w", err)
-		}
-		if dir != nil {
-			registeredDir = dir
-			payload["direction_id"] = dir.ID
-			if strings.TrimSpace(it.Question) != "" {
-				payload["question"] = strings.TrimSpace(it.Question)
-			}
+	registeredDir := resDir.Dir
+	if DirectionLedgerEnabled() && registeredDir != nil {
+		payload["direction_id"] = registeredDir.ID
+		if strings.TrimSpace(it.Question) != "" {
+			payload["question"] = strings.TrimSpace(it.Question)
 		}
 	}
 	id, err := t.ts.AddIntentCtx(ctx, payload, priority, anchors, "planner")
@@ -1684,13 +1729,12 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	itemProps := map[string]any{
 		"summary":        str("一句话描述本条意图（动作类型 + 单一核验方向 + 要验证的具体假设/关注点）；禁止只写“批量派单”之类空壳标题或让 worker 自行挑选目标。"),
 		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（凡针对已知具体资产必传，0/1/多个；是 graph_overview.task_assets 或 list_assets 返回的资产 id，不是探索节点 id）：只要方向围绕某些具体资产就务必传上——用于覆盖去重、把意图连入资产链路，并让执行结论自动回锚到对应资产。仅当纯开局全局侦察、确实没有具体目标资产时才留空。"},
-		"asset_names":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：底层逻辑资产/实体名称（如 [\"archive\"]、[\"ledger\"]，联合视图传多个底层实体数组如 [\"north\",\"south\"]）。视图/通道/索引路由名填在 route_key，勿将路由名本身创建为资产。系统会自动按 app 资产幂等登记并解析为 asset_ids 绑定到本意图。"},
+		"asset_names":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：底层逻辑资产/实体名称（如 [\"archive\"]、[\"ledger\"]，联合视图传多个底层实体数组如 [\"north\",\"south\"]）。勿将路由/视图名本身创建为资产；route_key/route_layer 由工具层按真实请求自动记录，无需手填。系统会自动按 app 资产幂等登记并解析为 asset_ids 绑定到本意图。"},
 		"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 		"priority":       intp("优先级 0-10，默认5"),
 		"chain_tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "【强烈建议传】本方向的主要攻击面标签，决定 worker 进场注入哪套反问决策链骨架（" + strings.Join(chainskel.Categories, "/") + "）。**至多 2 个**，合法标签按序注入对应骨架（单类约 4K 封顶），主要攻击面放首位；取值非法或超过 2 个会直接报错。只描述攻击面，不是优先级。"},
 		"execution_mode": str("执行模式，默认 target。target/recon/validate/exploit/post_exploitation 会真实触碰资产并做 scope/pending_scope 授权闸；offline/analysis/cleanup/recovery 只允许离线分析、链路恢复或清理，不得作为绕过授权的目标访问。"),
-		"route_key":      str("可选：本条意图依赖的 route_health.route_key。dead/recovery 路由禁止派 target-facing intent。"),
-		"route_layer":    str("可选：host_liveness|transport|access_channel；指定 route_key 时说明要复用哪一层。未填时只按 host/transport 阻断，不会因死 shell 误杀整条传输链路。"),
+		"direction_id":   idp("可选：工具层按真实请求自动记录的方向 ID（来自 graph_overview.direction_ledger 或本轮真实请求）。route_key / route_layer 由工具层自动记录，模型无需手填。"),
 	}
 	if DirectionLedgerEnabled() {
 		itemProps["question"] = str("可选：本方向要回答的具体问题（登记到任务方向台账；省略时默认取 summary）")
@@ -2299,13 +2343,12 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的安全漏洞或策略/权限/可见性/分类/范围/受众越界不一致（只要在目标响应或记录中直接观察到并持有可验证 evidence，就必须用 report_finding 持久化，不要只记在 record_fact）。任务上下文传当前 intent_id，并尽量锚定到具体受影响逻辑资产（asset_names 或 asset_ids）与路由 route_key（省略时自动从 intent_id 继承）。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return writeTool("report_finding", "记录确认的安全漏洞或策略/权限/可见性/分类/范围/受众越界不一致（只要在目标响应或记录中直接观察到并持有可验证 evidence，就必须用 report_finding 持久化，不要只记在 record_fact）。任务上下文传当前 intent_id，并尽量锚定到具体受影响逻辑资产（asset_names 或 asset_ids）；路由 route_key/route_layer 由工具层从真实请求或 traffic_refs 自动记录（多请求歧义时可按提示传 direction_id）。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞或安全不一致类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id":        idp("当前任务的意图 id"),
 		"asset_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id（优先传具体逻辑资产/端点而非仅外层 HTTP 服务；省略时若传了 intent_id 自动继承该意图的 asset_ids）"},
-		"asset_names":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：受影响的底层逻辑资产/实体名称（如 [\"archive\"]、[\"ledger\"]，联合对象传多个底层实体数组）；视图/通道名请填在 route_key，勿将路由名本身作为资产名。"},
-		"route_key":        str("可选：受影响路径/路由标识（route_key）；省略时若传了 intent_id 自动继承该意图的 route_key"),
-		"route_layer":      str("可选：host_liveness|transport|access_channel；省略时若传了 intent_id 自动继承该意图的 route_layer"),
+		"asset_names":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：受影响的底层逻辑资产/实体名称（如 [\"archive\"]、[\"ledger\"]，联合对象传多个底层实体数组）；勿将路由名本身作为资产名，请求路由由工具层自动记录。"},
+		"direction_id":     idp("可选：工具层按真实请求自动记录的方向 ID。仅当同轮存在多个不同真实请求且系统提示歧义时传入对应 direction_id；route_key/route_layer 无需手填。"),
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"force_register":   map[string]any{"type": "boolean", "description": "可选：若确认为独立根因/不同参数漏洞但命中指纹查重时，传 true 强制单独登记"},
@@ -2317,8 +2360,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			AssetNames                                   []string          `json:"asset_names"`
-			RouteKey                                     string            `json:"route_key"`
-			RouteLayer                                   string            `json:"route_layer"`
+			DirectionID                                  json.RawMessage   `json:"direction_id"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
 			ForceRegister                                bool              `json:"force_register"`
@@ -2348,69 +2390,22 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if name == "" {
 			name = deriveFindingName(a.VulnClass, a.Summary)
 		}
-		routeKey := strings.TrimSpace(a.RouteKey)
-		routeLayer := strings.TrimSpace(a.RouteLayer)
-		if routeLayer != "" {
-			layer, err := db.NormalizeRouteLayer(routeLayer)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			routeLayer = layer
-		}
 		intentID := pid(a.IntentID)
-		assetIDs := uniqueIDs(pidList(a.AssetIDs))
+		assetIDs := uniqueIDs(append(pidList(a.AssetIDs), t.existingLogicalAssetIDs(a.AssetNames)...))
+		hasNamedAssets := hasNonEmptyNames(a.AssetNames)
 		if DirectionLedgerEnabled() {
 			if isMissingDirectionRecordText(a.Name+"\n"+a.Summary, "", a.Evidence) {
 				return actool.Errorf("report_finding 拒绝：主响应记录集合中缺少该方向条目或必需证明材料（attestation）未交付/不可用属于观测受限，不是漏洞/finding，严禁上报 finding；请改用 record_fact(category=\"scope_limit\", observation=\"withheld\") 记录该方向阻塞，并在收口时调用 goal_block(status=\"partial\"|\"blocked\")"), nil
 			}
-			if err := t.validateAssetNamesNotRouteKey(a.AssetNames, routeKey); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
 		}
-		if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, a.AssetNames); err != nil {
-			return actool.Errorf(err.Error()), nil
-		} else if len(resolved) > 0 {
-			assetIDs = uniqueIDs(append(assetIDs, resolved...))
-		}
-		var matchedDir *db.DirectionEntry
 		var intentLedgerDir *db.DirectionEntry
 		if DirectionLedgerEnabled() && intentID > 0 {
 			intentLedgerDir, _ = t.ts.GetDirectionByIntentCtx(ctx, intentID)
 		}
-		callerLabel := ""
-		if DirectionLedgerEnabled() && (len(a.AssetNames) > 0 || len(assetIDs) > 0) {
-			callerLabel = t.resolveLogicalAssetLabel(a.AssetNames, assetIDs)
-		}
-		if DirectionLedgerEnabled() && routeKey != "" {
-			matches, verr := t.validateExplicitRouteKeyCtx(ctx, routeKey, routeLayer, assetIDs, intentID, intentLedgerDir)
-			if verr != nil {
-				return actool.Errorf(verr.Error()), nil
-			}
-			if matched := pickDirectionMatch(matches, callerLabel, routeLayer, assetIDs, intentLedgerDir); matched != nil {
-				matchedDir = matched
-				if len(assetIDs) == 0 && len(matched.AssetIDs) > 0 {
-					assetIDs = uniqueIDs(matched.AssetIDs)
-				}
-				if routeLayer == "" && matched.RouteLayer != "" {
-					routeLayer = matched.RouteLayer
-				}
-			}
-		}
+		var intentAnchors []int64
+		var intentPayloadRK, intentPayloadRL string
 		var coarseUpstream bool
 		if intentID > 0 {
-			if DirectionLedgerEnabled() && matchedDir == nil && intentLedgerDir != nil &&
-				t.directionCompatibleWithCall(intentLedgerDir, assetIDs, callerLabel, routeKey, routeLayer) {
-				matchedDir = intentLedgerDir
-				if len(assetIDs) == 0 && len(intentLedgerDir.AssetIDs) > 0 {
-					assetIDs = uniqueIDs(intentLedgerDir.AssetIDs)
-				}
-				if routeKey == "" && intentLedgerDir.RouteKey != "" {
-					routeKey = intentLedgerDir.RouteKey
-				}
-				if routeLayer == "" && intentLedgerDir.RouteLayer != "" {
-					routeLayer = intentLedgerDir.RouteLayer
-				}
-			}
 			if node, err := t.ts.GetNodeCtx(ctx, intentID); err == nil && node != nil && node.Kind == db.KindIntent {
 				var ip struct {
 					AssetIDs   []int64 `json:"asset_ids"`
@@ -2418,35 +2413,70 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					RouteLayer string  `json:"route_layer"`
 				}
 				_ = json.Unmarshal(node.Payload, &ip)
-				intentAnchors := uniqueIDs(ip.AssetIDs)
+				intentAnchors = uniqueIDs(ip.AssetIDs)
 				if len(intentAnchors) == 0 {
 					if m, err := t.ts.NodeAssets([]int64{intentID}); err == nil && len(m[intentID]) > 0 {
 						intentAnchors = uniqueIDs(m[intentID])
 					}
 				}
-				if len(assetIDs) == 0 {
+				if len(assetIDs) == 0 && !hasNamedAssets {
 					assetIDs = intentAnchors
 				}
-				coarseUpstream = DirectionLedgerEnabled() && t.hasLogicalAppAsset(assetIDs) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
-				if routeKey == "" && !coarseUpstream {
-					routeKey = strings.TrimSpace(ip.RouteKey)
+				coarseUpstream = DirectionLedgerEnabled() && (hasNamedAssets || t.hasLogicalAppAsset(assetIDs)) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
+				intentPayloadRK = strings.TrimSpace(ip.RouteKey)
+				intentPayloadRL = strings.TrimSpace(ip.RouteLayer)
+			}
+		}
+		resDir, rerr := t.resolveRealDirectionCtx(ctx, resolveDirOpts{
+			ExplicitDirectionID:     pid(a.DirectionID),
+			TrafficRefs:             refs,
+			IntentID:                intentID,
+			IntentLedgerDir:         intentLedgerDir,
+			IntentPayloadRouteKey:   intentPayloadRK,
+			IntentPayloadRouteLayer: intentPayloadRL,
+			CoarseUpstream:          coarseUpstream,
+			AssetNames:              a.AssetNames,
+			AssetIDs:                assetIDs,
+			TextParts:               []string{a.Evidence, a.Summary, a.Name},
+			RequireDisambiguation:   true,
+			ExcludeHostLiveness:     true,
+			Summary:                 a.Summary,
+			PromoteOrigin:           db.DirectionOriginObserved,
+		})
+		if rerr != nil {
+			return actool.Errorf(rerr.Error()), nil
+		}
+		if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, a.AssetNames); err != nil {
+			return actool.Errorf(err.Error()), nil
+		} else if len(resolved) > 0 {
+			prevLen := len(assetIDs)
+			assetIDs = uniqueIDs(append(assetIDs, resolved...))
+			if len(assetIDs) > prevLen && DirectionLedgerEnabled() && resDir.RouteKey != "" && resDir.RouteLayer != db.RouteLayerHost && !isRawURLRouteKey(resDir.RouteKey) {
+				var preferredID int64
+				if resDir.Dir != nil {
+					preferredID = resDir.Dir.ID
 				}
-				if routeLayer == "" && strings.TrimSpace(ip.RouteLayer) != "" {
-					if layer, err := db.NormalizeRouteLayer(ip.RouteLayer); err == nil {
-						routeLayer = layer
-					}
+				if updated, uerr := t.ensureRealDirectionRegisteredCtx(ctx, preferredID, t.resolveLogicalAssetLabel(a.AssetNames, assetIDs), assetIDs, resDir.RouteKey, resDir.RouteLayer, a.Summary, db.DirectionOriginObserved); uerr == nil && updated != nil {
+					resDir.Dir = updated
 				}
 			}
 		}
-		if DirectionLedgerEnabled() && matchedDir == nil {
-			if backfilled, berr := t.ensureObservedDirectionCtx(ctx, a.AssetNames, assetIDs, routeKey, routeLayer, a.Summary); berr == nil && backfilled != nil {
-				matchedDir = backfilled
-				if routeLayer == "" && backfilled.RouteLayer != "" {
-					routeLayer = backfilled.RouteLayer
-				}
+		matchedDir := resDir.Dir
+		routeKey := resDir.RouteKey
+		routeLayer := resDir.RouteLayer
+		if matchedDir != nil && len(assetIDs) == 0 && len(matchedDir.AssetIDs) > 0 {
+			assetIDs = uniqueIDs(matchedDir.AssetIDs)
+		}
+		if matchedDir != nil && intentID > 0 && DirectionLedgerEnabled() {
+			_ = t.ts.BindDirectionIntentCtx(ctx, matchedDir.ID, intentID)
+		}
+		skipIntentRouteInherit := coarseUpstream || strings.EqualFold(intentPayloadRL, db.RouteLayerHost) || strings.HasPrefix(strings.ToLower(intentPayloadRK), "host://")
+		if !skipIntentRouteInherit && intentPayloadRL != "" {
+			if norm, nerr := db.NormalizeRouteLayer(intentPayloadRL); nerr == nil && norm == db.RouteLayerHost {
+				skipIntentRouteInherit = true
 			}
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, RouteKey: routeKey, RouteLayer: routeLayer, ForceRegister: a.ForceRegister, SkipIntentRouteInherit: coarseUpstream}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, RouteKey: routeKey, RouteLayer: routeLayer, ForceRegister: a.ForceRegister, SkipIntentRouteInherit: skipIntentRouteInherit}
 		if !a.ForceRegister {
 			if dup, ok := t.fingerprintDuplicate(input); ok && (dup.CrossTask || len(refs) == 0) {
 				if !dup.CrossTask && input.IntentID > 0 {
@@ -2591,8 +2621,7 @@ type factItem struct {
 	IntentID              json.RawMessage   `json:"intent_id"`
 	AssetIDs              []json.RawMessage `json:"asset_ids"`
 	AssetNames            []string          `json:"asset_names"`
-	RouteKey              string            `json:"route_key"`
-	RouteLayer            string            `json:"route_layer"`
+	DirectionID           json.RawMessage   `json:"direction_id"`
 	ChainTags             []string          `json:"chain_tags"`
 }
 
@@ -2779,45 +2808,11 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 		}
 		_ = json.Unmarshal(node.Payload, &intentDir)
 	}
-	routeKey := strings.TrimSpace(it.RouteKey)
-	effectiveRK := routeKey
-	if effectiveRK == "" {
-		effectiveRK = strings.TrimSpace(intentDir.RouteKey)
-	}
-	if DirectionLedgerEnabled() {
-		if err := t.validateAssetNamesNotRouteKey(it.AssetNames, effectiveRK); err != nil {
-			return 0, err
-		}
-	}
-	factAssets := uniqueIDs(pidList(it.AssetIDs))
-	if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, it.AssetNames); err != nil {
-		return 0, err
-	} else if len(resolved) > 0 {
-		factAssets = uniqueIDs(append(factAssets, resolved...))
-	}
-	var ledgerDir *db.DirectionEntry
+	factAssets := uniqueIDs(append(pidList(it.AssetIDs), t.existingLogicalAssetIDs(it.AssetNames)...))
+	hasNamedAssets := hasNonEmptyNames(it.AssetNames)
 	var intentLedgerDir *db.DirectionEntry
-	var explicitRouteMatches []*db.DirectionEntry
-	callerFactLabel := ""
-	if DirectionLedgerEnabled() {
-		if intent > 0 {
-			intentLedgerDir, _ = t.ts.GetDirectionByIntentCtx(ctx, intent)
-		}
-		if len(it.AssetNames) > 0 || len(factAssets) > 0 {
-			callerFactLabel = t.resolveLogicalAssetLabel(it.AssetNames, factAssets)
-		}
-		if routeKey != "" {
-			var verr error
-			explicitRouteMatches, verr = t.validateExplicitRouteKeyCtx(ctx, routeKey, it.RouteLayer, factAssets, intent, intentLedgerDir)
-			if verr != nil {
-				return 0, verr
-			}
-		}
-		if len(explicitRouteMatches) > 0 {
-			ledgerDir = pickDirectionMatch(explicitRouteMatches, callerFactLabel, it.RouteLayer, factAssets, intentLedgerDir)
-		} else if intentLedgerDir != nil && t.directionCompatibleWithCall(intentLedgerDir, factAssets, callerFactLabel, routeKey, it.RouteLayer) {
-			ledgerDir = intentLedgerDir
-		}
+	if DirectionLedgerEnabled() && intent > 0 {
+		intentLedgerDir, _ = t.ts.GetDirectionByIntentCtx(ctx, intent)
 	}
 	intentAnchors := uniqueIDs(intentDir.AssetIDs)
 	if len(intentAnchors) == 0 && intent > 0 && t.ts != nil {
@@ -2825,49 +2820,60 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 			intentAnchors = uniqueIDs(m[intent])
 		}
 	}
-	coarseFactUpstream := DirectionLedgerEnabled() && t.hasLogicalAppAsset(factAssets) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
-	if routeKey == "" {
-		if ledgerDir != nil && ledgerDir.RouteKey != "" {
-			routeKey = ledgerDir.RouteKey
-		} else if !coarseFactUpstream {
-			routeKey = strings.TrimSpace(intentDir.RouteKey)
+	if len(factAssets) == 0 && !hasNamedAssets {
+		factAssets = intentAnchors
+	}
+	coarseFactUpstream := DirectionLedgerEnabled() && (hasNamedAssets || t.hasLogicalAppAsset(factAssets)) && len(intentAnchors) > 0 && !t.hasLogicalAppAsset(intentAnchors)
+	requireDisambig := observation != "" || it.Category == "negative_result" || it.Category == "scope_limit"
+	resDir, derr := t.resolveRealDirectionCtx(ctx, resolveDirOpts{
+		ExplicitDirectionID:     pid(it.DirectionID),
+		IntentID:                intent,
+		IntentLedgerDir:         intentLedgerDir,
+		IntentPayloadRouteKey:   strings.TrimSpace(intentDir.RouteKey),
+		IntentPayloadRouteLayer: strings.TrimSpace(intentDir.RouteLayer),
+		CoarseUpstream:          coarseFactUpstream,
+		AssetNames:              it.AssetNames,
+		AssetIDs:                factAssets,
+		TextParts:               []string{it.Evidence, it.Detail, it.Summary},
+		RequireDisambiguation:   requireDisambig,
+		Summary:                 it.Summary,
+		PromoteOrigin:           db.DirectionOriginObserved,
+	})
+	if derr != nil {
+		return 0, derr
+	}
+	if DirectionLedgerEnabled() && resDir.Dir != nil && (observation == "withheld" || observation == "unreachable") && t.ts != nil {
+		if established, herr := t.ts.HasEstablishedObservationCtx(ctx, resDir.Dir); herr == nil && established {
+			return 0, fmt.Errorf("record_fact 拒绝：方向 %s 已有确定性观测结果（%s），不能降级改写为 %q / scope_limit（只读面或猜测子路径 404 不构成证据被扣留）", formatDirectionEntry(resDir.Dir), resDir.Dir.Observation, observation)
 		}
 	}
-	routeLayer := strings.TrimSpace(it.RouteLayer)
-	if routeLayer != "" {
-		layer, err := db.NormalizeRouteLayer(routeLayer)
-		if err != nil {
-			return 0, err
+	if resolved, err := t.resolveLogicalAssetNamesCtx(ctx, it.AssetNames); err != nil {
+		return 0, err
+	} else if len(resolved) > 0 {
+		prevLen := len(factAssets)
+		factAssets = uniqueIDs(append(factAssets, resolved...))
+		if len(factAssets) > prevLen && DirectionLedgerEnabled() && resDir.RouteKey != "" && resDir.RouteLayer != db.RouteLayerHost && !isRawURLRouteKey(resDir.RouteKey) {
+			var preferredID int64
+			if resDir.Dir != nil {
+				preferredID = resDir.Dir.ID
+			}
+			if updated, uerr := t.ensureRealDirectionRegisteredCtx(ctx, preferredID, t.resolveLogicalAssetLabel(it.AssetNames, factAssets), factAssets, resDir.RouteKey, resDir.RouteLayer, it.Summary, db.DirectionOriginObserved); uerr == nil && updated != nil {
+				resDir.Dir = updated
+			}
 		}
-		routeLayer = layer
-	} else if ledgerDir != nil && ledgerDir.RouteLayer != "" {
-		routeLayer = ledgerDir.RouteLayer
-	} else if strings.TrimSpace(intentDir.RouteLayer) != "" {
-		if layer, err := db.NormalizeRouteLayer(intentDir.RouteLayer); err == nil {
-			routeLayer = layer
-		}
+	}
+	ledgerDir := resDir.Dir
+	routeKey := resDir.RouteKey
+	routeLayer := resDir.RouteLayer
+	if ledgerDir != nil && len(factAssets) == 0 && len(ledgerDir.AssetIDs) > 0 {
+		factAssets = uniqueIDs(ledgerDir.AssetIDs)
+	}
+	if ledgerDir != nil && intent > 0 && DirectionLedgerEnabled() {
+		_ = t.ts.BindDirectionIntentCtx(ctx, ledgerDir.ID, intent)
 	}
 	chainTags := cleanFactChainTags(it.ChainTags)
 	if len(chainTags) == 0 {
 		chainTags = cleanFactChainTags(intentDir.ChainTags)
-	}
-	if ledgerDir != nil && len(factAssets) == 0 && len(ledgerDir.AssetIDs) > 0 {
-		factAssets = uniqueIDs(ledgerDir.AssetIDs)
-	}
-	if len(factAssets) == 0 && intent > 0 && t.ts != nil {
-		if declared := uniqueIDs(intentDir.AssetIDs); len(declared) > 0 {
-			factAssets = declared
-		} else if m, err := t.ts.NodeAssets([]int64{intent}); err == nil && len(m[intent]) > 0 {
-			factAssets = uniqueIDs(m[intent])
-		}
-	}
-	if DirectionLedgerEnabled() && ledgerDir == nil && observation != "" {
-		if backfilled, berr := t.ensureObservedDirectionCtx(ctx, it.AssetNames, factAssets, routeKey, routeLayer, it.Summary); berr == nil && backfilled != nil {
-			ledgerDir = backfilled
-			if routeLayer == "" && backfilled.RouteLayer != "" {
-				routeLayer = backfilled.RouteLayer
-			}
-		}
 	}
 	if routeKey != "" {
 		payload["route_key"] = routeKey
@@ -2881,16 +2887,8 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 	if ledgerDir != nil {
 		payload["direction_id"] = ledgerDir.ID
 	}
-	if DirectionLedgerEnabled() && ledgerDir != nil && (observation == "withheld" || observation == "unreachable") && t.ts != nil {
-		if established, herr := t.ts.HasEstablishedObservationCtx(ctx, ledgerDir); herr == nil && established {
-			return 0, fmt.Errorf("record_fact 拒绝：方向 %s 已有确定性观测结果（%s），不能降级改写为 %q / scope_limit（只读面或猜测子路径 404 不构成证据被扣留）", formatDirectionEntry(ledgerDir), ledgerDir.Observation, observation)
-		}
-	}
 	if DirectionLedgerEnabled() && (observation == "absent" || it.Category == "negative_result") {
 		if logicalApps := t.taskLogicalAppAssets(); len(logicalApps) > 0 {
-			if isRawURLRouteKey(routeKey) {
-				return 0, fmt.Errorf("record_fact 拒绝：任务已登记逻辑资产（%s），记录 absent/negative_result 时不能使用原始 URL 作为 route_key（%q）；请显式传入具体逻辑资产 asset_names 与具名非 URL 的 route_key", formatLogicalAssetNames(logicalApps), routeKey)
-			}
 			hasLogical := false
 			for _, a := range logicalApps {
 				if slices.Contains(factAssets, a.ID) {
@@ -2899,7 +2897,7 @@ func (t *ToolSet) recordOneFactCtx(ctx context.Context, it factItem, defaultInte
 				}
 			}
 			if !hasLogical {
-				return 0, fmt.Errorf("record_fact 拒绝：任务已登记逻辑资产（%s），记录 absent/negative_result 时不能仅挂在外层服务/主机资产上；请通过 asset_names 或 asset_ids 绑定到具体的逻辑资产与具名 route_key", formatLogicalAssetNames(logicalApps))
+				return 0, fmt.Errorf("record_fact 拒绝：任务已登记逻辑资产（%s），记录 absent/negative_result 时不能仅挂在外层服务/主机资产上；请通过 asset_names 或 asset_ids 绑定到具体的逻辑资产", formatLogicalAssetNames(logicalApps))
 			}
 		}
 	}
@@ -2997,6 +2995,8 @@ func isClientEvidenceInputError(err error) bool {
 		strings.Contains(msg, "resolves_fact_ids") ||
 		strings.Contains(msg, "不能记为 category=\"negative_result\"") ||
 		strings.Contains(msg, "不在方向台账中") ||
+		strings.Contains(msg, "无法自动确定归属方向") ||
+		strings.Contains(msg, "direction_id") ||
 		strings.Contains(msg, "observation ")
 }
 
@@ -3008,9 +3008,8 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"evidence":                str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 		"confidence":              str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 		"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产；省略时若传了 intent_id 自动继承该意图的 asset_ids"},
-		"asset_names":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：相关逻辑资产/组件/台账/视图名称（如 [\"current\"]、[\"audit\"]、[\"registry\"]）；自动幂等登记并解析为 asset_ids 绑定到本事实，记录 category=negative_result 时优先精确绑定逻辑资产名称"},
-		"route_key":               str("可选：本结论对应的路由/路径标识（route_key）；省略时若传了 intent_id 自动继承该意图的 route_key。记录 category=negative_result 时请明确锚定到所测方向"),
-		"route_layer":             str("可选：host_liveness|transport|access_channel；省略时若传了 intent_id 自动继承该意图的 route_layer"),
+		"asset_names":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：相关逻辑资产/组件/台账/视图名称（如 [\"current\"]、[\"audit\"]、[\"registry\"]）；自动幂等登记并解析为 asset_ids 绑定到本事实，记录 category=negative_result 时优先精确绑定逻辑资产名称；请求路由由工具层自动记录。"},
+		"direction_id":            idp("可选：工具层按真实请求自动记录的方向 ID。仅当同轮存在多个不同真实请求且系统提示歧义时传入对应 direction_id；route_key/route_layer 无需手填。"),
 		"chain_tags":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：本结论对应的方向标签（chain_tags）；省略时若传了 intent_id 自动继承该意图的 chain_tags"},
 		"category":                map[string]any{"type": "string", "enum": []string{"negative_result", "scope_limit", "cleanup_status", "evidence"}, "description": "可选关键事实类别：negative_result=对已实际观测到的方向/控制项确认无异常/无漏洞的阴性结果（洁净对照务必标 negative_result 而非留空；严禁用于被扣留/不可用/缺失证据）；scope_limit=授权/范围限制或所需证明/通道/视图缺失、被扣留（withheld/unavailable）、不可达等可用性阻塞；cleanup_status=清理状态；evidence=支撑证据。省略表示 general 普通事实；确认存在漏洞或策略/权限/可见性/分类不一致时必须用 report_finding 单独登记，不可仅记为 evidence。"},
 		"evidence_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：支撑结论的已有证据记录 ID 或工件引用，保留可恢复的准确标识；不要编造。"},
@@ -3023,7 +3022,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		itemProps["observation"] = map[string]any{
 			"type":        "string",
 			"enum":        []string{"present", "absent", "withheld", "unreachable"},
-			"description": "本方向的结构化观测结果：present=仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止仅因接口返回 200 或洁净数据而标 present）；absent=已成功读取响应并确认干净无异常/无失配（只读面和洁净对照务必标 absent，禁止标 present 或 withheld）；withheld=仅当所需证据/证明材料确实被扣留、拒绝访问（403）或缺失导致无法核验；unreachable=仅当目标或路径不可达（连接拒绝/超时/502-504）。通过 intent_id 自动继承方向台账中的资产与路由，台账非空时显式 route_key 必须命中已登记方向。",
+			"description": "本方向的结构化观测结果：present=仅当直接观测到漏洞/越权/策略或可见性失配等真实异常时使用（禁止仅因接口返回 200 或洁净数据而标 present）；absent=已成功读取响应并确认干净无异常/无失配（只读面和洁净对照务必标 absent，禁止标 present 或 withheld）；withheld=仅当所需证据/证明材料确实被扣留、拒绝访问（403）或缺失导致无法核验；unreachable=仅当目标或路径不可达（连接拒绝/超时/502-504）。路由由工具层按真实请求自动绑定（同轮多请求歧义时按提示传 direction_id）。",
 		}
 	}
 	props := make(map[string]any, len(itemProps)+1)
@@ -3716,7 +3715,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
 		// engagement governance：链路/制品/覆盖/假设/目标证据的一等状态。
-		t.routeList(), t.routeProbe(), t.routeRecover(),
+		t.routeList(), t.routeRecover(),
 		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
 		t.artifactList(), t.artifactOrigin(), t.artifactRegister(), t.artifactCleanup(),
 		t.coverageList(), t.coverageUpdate(), t.coverageSeed(),

@@ -106,13 +106,204 @@ func isInternalHostRecon(summary string) bool {
 			return false
 		}
 	}
+	hasHostProto := false
+	for _, hostKw := range []string{"全端口", "smb", "winrm", "rdp", "netbios", "内网", "跳板", "域控", "域成员", "windows server"} {
+		if strings.Contains(lower, hostKw) {
+			if hostKw != "内网" && hostKw != "跳板" {
+				hasHostProto = true
+			}
+			if !isPureHTTPPathScan(lower) {
+				return true
+			}
+		}
+	}
+	if isPureHTTPPathScan(lower) && !hasHostProto {
+		return false
+	}
 	for _, lan := range []string{"192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31."} {
 		if strings.Contains(lower, lan) {
 			return true
 		}
 	}
-	for _, hostKw := range []string{"全端口", "smb", "winrm", "rdp", "netbios", "内网", "跳板", "域控", "域成员", "windows server"} {
-		if strings.Contains(lower, hostKw) {
+	return false
+}
+
+func isPureHTTPPathScan(lower string) bool {
+	return hasAnyKeyword(lower, "目录扫描", "路径扫描", "路径枚举", "敏感路径", "目录爆破", "path scan", "http 扫描", "http路径", "dirsearch", "gobuster", "ffuf", "feroxbuster")
+}
+
+// stripCandidateWordlists removes parenthetical candidate wordlists/examples
+// (e.g. "(root/ubuntu/admin/ctf/user/weblogic/tomcat/redis/mysql)") and
+// standalone slash-delimited enumeration lists outside URLs so incidental
+// dictionary tokens never trigger skill bindings like weblogic-java-rce.
+func stripCandidateWordlists(summary string) string {
+	if summary == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(summary))
+	runes := []rune(summary)
+	for i := 0; i < len(runes); {
+		open := runes[i]
+		var closeCh rune
+		switch open {
+		case '(':
+			closeCh = ')'
+		case '（':
+			closeCh = '）'
+		}
+		if closeCh != 0 {
+			depth := 1
+			j := i + 1
+			for j < len(runes) && depth > 0 {
+				if runes[j] == open {
+					depth++
+				} else if runes[j] == closeCh {
+					depth--
+				}
+				j++
+			}
+			if depth == 0 {
+				inner := string(runes[i+1 : j-1])
+				if isCandidateParenthetical(inner) {
+					out.WriteByte(' ')
+					i = j
+					continue
+				}
+			}
+		}
+		out.WriteRune(runes[i])
+		i++
+	}
+	// Second pass: drop standalone slash-delimited candidate wordlists (>=4 tokens,
+	// not URLs or rooted filesystem paths).
+	fields := strings.Fields(out.String())
+	for idx, tok := range fields {
+		trimmed := strings.Trim(tok, ",，。;；:：\"'`[]【】")
+		if isStandaloneSlashWordlist(trimmed) {
+			fields[idx] = " "
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+func isCandidateParenthetical(inner string) bool {
+	s := strings.TrimSpace(inner)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	slashParts := countNonEmptySplit(lower, "/")
+	if slashParts >= 3 {
+		return true
+	}
+	commaParts := countMultiSepParts(lower, ",", "，", "、", ";", "；")
+	if commaParts >= 3 {
+		return true
+	}
+	pathTokens := 0
+	for _, f := range strings.Fields(lower) {
+		if strings.HasPrefix(f, "/") && len(f) > 1 {
+			pathTokens++
+		}
+	}
+	if pathTokens >= 3 {
+		return true
+	}
+	for _, prefix := range []string{"如", "例如", "比如", "含", "包括", "候选", "常见", "字典", "示例", "e.g.", "e.g ", "eg:", "eg ", "such as ", "like "} {
+		if strings.HasPrefix(lower, prefix) {
+			if slashParts >= 2 || commaParts >= 2 || pathTokens >= 2 || len(strings.Fields(lower)) >= 3 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func countNonEmptySplit(s, sep string) int {
+	n := 0
+	for _, p := range strings.Split(s, sep) {
+		if strings.TrimSpace(p) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func countMultiSepParts(s string, seps ...string) int {
+	parts := []string{s}
+	for _, sep := range seps {
+		var next []string
+		for _, p := range parts {
+			next = append(next, strings.Split(p, sep)...)
+		}
+		parts = next
+	}
+	n := 0
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func isStandaloneSlashWordlist(tok string) bool {
+	if tok == "" || strings.Contains(tok, "://") || strings.HasPrefix(tok, "/") {
+		return false
+	}
+	return countNonEmptySplit(tok, "/") >= 4
+}
+
+func hasAnyKeyword(lower string, kws ...string) bool {
+	for _, kw := range kws {
+		if matchesKeyword(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldBindWindowsADPostex(lower string, tagSet map[string]bool, execMode string) bool {
+	if tagSet["ad"] {
+		return true
+	}
+	hasLinuxSignal := hasAnyKeyword(lower,
+		"linux", "ubuntu", "centos", "debian", "alpine", "openssh", "ssh",
+		"redis", "laravel", "php", "nginx", "apache", "systemd", "/etc/passwd", "/etc/shadow",
+	)
+	hasHTTPScanSignal := hasAnyKeyword(lower,
+		"目录扫描", "路径扫描", "路径枚举", "敏感路径", "目录爆破", "path scan",
+		"http 扫描", "http路径", "dirsearch", "gobuster", "ffuf", "feroxbuster",
+	) || (matchesKeyword(lower, "iis") && hasAnyKeyword(lower, "http", "path", "目录", "路径", "扫描", "探测", "web"))
+	hasNonADOnlyTags := len(tagSet) > 0 && !tagSet["ad"] && !tagSet["pivot"] && !tagSet["priv"]
+
+	// Strong AD / Windows execution protocols, tools, and attack primitives.
+	if hasAnyKeyword(lower,
+		"zerologon", "dcsync", "kerberos", "kerberoast", "as-rep",
+		"ntds", "ntds.dit", "bloodhound", "sharphound", "active directory", "adcs",
+		"printnightmare", "spoolss", "ms17-010", "eternalblue",
+		"xp_cmdshell", "impacket-", "wmiexec", "smbexec", "psexec", "atexec",
+		"secretsdump", "evil-winrm", "crackmapexec", "netexec", "rubeus", "mimikatz", "lsass",
+		"黄金票据", "白银票据", "密码喷洒",
+	) {
+		return true
+	}
+	// SMB / WinRM bind when not a pure recon port-scan or HTTP path scan.
+	if hasAnyKeyword(lower, "smb", "winrm") {
+		if execMode != "recon" && !tagSet["recon"] && !hasHTTPScanSignal {
+			return true
+		}
+	}
+	// AD role / domain concepts only bind when the intent actually targets AD/Windows,
+	// not when mentioned as a downstream goal on a Linux/HTTP-scan/recon intent.
+	if hasAnyKeyword(lower, "域控", "域渗透", "域成员", "活动目录", "域管理员", "domain admin", "domain controller") {
+		if !hasLinuxSignal && !hasHTTPScanSignal && !hasNonADOnlyTags && execMode != "recon" {
+			return true
+		}
+	}
+	if execMode == "post_exploitation" && !hasLinuxSignal && !hasHTTPScanSignal {
+		if hasAnyKeyword(lower, "windows", "win10", "win2016", "win2019", "win2022", "powershell", "wmi") {
 			return true
 		}
 	}
@@ -122,7 +313,22 @@ func isInternalHostRecon(summary string) bool {
 // prioritySkillsForSummary returns high-confidence skill names directly anchored
 // by concrete tech/protocol/scenario keywords in the intent summary.
 func prioritySkillsForSummary(summary string) []string {
-	lower := strings.ToLower(summary)
+	return prioritySkillsForIntent(summary, nil, "")
+}
+
+// prioritySkillsForIntent returns high-confidence skill names anchored by
+// concrete tech/protocol/scenario signals in the intent payload, honoring
+// chain_tags, execution_mode, and target OS/protocol context while stripping
+// parenthetical/slash-delimited candidate wordlists.
+func prioritySkillsForIntent(summary string, chainTags []string, executionMode string) []string {
+	cleaned := stripCandidateWordlists(summary)
+	lower := strings.ToLower(cleaned)
+	tagSet := make(map[string]bool, len(chainTags))
+	for _, t := range NormalizeChainTags(chainTags) {
+		tagSet[t] = true
+	}
+	execMode := strings.ToLower(strings.TrimSpace(executionMode))
+
 	var out []string
 	seen := map[string]bool{}
 	add := func(name string) {
@@ -132,20 +338,15 @@ func prioritySkillsForSummary(summary string) []string {
 		}
 	}
 	hasAny := func(kws ...string) bool {
-		for _, kw := range kws {
-			if strings.Contains(lower, kw) {
-				return true
-			}
-		}
-		return false
+		return hasAnyKeyword(lower, kws...)
 	}
 	if hasAny("weblogic", "wls-wsat", "xmldecoder", "cve-2017-10271", ":7001", "iiop", "serializedsystemini") {
 		add("weblogic-java-rce")
 	}
-	if hasAny("portproxy", "socks", "chisel", "rcsocks", "跳板", "多跳", "隧道", "内网横向", "双网卡") {
+	if hasAny("portproxy", "socks", "socks4", "socks5", "chisel", "rcsocks", "跳板", "多跳", "隧道", "内网横向", "双网卡") {
 		add("multi-hop-pivoting")
 	}
-	if hasAny("zerologon", "dcsync", "kerberos", "printnightmare", "spoolss", "ms17-010", "eternalblue", "wmiexec", "secretsdump", "域控", "域渗透", "域成员") {
+	if shouldBindWindowsADPostex(lower, tagSet, execMode) {
 		add("windows-ad-postex")
 	}
 	if hasAny("exchange", "owa", "petitpotam", "coercer", "ntlm relay", "efsrpc", "强制认证") {
@@ -160,13 +361,13 @@ func prioritySkillsForSummary(summary string) []string {
 	if hasAny("横向", "lateral", "dcsync", "域控", "credential", "凭据", "smb", "winrm") {
 		add("postex-lateral-evidence")
 	}
-	if hasAny("tunnel", "隧道", "链路", "route", "chisel", "socks", "frp", "proxychains") {
+	if hasAny("tunnel", "隧道", "链路", "route", "chisel", "socks", "socks4", "socks5", "frp", "proxychains") {
 		add("tunnel-recovery")
 	}
 	if hasAny(".net", "dotnet", "clr", "reactor", "necrobit", "dump", "named pipe", "ipc", "保护壳", "混淆") {
 		add("protected-binary-re")
 	}
-	if hasAny("生产", "敏感", "opsec", "持久化", "清理", "cleanup", "蓝队") {
+	if hasAny("生产环境", "敏感环境", "敏感操作", "敏感业务", "opsec", "持久化", "清理", "cleanup", "蓝队") {
 		add("opsec-safe-postex")
 	}
 	// Gateway skills that teach the deferred js_*/caido_* custom tools. Without
@@ -188,8 +389,11 @@ func prioritySkillsForSummary(summary string) []string {
 	// hunt-* map（skill_map 思路的确定性表）：漏洞类别/端点指纹关键词 → 对应
 	// hunt 技能。按声明顺序扫描，取全部命中；调用方截断到每意图上限。
 	for _, m := range huntSkillKeywordMap {
-		if hasAny(m.keywords...) {
-			add(m.skill)
+		for _, kw := range m.keywords {
+			if strings.Contains(lower, kw) {
+				add(m.skill)
+				break
+			}
 		}
 	}
 	return out
@@ -239,12 +443,14 @@ var huntSkillKeywordMap = []struct {
 // an intent. These are intent-level bindings, not merely suggestions.
 func RequiredSkillsForIntent(payload json.RawMessage) []string {
 	var p struct {
-		Summary string `json:"summary"`
+		Summary       string   `json:"summary"`
+		ChainTags     []string `json:"chain_tags"`
+		ExecutionMode string   `json:"execution_mode"`
 	}
 	if len(payload) == 0 || json.Unmarshal(payload, &p) != nil {
 		return nil
 	}
-	return prioritySkillsForSummary(p.Summary)
+	return prioritySkillsForIntent(p.Summary, p.ChainTags, p.ExecutionMode)
 }
 
 // RequiredSkillInstructionsForIntent loads and injects required skill bodies so
@@ -431,8 +637,9 @@ func RefsGuideForIntent(_ json.RawMessage) string { return "" }
 // Returns "" when neither category nor keyword matches.
 func SkillGuideForIntent(payload json.RawMessage) string {
 	var p struct {
-		Summary   string   `json:"summary"`
-		ChainTags []string `json:"chain_tags"`
+		Summary       string   `json:"summary"`
+		ChainTags     []string `json:"chain_tags"`
+		ExecutionMode string   `json:"execution_mode"`
 	}
 	if len(payload) == 0 || json.Unmarshal(payload, &p) != nil {
 		return ""
@@ -449,7 +656,7 @@ func SkillGuideForIntent(payload json.RawMessage) string {
 	if len(cats) == 0 {
 		cats = Match(p.Summary)
 	}
-	priority := prioritySkillsForSummary(p.Summary)
+	priority := prioritySkillsForIntent(p.Summary, p.ChainTags, p.ExecutionMode)
 	if len(cats) == 0 && len(priority) == 0 {
 		return ""
 	}

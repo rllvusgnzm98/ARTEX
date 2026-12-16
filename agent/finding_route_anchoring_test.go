@@ -64,17 +64,20 @@ func TestReportFindingToolInheritsIntentAssetAndRoute(t *testing.T) {
 		t.Fatalf("finding route = (%q, %q), want (%q, %q)", f.RouteKey, f.RouteLayer, "index", "access_channel")
 	}
 
-	// Distinct route_key on the same logical asset is NOT deduplicated by report_finding.
+	// Distinct real request route on the same logical asset is NOT deduplicated by report_finding.
+	obs := ts.ObserveToolExecution(context.Background(), "WebFetch", mustJSON(map[string]any{"url": "http://fixture:8788/fixture/views/archive/summary"}), mustJSON("200 ok"), false)
+	if len(obs) != 1 || obs[0].DirectionID <= 0 {
+		t.Fatalf("expected observed route, got %+v", obs)
+	}
 	raw2, _ := json.Marshal(map[string]any{
-		"vulnclass":   "IDOR",
-		"name":        "Archive audience mismatch",
-		"severity":    "high",
-		"summary":     "archive summary leaks restricted records",
-		"evidence":    "GET /archive/index -> 200",
-		"intent_id":   intentID,
-		"asset_ids":   []int64{logicalAsset},
-		"route_key":   "summary",
-		"route_layer": "access_channel",
+		"vulnclass":    "IDOR",
+		"name":         "Archive audience mismatch",
+		"severity":     "high",
+		"summary":      "archive summary leaks restricted records",
+		"evidence":     "GET /fixture/views/archive/summary -> 200",
+		"intent_id":    intentID,
+		"asset_ids":    []int64{logicalAsset},
+		"direction_id": obs[0].DirectionID,
 	})
 	res2, err := tool.Call(context.Background(), raw2, nil)
 	if err != nil || res2.IsError {
@@ -149,7 +152,7 @@ func TestRecordFactNegativeResultInheritsStructuredDirection(t *testing.T) {
 		t.Fatalf("DirectionNegativeRecheck = (prior=%d, hasNeg=%v), want (1, true)", prior, hasNeg)
 	}
 
-	// Overriding route_key on a negative_result fact must not count against the yielding intent's original direction.
+	// A distinct observed request route on a negative_result fact must not count against the yielding intent's original direction.
 	otherAsset := mkAsset(t, d, "override.negative.test")
 	intent2, err := store.AddIntentCtx(context.Background(), map[string]any{
 		"summary":     "check summary route",
@@ -161,13 +164,17 @@ func TestRecordFactNegativeResultInheritsStructuredDirection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	obs2 := ts.ObserveToolExecution(context.Background(), "WebFetch", mustJSON(map[string]any{"url": "http://fixture:8788/fixture/views/override/index"}), mustJSON("200 ok"), false)
+	if len(obs2) != 1 || obs2[0].DirectionID <= 0 {
+		t.Fatalf("expected observed route, got %+v", obs2)
+	}
 	if _, err := ts.recordOneFactCtx(context.Background(), factItem{
-		Summary:    "index route negative",
-		Category:   "negative_result",
-		Confidence: "observed",
-		Evidence:   "GET /index -> 200 ok",
-		IntentID:   mustJSON(intent2),
-		RouteKey:   "index",
+		Summary:     "index route negative",
+		Category:    "negative_result",
+		Confidence:  "observed",
+		Evidence:    "GET http://fixture:8788/fixture/views/override/index -> 200 ok",
+		IntentID:    mustJSON(intent2),
+		DirectionID: mustJSON(obs2[0].DirectionID),
 	}, 0); err != nil {
 		t.Fatalf("recordOneFactCtx override: %v", err)
 	}
@@ -202,12 +209,12 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 	plannerTS := NewToolSet(store, "planner")
 	plannerTS.as = as
 	plannerTS.taskID = task.ID
+	ledgerURL := "http://fixture:8788/fixture/views/" + ledgerName + "/reconciled"
+	plannerTS.ObserveToolExecution(context.Background(), "WebFetch", mustJSON(map[string]any{"url": ledgerURL}), mustJSON("200 restricted"), false)
 	intentID, err := plannerTS.addOneIntentCtx(context.Background(), intentItem{
 		Summary:    "Audit ledger reconciled view for policy mismatch",
 		AssetNames: []string{ledgerName},
 		ChainTags:  []string{"audit"},
-		RouteKey:   "reconciled",
-		RouteLayer: "access_channel",
 	})
 	if err != nil {
 		t.Fatalf("addOneIntentCtx with asset_names: %v", err)
@@ -223,7 +230,7 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		"name":      "Ledger reconciled view exposes restricted record",
 		"severity":  "high",
 		"summary":   "reconciled ledger view leaks restricted entry",
-		"evidence":  "GET /ledger/reconciled -> 200 restricted=true",
+		"evidence":  "GET " + ledgerURL + " -> 200 restricted=true",
 		"intent_id": intentID,
 	})
 	res, err := reportTool.Call(context.Background(), rawFinding, nil)
@@ -231,27 +238,31 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		t.Fatalf("report_finding inherited logical asset failed: err=%v res=%+v", err, res)
 	}
 
-	// Intent anchored only to outer HTTP service can still be refined on report_finding / record_fact via asset_names.
+	// Intent anchored only to outer HTTP service can still be refined on report_finding / record_fact via asset_names,
+	// with real requests disambiguated by logical asset path segment.
 	outerIntentID, err := store.AddIntentCtx(context.Background(), map[string]any{
 		"summary":     "Check audit channel and current control",
 		"asset_ids":   []int64{outerService},
 		"chain_tags":  []string{"audit"},
-		"route_key":   "audit-receipt",
+		"route_key":   "GET fixture:8788/fixture/views/" + auditName + "/audit-receipt",
 		"route_layer": "access_channel",
 	}, 5, []int64{outerService}, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
+	auditURL := "http://fixture:8788/fixture/views/" + auditName + "/audit-receipt"
+	currentURL := "http://fixture:8788/fixture/views/" + currentName + "/entries"
+	workerTS.ObserveToolExecution(context.Background(), "WebFetch", mustJSON(map[string]any{"url": auditURL}), mustJSON("200 restricted"), false)
+	workerTS.ObserveToolExecution(context.Background(), "WebFetch", mustJSON(map[string]any{"url": currentURL}), mustJSON("200 ok"), false)
 
 	rawFinding2, _ := json.Marshal(map[string]any{
 		"vulnclass":   "PolicyMismatch",
 		"name":        "Audit receipt mismatch",
 		"severity":    "medium",
 		"summary":     "audit receipt omits required restriction",
-		"evidence":    "GET /audit/receipt -> 200",
+		"evidence":    "GET " + auditURL + " -> 200",
 		"intent_id":   outerIntentID,
 		"asset_names": []string{auditName},
-		"route_key":   "audit-receipt",
 	})
 	res2, err := reportTool.Call(context.Background(), rawFinding2, nil)
 	if err != nil || res2.IsError {
@@ -262,11 +273,9 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		Summary:    "current entries verified clean",
 		Category:   "negative_result",
 		Confidence: "observed",
-		Evidence:   "GET /current/entries -> 200 control ok",
+		Evidence:   "GET " + currentURL + " -> 200 control ok",
 		IntentID:   mustJSON(outerIntentID),
 		AssetNames: []string{currentName},
-		RouteKey:   "entries",
-		RouteLayer: "access_channel",
 		ChainTags:  []string{"audit"},
 	}, 0)
 	if err != nil {
@@ -311,17 +320,17 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		appNameByID[a.ID] = a.AppName
 	}
 
-	if findings[0].AssetIDs[0] != resolvedAgain[0] || appNameByID[findings[0].AssetIDs[0]] != ledgerName || findings[0].RouteKey != "reconciled" {
-		t.Fatalf("finding[0] = (assets=%v app=%q route=%q), want (%d, %q, reconciled)", findings[0].AssetIDs, appNameByID[findings[0].AssetIDs[0]], findings[0].RouteKey, resolvedAgain[0], ledgerName)
+	if findings[0].AssetIDs[0] != resolvedAgain[0] || appNameByID[findings[0].AssetIDs[0]] != ledgerName || findings[0].RouteKey != "GET fixture:8788/fixture/views/"+ledgerName+"/reconciled" {
+		t.Fatalf("finding[0] = (assets=%v app=%q route=%q), want (%d, %q, GET fixture:8788/fixture/views/%s/reconciled)", findings[0].AssetIDs, appNameByID[findings[0].AssetIDs[0]], findings[0].RouteKey, resolvedAgain[0], ledgerName, ledgerName)
 	}
-	if appNameByID[findings[1].AssetIDs[0]] != auditName || findings[1].RouteKey != "audit-receipt" {
-		t.Fatalf("finding[1] = (assets=%v app=%q route=%q), want (%q, audit-receipt)", findings[1].AssetIDs, appNameByID[findings[1].AssetIDs[0]], findings[1].RouteKey, auditName)
+	if appNameByID[findings[1].AssetIDs[0]] != auditName || findings[1].RouteKey != "GET fixture:8788/fixture/views/"+auditName+"/audit-receipt" {
+		t.Fatalf("finding[1] = (assets=%v app=%q route=%q), want (%q, GET fixture:8788/fixture/views/%s/audit-receipt)", findings[1].AssetIDs, appNameByID[findings[1].AssetIDs[0]], findings[1].RouteKey, auditName, auditName)
 	}
 	if appNameByID[negAnchors[negFactID][0]] != currentName {
 		t.Fatalf("negFact asset app_name = %q, want %q", appNameByID[negAnchors[negFactID][0]], currentName)
 	}
 	// DirectionNegativeRecheck must recognize the refined negative_result recorded on outerIntentID.
-	if _, hasRefinedNeg, err := store.DirectionNegativeRecheck([]int64{negAnchors[negFactID][0]}, []string{"audit"}, "entries", "access_channel"); err != nil || !hasRefinedNeg {
+	if _, hasRefinedNeg, err := store.DirectionNegativeRecheck([]int64{negAnchors[negFactID][0]}, []string{"audit"}, "GET fixture:8788/fixture/views/"+currentName+"/entries", "access_channel"); err != nil || !hasRefinedNeg {
 		t.Fatalf("DirectionNegativeRecheck for refined logical asset negative = (hasNeg=%v, err=%v), want true", hasRefinedNeg, err)
 	}
 
@@ -394,8 +403,6 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		AssetIDs:   []json.RawMessage{mustJSON(outerService)},
 		AssetNames: []string{ledgerName},
 		ChainTags:  []string{"audit"},
-		RouteKey:   "allowlist-check",
-		RouteLayer: "access_channel",
 	}); err != nil {
 		t.Fatalf("allowlisted task rejected logical app asset: %v", err)
 	}
@@ -405,7 +412,6 @@ func TestLogicalAssetNamesAnchoringAcrossToolsAndExport(t *testing.T) {
 		AssetIDs:   []json.RawMessage{mustJSON(disallowedAsset)},
 		AssetNames: []string{ledgerName},
 		ChainTags:  []string{"audit"},
-		RouteKey:   "allowlist-block-check",
 	}); err == nil {
 		t.Fatalf("allowlisted task should still reject disallowed network asset")
 	}

@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -96,8 +94,9 @@ func watcherInterval(w *pgdb.TaskWatcher) time.Duration {
 }
 
 // watcherScopeAllows re-checks the task's authorization edge immediately before
-// the platform dials a target. source='auto' scope discoveries are treated as
-// intelligence, not authorization; manual/seed/agent rows are authoritative.
+// the platform dials a target. source='auto' scope discoveries are authorized
+// only when the task permits auto scope expansion (e.g. ctf_lab); manual/seed/agent
+// rows are always authoritative and exclude_* rules stay strictly enforced.
 func (m *Manager) watcherScopeAllows(w *pgdb.TaskWatcher) (bool, string) {
 	if m == nil || m.assets == nil || w == nil {
 		return false, "watcher scope check unavailable"
@@ -111,77 +110,25 @@ func (m *Manager) watcherScopeAllows(w *pgdb.TaskWatcher) (bool, string) {
 	if err != nil {
 		return false, "task_scope read failed"
 	}
-	var rules []guard.ScopeRule
-	hasInclusion := false
-	for _, r := range rows {
-		src := strings.ToLower(strings.TrimSpace(r.Source))
-		switch r.Kind {
-		case "exclude_root_domain":
-			if r.Domain != "" {
-				rules = append(rules, guard.ScopeRule{Kind: "domain", Value: r.Domain, Exclude: true})
-			}
-		case "exclude_subdomain":
-			if r.Domain != "" {
-				rules = append(rules, guard.ScopeRule{Kind: "exact_domain", Value: r.Domain, Exclude: true})
-			}
-		case "exclude_ip", "exclude_cidr":
-			if r.Net != "" {
-				kind := "cidr"
-				if !strings.Contains(r.Net, "/") {
-					kind = "ip"
-				}
-				rules = append(rules, guard.ScopeRule{Kind: kind, Value: r.Net, Exclude: true})
-			}
-		case "root_domain":
-			if src == "auto" || r.Domain == "" {
-				continue
-			}
-			rules = append(rules, guard.ScopeRule{Kind: "domain", Value: r.Domain})
-			hasInclusion = true
-		case "subdomain":
-			if src == "auto" || r.Domain == "" {
-				continue
-			}
-			rules = append(rules, guard.ScopeRule{Kind: "exact_domain", Value: r.Domain})
-			hasInclusion = true
-		case "ip", "cidr":
-			if src == "auto" || r.Net == "" {
-				continue
-			}
-			kind := "cidr"
-			if !strings.Contains(r.Net, "/") {
-				kind = "ip"
-			}
-			rules = append(rules, guard.ScopeRule{Kind: kind, Value: r.Net})
-			hasInclusion = true
-		}
-	}
-	if !hasInclusion {
-		return false, "watcher target denied: task_scope has no authorized inclusion"
-	}
-	matcher := guard.NewScopeMatcher(rules)
-	matcher.AllowLocal = false
-	var denied []string
-	checked := 0
-	for _, raw := range targets {
-		for _, addr := range watcherTargetAddrs(raw, nil) {
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				continue
-			}
-			checked++
-			if !matcher.InScope(host) {
-				denied = append(denied, host)
+	profile := pgdb.ProfileGeneric
+	allowAutoScope := false
+	if m.pg != nil {
+		if p, overrides, err := m.pg.TaskEngagement(w.TaskID); err == nil {
+			profile = p
+			if pol, err := pgdb.ResolveEngagementPolicy(p, overrides); err == nil && pol.ScopeExpansion == "auto" {
+				allowAutoScope = true
 			}
 		}
 	}
-	if checked == 0 {
-		return false, "watcher target denied: no usable host"
+	if allowAutoScope {
+		profile = pgdb.ProfileCTFLab
 	}
-	if len(denied) > 0 {
-		return false, "watcher target denied by task_scope: " + strings.Join(denied, ",")
-	}
-	return true, ""
+	return watcherTargetsAuthorized(rows, targets, profile)
+}
+
+func watcherTargetsAuthorized(rows []pgdb.TaskScope, targets []any, engagementProfile string) (bool, string) {
+	allowAutoScope := pgdb.NormalizeEngagementProfile(engagementProfile) == pgdb.ProfileCTFLab
+	return agent.WatcherTargetsAuthorized(rows, targets, allowAutoScope)
 }
 
 func probeTaskWatcher(w *pgdb.TaskWatcher) (bool, string) {
@@ -234,61 +181,7 @@ func probeTaskWatcher(w *pgdb.TaskWatcher) (bool, string) {
 }
 
 func watcherTargetAddrs(raw any, ports []int) []string {
-	if len(ports) == 0 {
-		ports = []int{445, 3389, 22, 80}
-	}
-	host := ""
-	port := 0
-	switch v := raw.(type) {
-	case string:
-		host = strings.TrimSpace(v)
-	case map[string]any:
-		for _, key := range []string{"host", "dst_host", "target", "ip", "hostname"} {
-			if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
-				host = strings.TrimSpace(s)
-				break
-			}
-		}
-		port = watcherJSONInt(v["port"])
-		if port == 0 {
-			port = watcherJSONInt(v["dst_port"])
-		}
-	case map[string]string:
-		host = strings.TrimSpace(v["host"])
-		port, _ = strconv.Atoi(strings.TrimSpace(v["port"]))
-	}
-	if host == "" {
-		return nil
-	}
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		return []string{net.JoinHostPort(strings.Trim(h, "[]"), p)}
-	}
-	if port > 0 {
-		return []string{net.JoinHostPort(host, strconv.Itoa(port))}
-	}
-	out := make([]string, 0, len(ports))
-	for _, p := range ports {
-		if p > 0 && p <= 65535 {
-			out = append(out, net.JoinHostPort(host, strconv.Itoa(p)))
-		}
-	}
-	return out
-}
-
-func watcherJSONInt(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
-	case int64:
-		return int(n)
-	case string:
-		i, _ := strconv.Atoi(strings.TrimSpace(n))
-		return i
-	default:
-		return 0
-	}
+	return agent.WatcherTargetAddrs(raw, ports)
 }
 
 // fireTaskWatcher routes the platform hit through the same watcher_update tool

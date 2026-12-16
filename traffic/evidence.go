@@ -43,6 +43,18 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	return nil
 }
 
+// ExchangeRoute looks up a recorded MITM exchange's HTTP method and raw URL by ID.
+func (t *Traffic) ExchangeRoute(ctx context.Context, id string) (method, rawURL string, ok bool) {
+	if t == nil || t.db == nil || strings.TrimSpace(id) == "" {
+		return "", "", false
+	}
+	err := t.db.QueryRowContext(ctx, `SELECT method, url FROM exchanges WHERE id=?`, strings.TrimSpace(id)).Scan(&method, &rawURL)
+	if err != nil || strings.TrimSpace(rawURL) == "" {
+		return "", "", false
+	}
+	return method, rawURL, true
+}
+
 func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string

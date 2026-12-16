@@ -11,6 +11,41 @@ import (
 	"time"
 )
 
+const (
+	DirectionOriginIntent   = "intent"
+	DirectionOriginRequest  = "request"
+	DirectionOriginObserved = "observed"
+)
+
+func normalizeDirectionOrigin(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DirectionOriginRequest:
+		return DirectionOriginRequest
+	case DirectionOriginObserved:
+		return DirectionOriginObserved
+	default:
+		return DirectionOriginIntent
+	}
+}
+
+func maxDirectionOrigin(a, b string) string {
+	rank := func(v string) int {
+		switch normalizeDirectionOrigin(v) {
+		case DirectionOriginObserved:
+			return 3
+		case DirectionOriginIntent:
+			return 2
+		default:
+			return 1
+		}
+	}
+	na, nb := normalizeDirectionOrigin(a), normalizeDirectionOrigin(b)
+	if rank(nb) > rank(na) {
+		return nb
+	}
+	return na
+}
+
 // DirectionEntry is one registered direction in a task's direction_ledger.
 type DirectionEntry struct {
 	ID                  int64     `json:"id"`
@@ -20,6 +55,7 @@ type DirectionEntry struct {
 	AssetIDs            []int64   `json:"asset_ids"`
 	RouteKey            string    `json:"route_key"`
 	RouteLayer          string    `json:"route_layer"`
+	Origin              string    `json:"origin"`
 	Question            string    `json:"question"`
 	IntentID            int64     `json:"intent_id"`
 	Observation         string    `json:"observation"`
@@ -38,6 +74,7 @@ type RegisterDirectionInput struct {
 	AssetIDs     []int64
 	RouteKey     string
 	RouteLayer   string
+	Origin       string
 	Question     string
 	IntentID     int64
 }
@@ -81,7 +118,7 @@ func scanDirectionEntry(row interface{ Scan(...any) error }) (*DirectionEntry, e
 	var rawAssets []byte
 	if err := row.Scan(
 		&d.ID, &d.TaskID, &d.ExplorationID,
-		&d.LogicalAsset, &rawAssets, &d.RouteKey, &d.RouteLayer, &d.Question,
+		&d.LogicalAsset, &rawAssets, &d.RouteKey, &d.RouteLayer, &d.Origin, &d.Question,
 		&d.IntentID, &d.Observation, &d.ObservationFactID,
 		&d.ReconciledKind, &d.ReconciledNodeID, &d.ReconciledFindingID,
 		&d.CreatedAt, &d.UpdatedAt,
@@ -95,7 +132,7 @@ func scanDirectionEntry(row interface{ Scan(...any) error }) (*DirectionEntry, e
 	return &d, nil
 }
 
-const directionLedgerCols = `id, task_id, exploration_id, logical_asset, asset_ids, route_key, route_layer, question, intent_id, observation, observation_fact_id, reconciled_kind, reconciled_node_id, reconciled_finding_id, created_at, updated_at`
+const directionLedgerCols = `id, task_id, exploration_id, logical_asset, asset_ids, route_key, route_layer, origin, question, intent_id, observation, observation_fact_id, reconciled_kind, reconciled_node_id, reconciled_finding_id, created_at, updated_at`
 
 // RegisterDirectionCtx idempotently registers a direction in direction_ledger for
 // this exploration. Identical (logical_asset, route_key, route_layer) keys are
@@ -112,6 +149,7 @@ func (s *ExplorationStore) RegisterDirectionCtx(ctx context.Context, in Register
 		return nil, err
 	}
 	question := strings.TrimSpace(in.Question)
+	origin := normalizeDirectionOrigin(in.Origin)
 	assetIDs := cleanDirectionAssetIDs(in.AssetIDs)
 	if assetIDs == nil {
 		assetIDs = []int64{}
@@ -124,16 +162,21 @@ func (s *ExplorationStore) RegisterDirectionCtx(ctx context.Context, in Register
 
 	d, err := scanDirectionEntry(s.db.QueryRowContext(ctx, `
 INSERT INTO direction_ledger(
-    task_id, exploration_id, logical_asset, asset_ids, route_key, route_layer, question, intent_id
-) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
+    task_id, exploration_id, logical_asset, asset_ids, route_key, route_layer, origin, question, intent_id
+) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9)
 ON CONFLICT (exploration_id, lower(logical_asset), route_key, lower(route_layer))
 DO UPDATE SET
     task_id = CASE WHEN direction_ledger.task_id = 0 THEN EXCLUDED.task_id ELSE direction_ledger.task_id END,
+    origin = CASE
+        WHEN direction_ledger.origin = 'observed' OR EXCLUDED.origin = 'observed' THEN 'observed'
+        WHEN direction_ledger.origin = 'intent' OR EXCLUDED.origin = 'intent' THEN 'intent'
+        ELSE 'request'
+    END,
     question = CASE WHEN direction_ledger.question = '' THEN EXCLUDED.question ELSE direction_ledger.question END,
     intent_id = CASE WHEN direction_ledger.intent_id = 0 THEN EXCLUDED.intent_id ELSE direction_ledger.intent_id END,
     updated_at = now()
 RETURNING `+directionLedgerCols,
-		taskID, s.ID(), utf8Clean(logicalAsset), string(assetsJSON), utf8Clean(routeKey), routeLayer, utf8Clean(question), in.IntentID,
+		taskID, s.ID(), utf8Clean(logicalAsset), string(assetsJSON), utf8Clean(routeKey), routeLayer, origin, utf8Clean(question), in.IntentID,
 	))
 	if err != nil {
 		return nil, err
@@ -224,6 +267,112 @@ func (s *ExplorationStore) GetDirectionByIntentCtx(ctx context.Context, intentID
 		return nil, nil
 	}
 	return d, err
+}
+
+// FindDirectionsByRouteCtx returns all direction ledger rows matching routeKey + routeLayer in this exploration.
+func (s *ExplorationStore) FindDirectionsByRouteCtx(ctx context.Context, routeKey, routeLayer string) ([]*DirectionEntry, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rk := strings.TrimSpace(routeKey)
+	if rk == "" {
+		return nil, nil
+	}
+	rl, err := NormalizeRouteLayer(routeLayer)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+directionLedgerCols+` FROM direction_ledger WHERE exploration_id=$1 AND route_key=$2 AND lower(route_layer)=lower($3) ORDER BY id ASC`, s.ID(), rk, rl)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DirectionEntry
+	for rows.Next() {
+		d, err := scanDirectionEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// PromoteRequestDirectionCtx promotes an auto-recorded request direction (or merges metadata onto
+// a direction entry) without overwriting an already-bound distinct logical asset.
+func (s *ExplorationStore) PromoteRequestDirectionCtx(ctx context.Context, directionID int64, logicalAsset string, assetIDs []int64, question, newOrigin string) (*DirectionEntry, error) {
+	if s == nil || directionID <= 0 {
+		return nil, nil
+	}
+	d, err := s.GetDirectionCtx(ctx, directionID)
+	if err != nil || d == nil {
+		return d, err
+	}
+	targetOrigin := maxDirectionOrigin(d.Origin, newOrigin)
+	logicalAsset = strings.TrimSpace(logicalAsset)
+	question = strings.TrimSpace(question)
+	cleanAssets := cleanDirectionAssetIDs(assetIDs)
+
+	if !strings.EqualFold(strings.TrimSpace(d.Origin), DirectionOriginRequest) &&
+		logicalAsset != "" && d.LogicalAsset != "" && !strings.EqualFold(d.LogicalAsset, logicalAsset) {
+		return s.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+			TaskID:       d.TaskID,
+			LogicalAsset: logicalAsset,
+			AssetIDs:     cleanAssets,
+			RouteKey:     d.RouteKey,
+			RouteLayer:   d.RouteLayer,
+			Origin:       targetOrigin,
+			Question:     question,
+		})
+	}
+
+	targetLogical := d.LogicalAsset
+	if logicalAsset != "" && (strings.EqualFold(strings.TrimSpace(d.Origin), DirectionOriginRequest) || d.LogicalAsset == "") {
+		targetLogical = logicalAsset
+	}
+	mergedAssets := mergeDirectionAssetIDs(d.AssetIDs, cleanAssets)
+	if mergedAssets == nil {
+		mergedAssets = []int64{}
+	}
+	if !strings.EqualFold(targetLogical, d.LogicalAsset) {
+		var existingID int64
+		_ = s.db.QueryRowContext(ctx, `
+SELECT id FROM direction_ledger
+WHERE exploration_id=$1 AND lower(logical_asset)=lower($2) AND route_key=$3 AND lower(route_layer)=lower($4) AND id<>$5
+LIMIT 1`, s.ID(), utf8Clean(targetLogical), d.RouteKey, d.RouteLayer, d.ID).Scan(&existingID)
+		if existingID > 0 {
+			merged, merr := s.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+				TaskID:       d.TaskID,
+				LogicalAsset: targetLogical,
+				AssetIDs:     mergedAssets,
+				RouteKey:     d.RouteKey,
+				RouteLayer:   d.RouteLayer,
+				Origin:       targetOrigin,
+				Question:     question,
+			})
+			if merr != nil {
+				return nil, merr
+			}
+			if strings.EqualFold(strings.TrimSpace(d.Origin), DirectionOriginRequest) &&
+				strings.TrimSpace(d.Observation) == "" && d.IntentID == 0 {
+				_, _ = s.db.ExecContext(ctx, `
+DELETE FROM direction_ledger
+WHERE id=$1 AND exploration_id=$2 AND origin='request' AND observation='' AND intent_id=0`, d.ID, s.ID())
+			}
+			return merged, nil
+		}
+	}
+
+	assetsJSON, _ := json.Marshal(mergedAssets)
+	return scanDirectionEntry(s.db.QueryRowContext(ctx, `
+UPDATE direction_ledger
+SET logical_asset = $2,
+    asset_ids = $3::jsonb,
+    question = CASE WHEN question = '' THEN $4 ELSE question END,
+    origin = $5,
+    updated_at = now()
+WHERE id = $1 AND exploration_id = $6
+RETURNING `+directionLedgerCols, d.ID, utf8Clean(targetLogical), string(assetsJSON), utf8Clean(question), targetOrigin, s.ID()))
 }
 
 // HasEstablishedObservationCtx reports whether d already holds a confirmed/observed

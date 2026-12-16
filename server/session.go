@@ -214,7 +214,7 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 				"password":      strParam("连接参数名（POST/GET 字段名，默认 cmd；加密通道不需要；逻辑会话可选存连接口令）"),
 				"lang":          strParam("HTTP 通道类型：php / phpcmd / jsp / aspx / auto（默认 auto）；phpenc / jspenc（已有加密通道）"),
 				"secret":        strParam("已有加密通道的密钥（仅 phpenc/jspenc 必填）"),
-				"credential_id": map[string]any{"type": "integer", "description": "可选。仅当平台探针成功并完成登记后，若该凭据属于本任务或已继承进本任务，才标记为已验证。0 或缺省不处理。模型自称已验证不会被采纳；不属于本任务的 id 只附加非致命提示，不影响登记成功。"},
+				"credential_id": map[string]any{"type": "integer", "description": "可选。当平台探针成功或已验证的 SSH/WinRM 等逻辑会话完成登记（或复用）后，若该凭据属于本任务或已继承进本任务，才标记为已验证。0 或缺省不处理。模型自称已验证不会被采纳；不属于本任务的 id 只附加非致命提示，不影响登记成功。"},
 			},
 		},
 		ReadOnly:    func(json.RawMessage) bool { return false },
@@ -241,7 +241,7 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 			}
 
 			if isLogicalSessionKind(kind) {
-				return s.registerLogicalSession(ctx, kind, a.URL, a.Host, a.Port, a.Username, a.Password, a.Method, a.Lang, a.Notes)
+				return s.registerLogicalSession(ctx, kind, a.URL, a.Host, a.Port, a.Username, a.Password, a.Method, a.Lang, a.Notes, a.CredentialID)
 			}
 			if kind != "" && kind != "http" && !strings.HasPrefix(kind, "http_") {
 				return actool.Errorf(fmt.Sprintf("不支持的会话类型 %q（支持 http / winrm / ssh / msf_bind）", a.Kind)), nil
@@ -283,6 +283,23 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 			}
 			secret, _ := json.Marshal(sh.Secret())
 			ri := agent.RunInfoFrom(ctx)
+			if existing := s.findExistingAliveSession(ctx, ri.TaskID, info.Kind, a.URL, 0, ""); existing != nil {
+				s.sessStore.Touch(ctx, existing.ID)
+				if _, ok := s.sessReg.Get(existing.ID); !ok {
+					sh.SetID(existing.ID)
+					s.sessReg.Add(sh)
+				}
+				assetID := existing.HostAssetID
+				if assetID <= 0 && s.m != nil && s.m.Assets() != nil {
+					if aid, aerr := s.m.Assets().UpsertEndpoint(db.UpsertEndpointReq{
+						URL: a.URL, Method: epMethod, TaskID: ri.TaskID,
+					}); aerr == nil {
+						assetID = aid
+						s.sessStore.SetHostAsset(ctx, existing.ID, aid)
+					}
+				}
+				return s.httpRegisterResult(ctx, existing.ID, true, info, epMethod, assetID, warn, ri.TaskID, a.CredentialID)
+			}
 			rec := &db.SessionRecord{
 				Kind: info.Kind, URL: a.URL, Secret: secret, Lang: info.Lang,
 				Status: db.SessionAlive, CreatedByTask: ri.TaskID, CreatedByIntent: ri.IntentID,
@@ -305,31 +322,7 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 					s.sessStore.SetHostAsset(ctx, id, aid)
 				}
 			}
-			out := map[string]any{
-				"session_id": id, "kind": info.Kind, "lang": info.Lang, "method": epMethod,
-				"variant": info.Variant, "funcs": info.Funcs, "platform": info.Platform,
-				"shell_type": shellTypeLabel(info), "message": registerMessage(info),
-			}
-			if assetID > 0 {
-				out["host_asset_id"] = assetID
-			}
-			if strings.HasPrefix(info.Lang, "php") && info.Variant != "cmd" {
-				out["disable_functions"] = info.DisableFunctions
-				out["mail"], out["putenv"] = info.Mail, info.Putenv
-			}
-			if len(info.Funcs) == 0 && strings.HasPrefix(info.Lang, "php") && info.Variant != "cmd" {
-				out["warning"] = "目标 PHP 禁用了全部命令执行函数（disable_functions）；session_exec 不可用，文件读写仍可用"
-			}
-			if warn != "" {
-				out["roe_warning"] = warn
-			}
-			// 置位只跟这次已经成功的探针走。不读模型给出的 verified/说明文本。
-			if note, ok := s.observeCredentialVerified(ctx, ri.TaskID, a.CredentialID); note != "" {
-				out["credential_warning"] = note
-			} else if ok {
-				out["credential_verified"] = true
-			}
-			return jsonResult(out)
+			return s.httpRegisterResult(ctx, id, false, info, epMethod, assetID, warn, ri.TaskID, a.CredentialID)
 		},
 	})
 }
@@ -389,7 +382,156 @@ func resolveLogicalSessionEndpoint(kind, rawURL, rawHost string, rawPort int) (s
 	return sessURL, host, port
 }
 
-func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHost string, rawPort int, username, password, method, lang, notes string) (actool.Result, error) {
+func (s *Server) httpRegisterResult(ctx context.Context, id int64, reused bool, info session.ProbeInfo, epMethod string, assetID int64, warn string, taskID, credID int64) (actool.Result, error) {
+	msg := registerMessage(info)
+	if reused {
+		msg = fmt.Sprintf("复用已存在的存活会话 #%d（%s，已刷新心跳）", id, info.Lang)
+	}
+	out := map[string]any{
+		"session_id": id, "kind": info.Kind, "lang": info.Lang, "method": epMethod,
+		"variant": info.Variant, "funcs": info.Funcs, "platform": info.Platform,
+		"shell_type": shellTypeLabel(info), "message": msg,
+	}
+	if reused {
+		out["reused"] = true
+	}
+	if assetID > 0 {
+		out["host_asset_id"] = assetID
+	}
+	if strings.HasPrefix(info.Lang, "php") && info.Variant != "cmd" {
+		out["disable_functions"] = info.DisableFunctions
+		out["mail"], out["putenv"] = info.Mail, info.Putenv
+	}
+	if len(info.Funcs) == 0 && strings.HasPrefix(info.Lang, "php") && info.Variant != "cmd" {
+		out["warning"] = "目标 PHP 禁用了全部命令执行函数（disable_functions）；session_exec 不可用，文件读写仍可用"
+	}
+	if warn != "" {
+		out["roe_warning"] = warn
+	}
+	// 置位只跟这次已经成功的探针走。不读模型给出的 verified/说明文本。
+	if note, ok := s.observeCredentialVerified(ctx, taskID, credID); note != "" {
+		out["credential_warning"] = note
+	} else if ok {
+		out["credential_verified"] = true
+	}
+	return jsonResult(out)
+}
+
+// normalizeSessionURL normalizes a session URL for deduplication comparisons:
+// lowercases scheme/host, strips default scheme ports (:80/:443/:22/:5985), and
+// removes a bare trailing slash when there is no query string.
+func normalizeSessionURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		return strings.ToLower(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.ToLower(raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	switch {
+	case scheme == "http" && port == "80":
+		port = ""
+	case scheme == "https" && port == "443":
+		port = ""
+	case scheme == "ssh" && port == "22":
+		port = ""
+	case scheme == "winrm" && port == "5985":
+		port = ""
+	}
+	var hostPort string
+	switch {
+	case host == "":
+		hostPort = strings.ToLower(u.Host)
+	case port != "":
+		hostPort = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		hostPort = "[" + host + "]"
+	default:
+		hostPort = host
+	}
+	path := u.Path
+	if path == "/" && u.RawQuery == "" {
+		path = ""
+	}
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString(u.User.String())
+		b.WriteByte('@')
+	}
+	b.WriteString(hostPort)
+	b.WriteString(path)
+	if u.RawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(u.RawQuery)
+	}
+	return b.String()
+}
+
+func logicalSessionUsername(secret json.RawMessage) string {
+	if len(secret) == 0 {
+		return ""
+	}
+	var meta struct {
+		Username string `json:"username"`
+	}
+	if err := json.Unmarshal(secret, &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Username)
+}
+
+// findReusableSession returns the first alive session belonging to taskID that
+// matches by (kind, normalized url) or, for logical sessions with a positive
+// host_asset_id and non-empty username, by (kind, host_asset_id, username).
+func findReusableSession(recs []*db.SessionRecord, taskID int64, kind, targetURL string, hostAssetID int64, username string) *db.SessionRecord {
+	if taskID <= 0 {
+		return nil
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	normTarget := normalizeSessionURL(targetURL)
+	username = strings.TrimSpace(username)
+	logical := isLogicalSessionKind(kind)
+	for _, rec := range recs {
+		if rec == nil || rec.Status != db.SessionAlive || rec.CreatedByTask != taskID {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(rec.Kind)) != kind {
+			continue
+		}
+		if normTarget != "" && normalizeSessionURL(rec.URL) == normTarget {
+			return rec
+		}
+		if logical && hostAssetID > 0 && rec.HostAssetID == hostAssetID && username != "" {
+			if strings.EqualFold(logicalSessionUsername(rec.Secret), username) {
+				return rec
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) findExistingAliveSession(ctx context.Context, taskID int64, kind, targetURL string, hostAssetID int64, username string) *db.SessionRecord {
+	if s == nil || s.sessStore == nil || taskID <= 0 {
+		return nil
+	}
+	recs, err := s.sessStore.List(ctx, db.SessionAlive)
+	if err != nil {
+		log.Printf("[session] 查找存活会话失败(降级新建) task=%d: %v", taskID, err)
+		return nil
+	}
+	return findReusableSession(recs, taskID, kind, targetURL, hostAssetID, username)
+}
+
+func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHost string, rawPort int, username, password, method, lang, notes string, credentialID int64) (actool.Result, error) {
 	if s.sessStore == nil {
 		return actool.Errorf("会话子系统未就绪"), nil
 	}
@@ -408,6 +550,51 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	if langVal == "" {
 		langVal = kind
 	}
+	ri := agent.RunInfoFrom(ctx)
+	var assetID int64
+	if s.m != nil && s.m.Assets() != nil && net.ParseIP(host) != nil {
+		if aid, aerr := s.m.Assets().UpsertIP(db.UpsertIPReq{
+			IP: host, TaskID: ri.TaskID,
+		}); aerr == nil {
+			assetID = aid
+		}
+	}
+	matchUser := username
+	if matchUser == "" {
+		if u, uerr := url.Parse(sessURL); uerr == nil && u.User != nil {
+			matchUser = strings.TrimSpace(u.User.Username())
+		}
+	}
+	if existing := s.findExistingAliveSession(ctx, ri.TaskID, kind, sessURL, assetID, matchUser); existing != nil {
+		s.sessStore.Touch(ctx, existing.ID)
+		if existing.HostAssetID == 0 && assetID > 0 {
+			s.sessStore.SetHostAsset(ctx, existing.ID, assetID)
+		} else if existing.HostAssetID > 0 {
+			assetID = existing.HostAssetID
+		}
+		var meta logicalSessionSecret
+		_ = json.Unmarshal(existing.Secret, &meta)
+		if meta.Host == "" {
+			meta.Host = host
+		}
+		if meta.Port <= 0 {
+			meta.Port = port
+		}
+		if meta.Username == "" {
+			meta.Username = username
+		}
+		if meta.Method == "" {
+			meta.Method = method
+		}
+		if meta.Notes == "" {
+			meta.Notes = notes
+		}
+		existingLang := existing.Lang
+		if existingLang == "" {
+			existingLang = langVal
+		}
+		return s.logicalRegisterResult(ctx, existing.ID, true, existing.Kind, existingLang, existing.URL, meta.Host, meta.Port, meta.Username, meta.Method, meta.Notes, assetID, warn, ri.TaskID, credentialID)
+	}
 	sec := logicalSessionSecret{
 		Kind:     kind,
 		URL:      sessURL,
@@ -422,9 +609,9 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("会话参数编码失败：%v", err)), nil
 	}
-	ri := agent.RunInfoFrom(ctx)
 	rec := &db.SessionRecord{
 		Kind:            kind,
+		HostAssetID:     assetID,
 		URL:             sessURL,
 		Secret:          secretBytes,
 		Lang:            langVal,
@@ -439,14 +626,13 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	if added, total := agent.ExtendWorkerProgressFromContext(ctx, 5*time.Minute); added > 0 {
 		log.Printf("[session] task %d intent #%d 登记逻辑立足点(%s)，运行预算续期 +%s（累计 +%s）", ri.TaskID, ri.IntentID, kind, added, total)
 	}
-	var assetID int64
-	if s.m != nil && s.m.Assets() != nil && net.ParseIP(host) != nil {
-		if aid, aerr := s.m.Assets().UpsertIP(db.UpsertIPReq{
-			IP: host, TaskID: ri.TaskID,
-		}); aerr == nil {
-			assetID = aid
-			s.sessStore.SetHostAsset(ctx, id, aid)
-		}
+	return s.logicalRegisterResult(ctx, id, false, kind, langVal, sessURL, host, port, username, method, notes, assetID, warn, ri.TaskID, credentialID)
+}
+
+func (s *Server) logicalRegisterResult(ctx context.Context, id int64, reused bool, kind, langVal, sessURL, host string, port int, username, method, notes string, assetID int64, warn string, taskID, credID int64) (actool.Result, error) {
+	msg := fmt.Sprintf("已登记 %s 逻辑连接（未执行 HTTP 探针），后续单兵可通过台账发现并复用", kind)
+	if reused {
+		msg = fmt.Sprintf("复用已存在的存活 %s 逻辑会话 #%d（已刷新心跳）", kind, id)
 	}
 	out := map[string]any{
 		"session_id": id,
@@ -456,7 +642,10 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 		"host":       host,
 		"status":     db.SessionAlive,
 		"logical":    true,
-		"message":    fmt.Sprintf("已登记 %s 逻辑连接（未执行 HTTP 探针），后续单兵可通过台账发现并复用", kind),
+		"message":    msg,
+	}
+	if reused {
+		out["reused"] = true
 	}
 	if port > 0 {
 		out["port"] = port
@@ -475,6 +664,11 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	}
 	if warn != "" {
 		out["roe_warning"] = warn
+	}
+	if note, ok := s.observeCredentialVerified(ctx, taskID, credID); note != "" {
+		out["credential_warning"] = note
+	} else if ok {
+		out["credential_verified"] = true
 	}
 	return jsonResult(out)
 }

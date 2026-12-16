@@ -62,10 +62,69 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out = ToolResolve(ctx, agentKey, out)
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out = enforceAutoRequestRouteTools(out)
 	for i, t := range out {
 		out[i] = guardPanic(wrapTargetSideOutput(t))
 	}
 	return out, def, cleanup
+}
+
+// enforceAutoRequestRouteTools removes the retired route_probe tool and guarantees
+// add_intent / record_fact / report_finding never expose model-filled route_key or
+// route_layer (even when an upgraded DB tools row still carries legacy schemas).
+func enforceAutoRequestRouteTools(tools []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, tool := range tools {
+		if tool == nil || tool.Name() == "route_probe" {
+			continue
+		}
+		switch tool.Name() {
+		case "add_intent", "record_fact", "report_finding":
+			raw, _ := json.Marshal(tool.InputSchema())
+			var schema map[string]any
+			if json.Unmarshal(raw, &schema) == nil && schema != nil {
+				stripManualRouteParameters(schema)
+				tool = DecorateTool(tool, tool.Description(), schema)
+			}
+		}
+		out = append(out, tool)
+	}
+	return out
+}
+
+func stripManualRouteParameters(schema map[string]any) {
+	if schema == nil {
+		return
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if props == nil {
+		props = map[string]any{}
+		schema["properties"] = props
+	}
+	delete(props, "route_key")
+	delete(props, "route_layer")
+	if _, exists := props["direction_id"]; !exists {
+		props["direction_id"] = map[string]any{
+			"anyOf":       []any{map[string]any{"type": "integer"}, map[string]any{"type": "string", "pattern": "^[0-9]+$"}},
+			"description": "可选：工具层按真实请求自动记录的方向 ID（route_key/route_layer 由系统自动绑定）。仅当同轮存在多个不明确请求、或明确指向已有方向时传入。",
+		}
+	}
+	if required, ok := schema["required"].([]any); ok {
+		kept := required[:0]
+		for _, key := range required {
+			if key != "route_key" && key != "route_layer" {
+				kept = append(kept, key)
+			}
+		}
+		schema["required"] = kept
+	}
+	for _, nestedKey := range []string{"intents", "facts"} {
+		if arr, ok := props[nestedKey].(map[string]any); ok {
+			if items, ok := arr["items"].(map[string]any); ok {
+				stripManualRouteParameters(items)
+			}
+		}
+	}
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The

@@ -129,3 +129,35 @@ func TestRoERegisterSessionWarnProbeFailureKeepsWarning(t *testing.T) {
 		t.Fatalf("activity = %q", summary)
 	}
 }
+
+func TestRoERegisterLogicalSessionStrictOutOfScope(t *testing.T) {
+	pg, task, s := roeFixture(t, "strict")
+	s.sessReg = session.NewRegistry()
+	s.sessStore = db.NewSessionStore(s.m.pg, []byte("roe-session-test-key"))
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM sessions WHERE created_by_task=$1`, task.ID)
+	})
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID})
+
+	tool := s.registerSessionTool()
+	in, _ := json.Marshal(map[string]any{
+		"kind": "ssh",
+		"host": "10.255.0.9",
+		"port": 22,
+	})
+	res, err := tool.Call(ctx, in, &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("register_session logical: %v", err)
+	}
+	text := res.Flatten()
+	if !res.IsError || !strings.Contains(text, "RoE 授权范围检查") || !strings.Contains(text, "立足点目标 10.255.0.9") {
+		t.Fatalf("strict out-of-scope logical session should be rejected: %s", text)
+	}
+	var cnt int
+	if err := pg.QueryRow(`SELECT count(*) FROM sessions WHERE created_by_task=$1`, task.ID).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("out-of-scope logical session must not insert DB row, got %d", cnt)
+	}
+}

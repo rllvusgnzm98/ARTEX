@@ -21,6 +21,46 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
+// historicalAssetIsolationPredicate isolates unrelated historical task assets
+// when the current task runs under engagement_profile='ctf_lab' OR when the
+// matched ip/cidr scope rule targets an RFC1918 private network, while
+// preserving cross-task sharing for non-lab public-domain/public-IP scopes.
+const historicalAssetIsolationPredicate = `(
+  NOT COALESCE(
+    EXISTS (
+      SELECT 1 FROM tasks cur
+      WHERE cur.id=$1 AND cur.deleted_at IS NULL
+        AND COALESCE(cur.engagement_profile,'')='ctf_lab'
+    )
+    OR (
+      ts.kind IN ('ip','cidr') AND (
+           cidr '10.0.0.0/8' >>= ts.net
+        OR cidr '172.16.0.0/12' >>= ts.net
+        OR cidr '192.168.0.0/16' >>= ts.net
+        OR (try_inet(a.ip) IS NOT NULL AND (
+             cidr '10.0.0.0/8' >>= try_inet(a.ip)
+          OR cidr '172.16.0.0/12' >>= try_inet(a.ip)
+          OR cidr '192.168.0.0/16' >>= try_inet(a.ip)
+        ))
+        OR (try_inet(a.domain) IS NOT NULL AND (
+             cidr '10.0.0.0/8' >>= try_inet(a.domain)
+          OR cidr '172.16.0.0/12' >>= try_inet(a.domain)
+          OR cidr '192.168.0.0/16' >>= try_inet(a.domain)
+        ))
+      )
+    ),
+    false
+  )
+  OR EXISTS (SELECT 1 FROM context_tasks ct WHERE ct.task_id = ANY(a.task_ids))
+  OR EXISTS (SELECT 1 FROM task_asset_links tal JOIN context_tasks ct ON ct.task_id = tal.task_id WHERE tal.asset_id = a.id)
+  OR EXISTS (
+    SELECT 1 FROM exploration_anchors ea
+    JOIN exploration_nodes en ON en.id = ea.node_id
+    JOIN context_tasks ct ON ct.exploration_id = en.exploration_id
+    WHERE ea.asset_id = a.id
+  )
+)`
+
 const contextCoverageCTE = directTaskContextCTE + `,
 target AS (
   SELECT DISTINCT a.id, a.type,
@@ -45,6 +85,7 @@ target AS (
        OR (ex.kind='exclude_subdomain'   AND a.domain = ex.domain)
        OR (ex.kind IN ('exclude_ip','exclude_cidr') AND (ex.net >>= try_inet(a.ip) OR ex.net >>= try_inet(a.domain)))
   )
+    AND ` + historicalAssetIsolationPredicate + `
 	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -69,17 +110,7 @@ tested AS (
 // declared scope", independent of what has already been touched. Used by the
 // agent's list_assets so a query returns the task's relevant assets, not the
 // whole shared库.
-const scopeTargetCTE = `
-context_tasks AS (
-  SELECT t.id AS task_id
-  FROM tasks t
-  WHERE t.id=$1 AND t.deleted_at IS NULL
-  UNION ALL
-  SELECT source.id
-  FROM task_relations relation
-  JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-  WHERE relation.task_id=$1
-),
+const scopeTargetCTE = directTaskContextCTE + `,
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
@@ -102,6 +133,7 @@ target AS (
        OR (ex.kind='exclude_subdomain'   AND a.domain = ex.domain)
        OR (ex.kind IN ('exclude_ip','exclude_cidr') AND (ex.net >>= try_inet(a.ip) OR ex.net >>= try_inet(a.domain)))
   )
+    AND ` + historicalAssetIsolationPredicate + `
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the

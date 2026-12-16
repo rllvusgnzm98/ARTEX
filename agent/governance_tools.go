@@ -1,14 +1,19 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -17,64 +22,6 @@ func (t *ToolSet) needAssets(name string) error {
 		return fmt.Errorf("%s 需要任务资产库上下文：当前 agent 未绑定 AssetStore", name)
 	}
 	return nil
-}
-
-func (t *ToolSet) routeProbe() actool.CoreTool {
-	return t.writeExpTool("route_probe", "登记一次链路健康观测。layer 区分 host_liveness（目标是否存活）/transport（端到端传输）/access_channel（shell、webshell、隧道入口）。worker 实测后必须调用：ok=true 标 healthy；ok=false 记 degraded，连续 3 次自动 dead。host/transport dead 禁止再派 target-facing intent。", obj(map[string]any{
-		"route_key": str("可选；缺省由 transport/src_host/dst_host/dst_port/tunnel_id 归一生成"),
-		"layer":     str("host_liveness|transport|access_channel，默认 transport"),
-		"src_host":  str("链路入口 host/listener，可选"),
-		"dst_host":  str("目的 host，必填"),
-		"dst_port":  intp("目的端口，可选"),
-		"transport": str("tcp/http/smb/socks/ssh/rdp/named_pipe 等，默认 tcp"),
-		"tunnel_id": intp("关联 tunnels.id，可选"),
-		"ok":        map[string]any{"type": "boolean", "description": "端到端是否真实可用"},
-		"error":     str("失败摘要，可选"),
-		"node_id":   intp("支撑本次结论的 fact/finding 节点，可选"),
-		"intent_id": intp("产生本证据的 intent，缺省用当前 owner intent"),
-	}, "dst_host", "ok"), func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-		if err := t.needAssets("route_probe"); err != nil {
-			return actool.Errorf(err.Error()), nil
-		}
-		var a struct {
-			RouteKey  string `json:"route_key"`
-			Layer     string `json:"layer"`
-			SrcHost   string `json:"src_host"`
-			DstHost   string `json:"dst_host"`
-			DstPort   int    `json:"dst_port"`
-			Transport string `json:"transport"`
-			TunnelID  int64  `json:"tunnel_id"`
-			OK        bool   `json:"ok"`
-			Error     string `json:"error"`
-			NodeID    int64  `json:"node_id"`
-			IntentID  int64  `json:"intent_id"`
-		}
-		_ = json.Unmarshal(in, &a)
-		if strings.TrimSpace(a.DstHost) == "" {
-			return actool.Errorf("dst_host 必填"), nil
-		}
-		if a.RouteKey == "" {
-			a.RouteKey = db.RouteKey(a.Transport, a.SrcHost, a.DstHost, a.DstPort, a.TunnelID)
-		}
-		var tun *int64
-		if a.TunnelID > 0 {
-			tun = &a.TunnelID
-		}
-		var node, intent *int64
-		if a.NodeID > 0 {
-			node = &a.NodeID
-		}
-		if a.IntentID > 0 {
-			intent = &a.IntentID
-		} else if t.ownerNode > 0 {
-			intent = &t.ownerNode
-		}
-		r, err := t.as.RecordRouteResult(t.taskID, a.RouteKey, a.Layer, a.SrcHost, a.DstHost, a.DstPort, a.Transport, tun, a.OK, a.Error, node, intent)
-		if err != nil {
-			return actool.Errorf(err.Error()), nil
-		}
-		return jsonResult(r)
-	})
 }
 
 func (t *ToolSet) routeList() actool.CoreTool {
@@ -118,16 +65,376 @@ func (t *ToolSet) routeRecover() actool.CoreTool {
 	})
 }
 
+func isValidWatcherHostname(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	h = strings.TrimSuffix(h, ".")
+	if h == "" {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	for i := 0; i < len(last); i++ {
+		c := last[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func validateWatcherTargetString(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("watcher target 不能为空字符串")
+	}
+	if strings.ContainsAny(s, " \t\r\n()（）,;'\"<>\\") {
+		return fmt.Errorf("watcher target %q 包含空格、括号或描述性文本，请只填干净的 IP、host:port、域名或 http(s):///tcp:// URL", raw)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return fmt.Errorf("watcher target %q 包含非 ASCII 或控制字符，请只填干净的 IP、host:port、域名或 URL", raw)
+		}
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return fmt.Errorf("watcher target URL %q 无效：%v", raw, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" && scheme != "tcp" {
+			return fmt.Errorf("watcher target URL %q 仅支持 http/https/tcp 协议", raw)
+		}
+		host := strings.Trim(u.Hostname(), "[]")
+		if host == "" || (net.ParseIP(host) == nil && !isValidWatcherHostname(host)) {
+			return fmt.Errorf("watcher target URL %q 缺少有效主机名/IP", raw)
+		}
+		if p := u.Port(); p != "" {
+			portNum, err := strconv.Atoi(p)
+			if err != nil || portNum < 1 || portNum > 65535 {
+				return fmt.Errorf("watcher target URL %q 端口无效：%s", raw, p)
+			}
+		}
+		if scheme == "tcp" && ((u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "") {
+			return fmt.Errorf("watcher target tcp:// URL %q 不能包含路径或查询参数", raw)
+		}
+		return nil
+	}
+	if strings.ContainsAny(s, "/?#") {
+		return fmt.Errorf("watcher target %q 不是合法的干净主机/IP（如需带路径请使用完整 http(s):// URL，不要传 CIDR 或裸路径）", raw)
+	}
+	host := s
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		portNum, perr := strconv.Atoi(p)
+		if p == "" || perr != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("watcher target %q 端口无效", raw)
+		}
+		host = strings.Trim(h, "[]")
+	} else if strings.Contains(s, ":") {
+		bare := strings.Trim(s, "[]")
+		if net.ParseIP(bare) == nil {
+			return fmt.Errorf("watcher target %q 格式无效（请使用 IP、host:port 或 [ipv6]:port）", raw)
+		}
+		return nil
+	}
+	if net.ParseIP(host) == nil && !isValidWatcherHostname(host) {
+		return fmt.Errorf("watcher target %q 不是合法的 IP 或域名", raw)
+	}
+	return nil
+}
+
+func validateWatcherPortField(v any) error {
+	if v == nil {
+		return nil
+	}
+	switch p := v.(type) {
+	case float64:
+		if p != float64(int(p)) || int(p) < 1 || int(p) > 65535 {
+			return fmt.Errorf("watcher target port %v 无效，必须在 1..65535", v)
+		}
+	case int:
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("watcher target port %d 无效，必须在 1..65535", p)
+		}
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("watcher target port %q 无效，必须在 1..65535", p)
+		}
+	default:
+		return fmt.Errorf("watcher target port 类型无效")
+	}
+	return nil
+}
+
+// ValidateWatcherTargets validates watcher_register targets upfront before
+// persisting a watcher so prose/malformed targets fail immediately.
+func ValidateWatcherTargets(rawTargets json.RawMessage) ([]any, error) {
+	trimmed := bytes.TrimSpace(rawTargets)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, fmt.Errorf("targets 不能为空：请提供至少一个干净的 IP、host:port、域名或 http(s):// / tcp:// URL")
+	}
+	var targets []any
+	if err := json.Unmarshal(trimmed, &targets); err != nil {
+		return nil, fmt.Errorf("targets 必须是 JSON 数组（如 [\"192.168.3.74:445\"]）：%v", err)
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("targets 不能为空：请提供至少一个干净的 IP、host:port、域名或 http(s):// / tcp:// URL")
+	}
+	for i, raw := range targets {
+		switch v := raw.(type) {
+		case string:
+			if err := validateWatcherTargetString(v); err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+		case map[string]any:
+			host := ""
+			for _, key := range []string{"host", "dst_host", "target", "ip", "hostname"} {
+				if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+					host = strings.TrimSpace(s)
+					break
+				}
+			}
+			if host == "" {
+				return nil, fmt.Errorf("targets[%d] 对象缺少非空 host/ip/target 字段", i)
+			}
+			if err := validateWatcherTargetString(host); err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+			if err := validateWatcherPortField(v["port"]); err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+			if err := validateWatcherPortField(v["dst_port"]); err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+		default:
+			return nil, fmt.Errorf("targets[%d] 必须是字符串或包含 host/port 的对象", i)
+		}
+	}
+	return targets, nil
+}
+
+func validateWatcherProbeSpec(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	var spec struct {
+		Type      string `json:"type"`
+		TimeoutMS int    `json:"timeout_ms"`
+		Ports     []int  `json:"ports"`
+	}
+	if err := json.Unmarshal(trimmed, &spec); err != nil {
+		return fmt.Errorf("probe_spec 必须是 JSON object：%v", err)
+	}
+	probeType := strings.ToLower(strings.TrimSpace(spec.Type))
+	if probeType != "" && probeType != "tcp_connect" && probeType != "manual" {
+		return fmt.Errorf("probe_spec.type 仅支持 tcp_connect（宿主机直连，不穿透多跳 SOCKS 内网）或 manual（多跳内网/脚本或 worker 手动 watcher_update），收到 %q", spec.Type)
+	}
+	for _, p := range spec.Ports {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("probe_spec.ports 包含无效端口 %d", p)
+		}
+	}
+	return nil
+}
+
+func watcherJSONInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case string:
+		i, _ := strconv.Atoi(strings.TrimSpace(n))
+		return i
+	default:
+		return 0
+	}
+}
+
+// WatcherTargetAddrs expands a validated watcher target into host:port dial
+// addresses, parsing http(s):// and tcp:// URLs cleanly as well as host/host:port.
+func WatcherTargetAddrs(raw any, ports []int) []string {
+	if len(ports) == 0 {
+		ports = []int{445, 3389, 22, 80}
+	}
+	host := ""
+	port := 0
+	switch v := raw.(type) {
+	case string:
+		host = strings.TrimSpace(v)
+	case map[string]any:
+		for _, key := range []string{"host", "dst_host", "target", "ip", "hostname"} {
+			if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+				host = strings.TrimSpace(s)
+				break
+			}
+		}
+		port = watcherJSONInt(v["port"])
+		if port == 0 {
+			port = watcherJSONInt(v["dst_port"])
+		}
+	case map[string]string:
+		host = strings.TrimSpace(v["host"])
+		port, _ = strconv.Atoi(strings.TrimSpace(v["port"]))
+	}
+	if host == "" {
+		return nil
+	}
+	if strings.Contains(host, "://") {
+		u, err := url.Parse(host)
+		if err != nil {
+			return nil
+		}
+		uHost := strings.Trim(u.Hostname(), "[]")
+		if uHost == "" {
+			return nil
+		}
+		if p := u.Port(); p != "" {
+			return []string{net.JoinHostPort(uHost, p)}
+		}
+		if port > 0 && port <= 65535 {
+			return []string{net.JoinHostPort(uHost, strconv.Itoa(port))}
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			return []string{net.JoinHostPort(uHost, "80")}
+		case "https":
+			return []string{net.JoinHostPort(uHost, "443")}
+		default:
+			host = uHost
+		}
+	}
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		return []string{net.JoinHostPort(strings.Trim(h, "[]"), p)}
+	}
+	bare := strings.Trim(host, "[]")
+	if port > 0 && port <= 65535 {
+		return []string{net.JoinHostPort(bare, strconv.Itoa(port))}
+	}
+	out := make([]string, 0, len(ports))
+	for _, p := range ports {
+		if p > 0 && p <= 65535 {
+			out = append(out, net.JoinHostPort(bare, strconv.Itoa(p)))
+		}
+	}
+	return out
+}
+
+// WatcherTargetsAuthorized checks watcher targets against task_scope rules.
+// Exclusions are always enforced; source='auto' IP/CIDR rules are allowed when
+// allowAutoScope is true (e.g. ctf_lab / scope_expansion=auto).
+func WatcherTargetsAuthorized(rows []db.TaskScope, targets []any, allowAutoScope bool) (bool, string) {
+	if len(targets) == 0 {
+		return false, "watcher target list empty"
+	}
+	var rules []guard.ScopeRule
+	hasInclusion := false
+	for _, r := range rows {
+		src := strings.ToLower(strings.TrimSpace(r.Source))
+		autoAllowed := r.ApprovedByOperator || allowAutoScope
+		switch r.Kind {
+		case "exclude_root_domain":
+			if r.Domain != "" {
+				rules = append(rules, guard.ScopeRule{Kind: "domain", Value: r.Domain, Exclude: true})
+			}
+		case "exclude_subdomain":
+			if r.Domain != "" {
+				rules = append(rules, guard.ScopeRule{Kind: "exact_domain", Value: r.Domain, Exclude: true})
+			}
+		case "exclude_ip", "exclude_cidr":
+			if r.Net != "" {
+				kind := "cidr"
+				if !strings.Contains(r.Net, "/") {
+					kind = "ip"
+				}
+				rules = append(rules, guard.ScopeRule{Kind: kind, Value: r.Net, Exclude: true})
+			}
+		case "root_domain":
+			if (src == "auto" && !autoAllowed) || r.Domain == "" {
+				continue
+			}
+			rules = append(rules, guard.ScopeRule{Kind: "domain", Value: r.Domain})
+			hasInclusion = true
+		case "subdomain":
+			if (src == "auto" && !autoAllowed) || r.Domain == "" {
+				continue
+			}
+			rules = append(rules, guard.ScopeRule{Kind: "exact_domain", Value: r.Domain})
+			hasInclusion = true
+		case "ip", "cidr":
+			if (src == "auto" && !autoAllowed) || r.Net == "" {
+				continue
+			}
+			kind := "cidr"
+			if !strings.Contains(r.Net, "/") {
+				kind = "ip"
+			}
+			rules = append(rules, guard.ScopeRule{Kind: kind, Value: r.Net})
+			hasInclusion = true
+		}
+	}
+	if !hasInclusion {
+		return false, "watcher target denied: task_scope has no authorized inclusion"
+	}
+	matcher := guard.NewScopeMatcher(rules)
+	matcher.AllowLocal = false
+	var denied []string
+	deniedSeen := map[string]bool{}
+	checked := 0
+	for _, raw := range targets {
+		for _, addr := range WatcherTargetAddrs(raw, nil) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				continue
+			}
+			checked++
+			if !matcher.InScope(host) {
+				key := strings.ToLower(strings.TrimSpace(host))
+				if !deniedSeen[key] {
+					deniedSeen[key] = true
+					denied = append(denied, host)
+				}
+			}
+		}
+	}
+	if checked == 0 {
+		return false, "watcher target denied: no usable host"
+	}
+	if len(denied) > 0 {
+		return false, "watcher target denied by task_scope: " + strings.Join(denied, ",")
+	}
+	return true, ""
+}
+
 func (t *ToolSet) watcherRegister() actool.CoreTool {
 	return t.writeExpTool("watcher_register", "登记平台级 watcher 台账：等待目标恢复/事件出现是资源，不是让 worker sleep。worker/脚本只负责按 probe_spec 探测并用 watcher_update 回报；命中后 watcher_update(trigger=true) 会一次性创建 trigger intent。", obj(map[string]any{
 		"watcher_key":      str("唯一键，缺省由 name 归一"),
 		"name":             str("watcher 名称"),
-		"targets":          map[string]any{"type": "array", "description": "目标/事件列表，建议结构化字符串或对象"},
-		"probe_spec":       map[string]any{"type": "object", "description": "平台/脚本应执行的探测规格，如 protocol、ports、route_key、tunnel_id"},
+		"targets":          map[string]any{"type": "array", "description": "目标列表（必填且非空），每项必须为干净的 IP、host:port、域名、http(s):// 或 tcp:// URL，或 {\"host\":\"...\",\"port\":445} 对象；禁止带空格、括号备注或自然语言描述"},
+		"probe_spec":       map[string]any{"type": "object", "description": "探测规格：{\"type\":\"tcp_connect\"|\"manual\",\"ports\":[...],\"timeout_ms\":1500,\"route_key\":\"...\",\"tunnel_id\":\"...\"}。注意：tcp_connect 由宿主机直连探测，无法穿透多跳 SOCKS/内网代理；多跳内网或需脚本/worker 主动回传的场景请设 type:\"manual\""},
 		"interval_seconds": intp("探测间隔，默认600"),
 		"ttl_seconds":      intp("有效期秒数；0 表示不过期"),
 		"trigger_intent":   map[string]any{"type": "object", "description": "命中后要创建的 intent，字段同 add_intent 单条；execution_mode 缺省 recovery"},
-	}, "name"), func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "name", "targets"), func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 		if err := t.needAssets("watcher_register"); err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
@@ -141,6 +448,28 @@ func (t *ToolSet) watcherRegister() actool.CoreTool {
 			TriggerIntent   json.RawMessage `json:"trigger_intent"`
 		}
 		_ = json.Unmarshal(in, &a)
+		targets, err := ValidateWatcherTargets(a.Targets)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		if err := validateWatcherProbeSpec(a.ProbeSpec); err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		if t.taskID > 0 {
+			scopeRows, err := t.as.ListTaskScope(t.taskID)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("watcher scope 读取失败：%v", err)), nil
+			}
+			allowAutoScope := false
+			if policy, err := t.as.TaskPolicy(t.taskID); err == nil {
+				if policy.Profile == db.ProfileCTFLab || policy.ScopeExpansion == "auto" {
+					allowAutoScope = true
+				}
+			}
+			if allowed, reason := WatcherTargetsAuthorized(scopeRows, targets, allowAutoScope); !allowed {
+				return actool.Errorf(fmt.Sprintf("%s（请在 targets 中使用本任务已授权的干净 IP/域名/URL，或先完成 scope 授权后再登记 watcher）", reason)), nil
+			}
+		}
 		var owner *int64
 		if t.ownerNode > 0 {
 			owner = &t.ownerNode
@@ -155,9 +484,6 @@ func (t *ToolSet) watcherRegister() actool.CoreTool {
 			}
 			mode, err := normalizeIntentExecutionMode(it.ExecutionMode)
 			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if _, err := db.NormalizeRouteLayer(it.RouteLayer); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if targetFacingIntentMode(mode) && len(pidList(it.AssetIDs)) == 0 {

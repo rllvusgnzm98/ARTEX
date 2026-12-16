@@ -36,13 +36,13 @@ type cgEdge struct {
 	To   int64
 }
 
-// coldParams are the tunable thresholds (cold-digest §7).
+// coldParams are the tunable thresholds (cold-digest §7, tuned for earlier dead-end folding).
 type coldParams struct {
-	R int // debounce: a node must be continuously inactive ≥R planner rounds (§7 R=6)
+	R int // debounce: a node must be continuously inactive ≥R planner rounds (R=3)
 	K int // min block size to fold; K=2 skips only degenerate singletons (§7 K=2)
 }
 
-func defaultColdParams() coldParams { return coldParams{R: 6, K: 2} }
+func defaultColdParams() coldParams { return coldParams{R: 3, K: 2} }
 
 // coldGraph is an in-memory adjacency view over real exploration edges. The
 // derived view layer (kind=digest nodes, rel=covers edges) is filtered out at

@@ -5,13 +5,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -41,8 +46,9 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: "add_credential",
 		Description: "【凭据登记】把从目标读到的口令/hash/密钥/ticket 登记为平台管理的凭据（secret AES-GCM 加密落库）。" +
-			"来源（source）写清楚从哪来，并尽量带上 ssh/rdp/smb 等服务关键词，复用打分会用到。" +
-			"登记结果只回 credential_id，不明文回显 secret。",
+			"来源（source）写清楚从哪来，并尽量带上主机 IP/域名与 ssh/rdp/smb/winrm 等服务关键词，复用打分会用到；" +
+			"建议提供 host_asset_id 或 host（未传 host_asset_id 时平台会自动按 host 或 source 中的首个 IP/域名解析关联资产）。" +
+			"登记结果返回 credential_id（不明文回显 secret）；后续建立会话或验证越权时把该 credential_id 传给 register_session 或 dual_account_verify，验证通过后会自动标记为 verified。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -51,7 +57,8 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 				"secret":        strParam("凭据内容（加密存储，不明文落库，也不写入日志/列表）"),
 				"domain":        strParam("域（可选；域凭据在复用打分中加分）"),
 				"source":        strParam("来源描述（必填）：从哪台主机/什么方式得到"),
-				"host_asset_id": map[string]any{"type": "integer", "description": "凭据来源主机的资产 id（可选；用于同网段打分）"},
+				"host":          strParam("凭据来源主机 IP 或域名（可选；未传 host_asset_id 时用于自动解析 host_asset_id）"),
+				"host_asset_id": map[string]any{"type": "integer", "description": "凭据来源主机的资产 id（可选；未传时优先按 host 或 source 中的主机自动解析，用于同网段打分）"},
 			},
 			"required": []any{"cred_type", "secret", "source"},
 		},
@@ -64,6 +71,7 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 				Secret      string `json:"secret"`
 				Domain      string `json:"domain"`
 				Source      string `json:"source"`
+				Host        string `json:"host"`
 				HostAssetID int64  `json:"host_asset_id"`
 			}
 			_ = json.Unmarshal(in, &a)
@@ -80,8 +88,12 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 			if ri.TaskID <= 0 {
 				return actool.Errorf("凭据必须在任务上下文登记(非任务运行无 task 归属)"), nil
 			}
+			hostAssetID := a.HostAssetID
+			if hostAssetID <= 0 && s.m != nil && s.m.Assets() != nil {
+				hostAssetID = resolveCredentialHostAssetID(s.m.Assets(), s.m.PG(), ri.TaskID, a.Host, a.Source)
+			}
 			rec := &db.CredentialRecord{
-				TaskID: ri.TaskID, HostAssetID: a.HostAssetID, Username: a.Username,
+				TaskID: ri.TaskID, HostAssetID: hostAssetID, Username: a.Username,
 				CredType: a.CredType, Secret: a.Secret, Domain: a.Domain, Source: a.Source,
 			}
 			id, err := s.credStore.Create(ctx, rec)
@@ -89,10 +101,246 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 				log.Printf("[credentials] add_credential 落库失败 task=%d: %v", ri.TaskID, err)
 				return actool.Errorf("凭据落库失败:" + err.Error()), nil
 			}
-			log.Printf("[credentials] add_credential id=%d task=%d type=%s", id, ri.TaskID, a.CredType)
-			return jsonResult(map[string]any{"credential_id": id})
+			log.Printf("[credentials] add_credential id=%d task=%d type=%s host_asset_id=%d", id, ri.TaskID, a.CredType, hostAssetID)
+			out := map[string]any{"credential_id": id}
+			if hostAssetID > 0 {
+				out["host_asset_id"] = hostAssetID
+			}
+			return jsonResult(out)
 		},
 	})
+}
+
+var (
+	credIPv4Regexp       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	credURLRegexp        = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>()]+`)
+	credUserAtHostRegexp = regexp.MustCompile(`[^\s/@"'<>()]+@([A-Za-z0-9._-]+(?::\d+)?)`)
+)
+
+var credNonHostExtensions = map[string]bool{
+	"txt": true, "php": true, "jsp": true, "asp": true, "aspx": true,
+	"json": true, "xml": true, "yml": true, "yaml": true, "conf": true,
+	"cfg": true, "ini": true, "log": true, "sh": true, "py": true,
+	"go": true, "js": true, "ts": true, "db": true, "sqlite": true,
+	"sql": true, "key": true, "pem": true, "pub": true, "bak": true,
+	"csv": true, "md": true, "html": true, "htm": true, "exe": true,
+	"dll": true, "ps1": true, "bat": true, "zip": true, "tar": true,
+	"gz": true, "bin": true, "out": true, "err": true, "lock": true,
+}
+
+func isValidDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCredentialHostname(host string, requireMultiLabel bool) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 'a' && host[i] <= 'z' {
+			hasLetter = true
+			break
+		}
+	}
+	if !hasLetter {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if requireMultiLabel && len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if !isValidDNSLabel(lbl) {
+			return false
+		}
+	}
+	if len(labels) >= 2 {
+		tld := labels[len(labels)-1]
+		if credNonHostExtensions[tld] {
+			return false
+		}
+		allDigits := true
+		for i := 0; i < len(tld); i++ {
+			if tld[i] < '0' || tld[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanCredentialHostToken(raw string, allowSingleLabel bool) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil {
+			raw = u.Hostname()
+		}
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		raw = h
+	}
+	raw = strings.Trim(raw, "[]")
+	raw = strings.TrimRight(raw, ".,;:")
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" || strings.ContainsAny(raw, "\"\\() \t\r\n/") {
+		return ""
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	if isCredentialHostname(raw, !allowSingleLabel) {
+		return raw
+	}
+	return ""
+}
+
+// extractCredentialHost extracts the target IP or hostname from explicit host first,
+// falling back to the first IPv4 or host parsed out of source.
+func extractCredentialHost(explicitHost, source string) (host string, fromExplicit bool) {
+	if h := cleanCredentialHostToken(explicitHost, true); h != "" {
+		return h, true
+	}
+	for _, m := range credIPv4Regexp.FindAllString(source, -1) {
+		if ip := net.ParseIP(m); ip != nil && ip.To4() != nil {
+			return ip.String(), false
+		}
+	}
+	for _, m := range credURLRegexp.FindAllString(source, -1) {
+		if u, err := url.Parse(m); err == nil {
+			if h := cleanCredentialHostToken(u.Hostname(), true); h != "" {
+				return h, false
+			}
+		}
+	}
+	for _, sub := range credUserAtHostRegexp.FindAllStringSubmatch(source, -1) {
+		if len(sub) >= 2 {
+			if h := cleanCredentialHostToken(sub[1], true); h != "" {
+				return h, false
+			}
+		}
+	}
+	fields := strings.FieldsFunc(source, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+			r == '(' || r == ')' || r == '[' || r == ']' ||
+			r == '{' || r == '}' || r == '<' || r == '>' ||
+			r == ',' || r == ';' || r == '"' || r == '\''
+	})
+	for _, f := range fields {
+		if strings.Contains(f, "/") {
+			continue
+		}
+		if h := cleanCredentialHostToken(f, false); h != "" {
+			return h, false
+		}
+	}
+	return "", false
+}
+
+func pickBestHostAssetID(list []*db.Asset) int64 {
+	rank := map[string]int{
+		"subdomain":   1,
+		"root_domain": 2,
+		"service":     3,
+		"endpoint":    4,
+	}
+	var bestID int64
+	bestRank := 999
+	for _, a := range list {
+		if a == nil || a.ID <= 0 {
+			continue
+		}
+		r, ok := rank[a.Type]
+		if !ok {
+			r = 100
+		}
+		if bestID == 0 || r < bestRank {
+			bestID = a.ID
+			bestRank = r
+		}
+	}
+	return bestID
+}
+
+// resolveCredentialHostAssetID resolves host_asset_id without mutating assets when an
+// in-scope or task-owned asset already exists; for valid IPs not yet in assets, it
+// creates the IP asset only if authorized by task_scope (or explicit host on unscoped tasks).
+func resolveCredentialHostAssetID(assets *db.AssetStore, pg *db.DB, taskID int64, explicitHost, source string) int64 {
+	if assets == nil || taskID <= 0 {
+		return 0
+	}
+	host, fromExplicit := extractCredentialHost(explicitHost, source)
+	if host == "" || strings.ContainsAny(host, "\"\\() \t\r\n") {
+		return 0
+	}
+	if net.ParseIP(host) != nil {
+		if list, err := assets.QueryDSLInScope(fmt.Sprintf(`ip=="%s"`, host), "ip", taskID, 1, 0); err == nil && len(list) > 0 && list[0] != nil && list[0].ID > 0 {
+			return list[0].ID
+		}
+		if list, err := assets.QueryDSL(fmt.Sprintf(`ip=="%s"`, host), "ip", taskID, 1, 0); err == nil && len(list) > 0 && list[0] != nil && list[0].ID > 0 {
+			return list[0].ID
+		}
+		scopes, serr := assets.ListTaskScope(taskID)
+		if serr != nil {
+			return 0
+		}
+		allowCreate := false
+		if len(scopes) > 0 {
+			if rules, rerr := resolveTaskScopeRules(pg, scopes, "warn"); rerr == nil {
+				allowCreate = guard.NewScopeMatcher(rules).InScope(host)
+			}
+		} else if fromExplicit {
+			allowCreate = true
+		}
+		if allowCreate {
+			if aid, uerr := assets.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID}); uerr == nil {
+				return aid
+			}
+		}
+		return 0
+	}
+	if list, err := assets.QueryDSLInScope(fmt.Sprintf(`domain=="%s"`, host), "", taskID, 10, 0); err == nil {
+		if id := pickBestHostAssetID(list); id > 0 {
+			return id
+		}
+	}
+	if list, err := assets.QueryDSL(fmt.Sprintf(`domain=="%s"`, host), "", taskID, 10, 0); err == nil {
+		if id := pickBestHostAssetID(list); id > 0 {
+			return id
+		}
+	}
+	if list, err := assets.QueryDSLInScope(host, "ip", taskID, 10, 0); err == nil {
+		for _, a := range list {
+			if a == nil || a.ID <= 0 {
+				continue
+			}
+			for _, bd := range a.BoundDomains {
+				if strings.EqualFold(strings.TrimSuffix(bd, "."), host) {
+					return a.ID
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func (s *Server) listCredentialsTool() actool.CoreTool {
@@ -239,6 +487,7 @@ func (s *Server) seedCredentialTools() {
 		if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, workerAgents); err != nil {
 			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
 		}
+		s.syncBuiltinToolSchema(t.Name(), t.Description(), schema)
 	}
 }
 

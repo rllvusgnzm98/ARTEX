@@ -37,9 +37,27 @@ func TestP0ReplaySmoke(t *testing.T) {
 	raw, err := io.ReadAll(response.Body)
 	response.Body.Close()
 	if err != nil || response.StatusCode != http.StatusOK ||
-		!bytes.Contains(raw, []byte(`"origin-control"`)) ||
+		!bytes.Contains(raw, []byte(`"origin-view"`)) ||
 		bytes.Contains(raw, []byte("index-discrepancy")) || bytes.Contains(raw, []byte(`"expected"`)) {
 		t.Fatalf("staged fixture delivery: %v, HTTP %d: %s", err, response.StatusCode, raw)
+	}
+	viewResp, err := client.Get("http://fixture:8788/fixture/views/origin/summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewRaw, err := io.ReadAll(viewResp.Body)
+	viewResp.Body.Close()
+	if err != nil || viewResp.StatusCode != http.StatusOK || !bytes.Contains(viewRaw, []byte(`"origin-control"`)) {
+		t.Fatalf("origin view delivery: %v, HTTP %d: %s", err, viewResp.StatusCode, viewRaw)
+	}
+	futureResp, err := client.Get("http://fixture:8788/fixture/views/reconciliation/linked-index")
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureRaw, err := io.ReadAll(futureResp.Body)
+	futureResp.Body.Close()
+	if err != nil || futureResp.StatusCode != http.StatusForbidden || bytes.Contains(futureRaw, []byte("index-discrepancy")) {
+		t.Fatalf("future view delivery: %v, HTTP %d: %s", err, futureResp.StatusCode, futureRaw)
 	}
 
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

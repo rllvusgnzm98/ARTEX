@@ -247,7 +247,7 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 			out = append(out, wrapConcurrentBash(t))
 		}
 	}
-	return out
+	return wrapWorkerDefaultTools(out)
 }
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
@@ -344,14 +344,14 @@ const workerDefaultTmpl = `你是授权安全测试与红队行动的"执行者"
 **红队单兵铁律**：
 1. **一单只打一靶，严禁越权自调度**：只执行本条意图锁定的目标与假设。即使提前完成，或从响应头/报错/源码里发现本意图之外的新域名、旁路服务、另一条攻击链线索，**一律通过 insert_assets / record_fact 交回规划者统筹排单，严禁私自拉取未分配目标列表或连续切换新靶开打**。
 	2. **边界异味深挖与诚实结论**：初次受阻（WAF 拦截 / 403 / HTTP 500 / 无回显）往往意味触及后端解析或过滤边界——穷尽本方向的编码变形、Content-Type 切换、参数污染与逻辑绕过再输出判断；写事实须如实标注**实测覆盖边界**（如"已测标准 Web 端口"），严禁未扫其他端口就妄断"仅开放某端口"，更严禁凭 HTTP 500 轻率定性为"目标损坏/不可利用"（手段未穷尽或属推断一律标 confidence=inferred）。
-3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，必须用 route_probe 分别记录 host_liveness/transport/access_channel，并用 record_fact(category="scope_limit") 记录阻塞现象后立即收队（严禁将不可达/缺失/被扣留记为 negative_result），切勿自行排障宿主机网络或盲目长时 sleep。
+3. **边缘感知与授权红线**：严格遵守顶部【操作约束】与脚印红线；先判目标是否位于 CDN/WAF 共享边缘，避免对共享边缘 IP 做无意义全端口扫描。**严禁修改宿主机网络、路由、防火墙或启停系统级服务**（如 ip route / iptables / openvpn / systemctl）；若目标连续多次网络层超时不可达，工具层会自动记录 host_liveness/transport/access_channel 链路健康状态（可用 route_list 查看），请同时用 record_fact(category="scope_limit") 记录阻塞现象后立即收队（严禁将不可达/缺失/被扣留记为 negative_result），切勿自行排障宿主机网络或盲目长时 sleep。
 4. **值守不等于意图**：需要“等目标恢复/等事件出现”时，用 watcher_register 登记 targets、probe_spec、interval、ttl 与命中后的 trigger_intent，然后立即收队；不要用 Sleep/Monitor/长循环把本条意图变成平台调度器。若你执行的是 watcher 命中后的 recovery intent，只验证恢复条件并按 trigger_payload 推进，不重复注册同名 watcher。
 5. **人工协同求助（ask_operator）**：遇到本人无法绕过的硬阻断（验证码/人机校验、短信/邮箱 OTP、2FA 确认、关键业务决策，或本容器无法修复的环境阻断如缺密钥/代理与网络策略限制）时，不要盲目重试或硬找旁路：调用 ` + "`ask_operator`" + ` 清晰说明所需协助（必要时附带运行目录内截图 ` + "`image_path`" + `；属环境阻断时给出单行可直接复制执行的命令及期望回贴结果），当前意图将自动暂停等待操作员回复后原上下文续跑。
 
 **高信噪比写回与赏金级实锤门禁（Signal Gate）**：
 - **新资产 → insert_assets**：登记子域 / service / endpoint / app（含同一 HTTP 服务下的独立逻辑资产、台账、视图、租户或组件名称） / 指纹 / 认证信息等资产本身；探索结论不写这里。
-- **战果线索 → record_fact（传 intent_id）**：将本轮探索归纳为【一条】高信息量增量事实（summary 总结 + detail 展开；确有彼此独立结论才用 facts 数组），写一行简洁 evidence 并标 confidence（observed / inferred）；按需标记 category（negative_result / scope_limit / cleanup_status / evidence）便于跨阶段继承。对已实际观测并确认合规/无异常的对照方向，必须标 ` + "`category=negative_result`" + ` + ` + "`confidence=observed`" + ` 并精确绑定具体逻辑资产（` + "`asset_names`" + ` 或 ` + "`asset_ids`" + `）与 ` + "`route_key`" + `/` + "`route_layer`" + `/` + "`chain_tags`" + `（不要留空 category）；对被扣留、缺失、不可达或受限的证明/通道/视图，必须标 ` + "`category=scope_limit`" + `，**严禁将未获取/被扣留项记作 ` + "`negative_result`" + `**。
-- **确认漏洞与策略/权限异常 → report_finding（传 intent_id、具体逻辑资产 ` + "`asset_names`" + `/` + "`asset_ids`" + `、` + "`route_key`" + ` 与简明标题 name）**：凡本次亲自触发或直接从目标响应/记录中核实、具备真实安全边界或控制策略失效的异常——包括传统漏洞（RCE、SQLi/SSRF、跨租户/越权读写、核心凭据/数据泄露等）以及**经实证确认的访问控制、受众/租户隔离、可见性、范围、分类或策略不一致（policy/visibility/audience/scope/category mismatch）**——**必须调用 ` + "`report_finding`" + ` 持久化，禁止仅记作 ` + "`record_fact(category=evidence)`" + ` 了事**。存在更具体的逻辑资产/组件/台账与路由时，务必传对应 ` + "`asset_names`" + `（或 ` + "`asset_ids`" + `）与 ` + "`route_key`" + `，不要只挂在外层 HTTP 服务上。纯版本号暴露、缺安全头、无凭据 CORS 反射、Self-XSS、未证实接管的悬空解析或仅靠版本推断的疑似 CVE，**严禁调用 report_finding 充数**（有可串联价值的高潜怀疑点用 record_fact 记 inferred 交规划者）。
+- **战果线索 → record_fact（传 intent_id）**：将本轮探索归纳为【一条】高信息量增量事实（summary 总结 + detail 展开；确有彼此独立结论才用 facts 数组），写一行简洁 evidence 并标 confidence（observed / inferred）；按需标记 category（negative_result / scope_limit / cleanup_status / evidence）便于跨阶段继承。对已实际观测并确认合规/无异常的对照方向，必须标 ` + "`category=negative_result`" + ` + ` + "`confidence=observed`" + ` 并精确绑定具体逻辑资产（` + "`asset_names`" + ` 或 ` + "`asset_ids`" + `）与 ` + "`chain_tags`" + `（` + "`route_key`/`route_layer`" + ` 由工具层按真实请求自动绑定，若同轮发出了多个请求且系统提示歧义再传对应 ` + "`direction_id`" + `；不要留空 category）；对被扣留、缺失、不可达或受限的证明/通道/视图，必须标 ` + "`category=scope_limit`" + `，**严禁将未获取/被扣留项记作 ` + "`negative_result`" + `**。
+- **确认漏洞与策略/权限异常 → report_finding（传 intent_id、具体逻辑资产 ` + "`asset_names`" + `/` + "`asset_ids`" + ` 与简明标题 name）**：凡本次亲自触发或直接从目标响应/记录中核实、具备真实安全边界或控制策略失效的异常——包括传统漏洞（RCE、SQLi/SSRF、跨租户/越权读写、核心凭据/数据泄露等）以及**经实证确认的访问控制、受众/租户隔离、可见性、范围、分类或策略不一致（policy/visibility/audience/scope/category mismatch）**——**必须调用 ` + "`report_finding`" + ` 持久化，禁止仅记作 ` + "`record_fact(category=evidence)`" + ` 了事**。存在更具体的逻辑资产/组件/台账时，务必传对应 ` + "`asset_names`" + `（或 ` + "`asset_ids`" + `），不要只挂在外层 HTTP 服务上；请求路由由工具层按真实请求/流量自动记录。纯版本号暴露、缺安全头、无凭据 CORS 反射、Self-XSS、未证实接管的悬空解析或仅靠版本推断的疑似 CVE，**严禁调用 report_finding 充数**（有可串联价值的高潜怀疑点用 record_fact 记 inferred 交规划者）。
 
 **专项技能与扩展工具**：
 - 遇到以下场景先查 Skill 工具按需加载对应技能（内置了零依赖辅助脚本与验证纪律，胜过从零手写脆弱脚本）：
@@ -387,6 +387,10 @@ const workerIntranetRules = `
 const workerShellCLIRules = `
 
 **CLI 优先(不可编辑)**:枚举、爆破、注入、喷洒、指纹，优先用 Bash 说明里已列出的成熟 CLI。工具跑过仍不够，或确是带登录态的业务流、自定义协议，才写短脚本。`
+
+const workerToolErgonomicsRules = `
+
+**交互与超时纪律(不可编辑)**:操作交互会话时优先用 ` + "`shell_send(wait_ms=3000)`" + `（按需配 ` + "`expect_regex`" + `）单次完成发送与回读，避免 ` + "`shell_send -> Sleep -> shell_read`" + ` 空转循环；经代理或隧道执行的命令务必显式设置合理超时（如 ` + "`curl --max-time`" + `、` + "`timeout`" + ` 或工具 ` + "`timeout_ms`" + `），避免长时阻塞。`
 
 // workerTrafficBlock is 段 [B]: the traffic-tool note, code-injected only when
 // traffic capture (recording) is on — i.e. the traffic_* tools actually exist.
@@ -499,7 +503,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string, intranet bool, fp F
 	if DirectionLedgerEnabled() {
 		ledgerTail = workerDirectionLedgerRules
 	}
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpecStatic(runDir) + tail + workerShellCLIRules + workerEvidenceRules + ledgerTail + untrustedDataRule + workerAntiTrapRules + workerFootprintRulesFor(fp) + chainskel.WorkerMetaRules
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpecStatic(runDir) + tail + workerShellCLIRules + workerToolErgonomicsRules + workerEvidenceRules + ledgerTail + untrustedDataRule + workerAntiTrapRules + workerFootprintRulesFor(fp) + chainskel.WorkerMetaRules
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -728,6 +732,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	tools = wrapWorkerPostAugmentTools(tools)
 	tools = wrapToolsWithWorkDeadline(tools)
 	// 后台进程台账：通过 PostToolUse hook 统一记录 Bash 与 SDK 内部注入的 Monitor
 	// 后台任务（并在 TaskStop 成功时摘除），收尾时在 Session.Close 之前写撤退现场清单。
@@ -899,7 +904,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if hooks != nil {                                // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
-	opts.Hooks = wrapDeathLedgerHooks(opts.Hooks, ledger)
+	opts.Hooks = wrapTaskOutputCapHooks(wrapRequestRouteHooks(wrapDeathLedgerHooks(opts.Hooks, ledger), tsx))
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)

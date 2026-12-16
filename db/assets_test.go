@@ -1137,3 +1137,136 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
 	}
 }
+
+// TestHistoricalPrivateAssetIsolationAndPublicSharing verifies that:
+//   - RFC1918 private-IP scope rules isolate unrelated historical task assets
+//     (preventing reused lab IPs like 192.168.111.20 from leaking across tasks),
+//     while preserving assets belonging to the current task or its direct source tasks.
+//   - engagement_profile='ctf_lab' isolates all unrelated historical assets
+//     even on domain scopes, while keeping current/direct-source/linked assets visible.
+func TestHistoricalPrivateAssetIsolationAndPublicSharing(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	histTask, err := d.CreateTask("hist lab", "old scan", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcTask, err := d.CreateTask("direct source lab", "source scan", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curPrivateTask, err := d.CreateTask("current private ip", "scan private host", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctfTask, err := d.CreateTaskWithOptions("current ctf lab", "ctf goal", TaskCreateOptions{
+		EngagementProfile: ProfileCTFLab,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = d.DeleteTask(histTask.ID)
+		_ = d.DeleteTask(srcTask.ID)
+		_ = d.DeleteTask(curPrivateTask.ID)
+		_ = d.DeleteTask(ctfTask.ID)
+	})
+	if _, err := d.Exec(`INSERT INTO task_relations(task_id, source_task_id) VALUES ($1,$2)`, curPrivateTask.ID, srcTask.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	stamp := time.Now().UnixNano()
+	marker := fmt.Sprintf("iso%d", stamp)
+	privIP := "192.168.111.20"
+	srcPrivIP := "192.168.111.21"
+	ctfDomain := fmt.Sprintf("ctf%d.invalid", stamp)
+
+	// Insert historical asset on reused private IP 192.168.111.20 owned only by histTask,
+	// a source-task asset on 192.168.111.21 owned by srcTask, and a historical domain
+	// asset under ctfDomain owned only by histTask vs ctfTask.
+	var histPrivID, srcPrivID, histCtfID, ownCtfID int64
+	if err := d.QueryRow(`INSERT INTO assets(type,ip,page_title,task_ids,last_seen)
+		VALUES ('ip',$1,$2,ARRAY[$3]::bigint[],now()) RETURNING id`,
+		privIP, marker, histTask.ID).Scan(&histPrivID); err != nil {
+		t.Fatalf("insert hist priv: %v", err)
+	}
+	if err := d.QueryRow(`INSERT INTO assets(type,ip,page_title,task_ids,last_seen)
+		VALUES ('ip',$1,$2,ARRAY[$3]::bigint[],now()) RETURNING id`,
+		srcPrivIP, marker, srcTask.ID).Scan(&srcPrivID); err != nil {
+		t.Fatalf("insert src priv: %v", err)
+	}
+	if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,page_title,task_ids,last_seen)
+		VALUES ('subdomain',$1,$2,$3,ARRAY[$4]::bigint[],now()) RETURNING id`,
+		"old."+ctfDomain, ctfDomain, marker, histTask.ID).Scan(&histCtfID); err != nil {
+		t.Fatalf("insert hist ctf: %v", err)
+	}
+	if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,page_title,task_ids,last_seen)
+		VALUES ('subdomain',$1,$2,$3,ARRAY[$4]::bigint[],now()) RETURNING id`,
+		"live."+ctfDomain, ctfDomain, marker, ctfTask.ID).Scan(&ownCtfID); err != nil {
+		t.Fatalf("insert own ctf: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE id=ANY($1::bigint[])`, []int64{histPrivID, srcPrivID, histCtfID, ownCtfID})
+	})
+
+	if _, err := assets.AddAgentScope(curPrivateTask.ID, "cidr", "192.168.111.0/24", "private lab range", "seed"); err != nil {
+		t.Fatalf("AddAgentScope private cidr: %v", err)
+	}
+	if _, err := assets.AddAgentScope(ctfTask.ID, "root_domain", ctfDomain, "ctf domain", "seed"); err != nil {
+		t.Fatalf("AddAgentScope ctf domain: %v", err)
+	}
+
+	// Private IP scope must exclude unrelated histTask asset while keeping direct source asset.
+	privGot, err := assets.QueryDSLInScope(marker, "", curPrivateTask.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privIDs := map[int64]bool{}
+	for _, a := range privGot {
+		privIDs[a.ID] = true
+	}
+	if privIDs[histPrivID] {
+		t.Fatalf("unrelated historical private IP asset %d leaked into QueryDSLInScope", histPrivID)
+	}
+	if !privIDs[srcPrivID] {
+		t.Fatalf("direct source private IP asset %d missing from QueryDSLInScope", srcPrivID)
+	}
+	byIDPriv, err := assets.GetByIDsInScope(curPrivateTask.ID, []int64{histPrivID, srcPrivID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byIDPriv) != 1 || byIDPriv[0].ID != srcPrivID {
+		t.Fatalf("GetByIDsInScope private isolation failed: got %+v, want only %d", byIDPriv, srcPrivID)
+	}
+	covPriv, err := assets.TaskCoverageWithSources(curPrivateTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if covPriv.Denominator != 1 {
+		t.Fatalf("TaskCoverageWithSources private denominator = %d, want 1 (only direct source asset)", covPriv.Denominator)
+	}
+
+	// ctf_lab profile must isolate even domain-scoped historical assets from unrelated tasks.
+	ctfGot, err := assets.QueryDSLInScope(marker, "", ctfTask.ID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctfIDs := map[int64]bool{}
+	for _, a := range ctfGot {
+		ctfIDs[a.ID] = true
+	}
+	if ctfIDs[histCtfID] {
+		t.Fatalf("unrelated historical asset %d leaked into ctf_lab QueryDSLInScope", histCtfID)
+	}
+	if !ctfIDs[ownCtfID] {
+		t.Fatalf("current ctf_lab asset %d missing from QueryDSLInScope", ownCtfID)
+	}
+	covCTF, err := assets.TaskCoverageWithSources(ctfTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if covCTF.Denominator != 1 {
+		t.Fatalf("TaskCoverageWithSources ctf_lab denominator = %d, want 1", covCTF.Denominator)
+	}
+}

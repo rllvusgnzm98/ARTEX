@@ -1837,6 +1837,8 @@ CREATE TABLE IF NOT EXISTS direction_ledger (
     asset_ids             JSONB NOT NULL DEFAULT '[]'::jsonb,
     route_key             TEXT NOT NULL DEFAULT '',
     route_layer           TEXT NOT NULL DEFAULT '',
+    origin                TEXT NOT NULL DEFAULT 'intent'
+        CHECK (origin IN ('intent','request','observed')),
     question              TEXT NOT NULL DEFAULT '',
     intent_id             BIGINT NOT NULL DEFAULT 0,
     observation           TEXT NOT NULL DEFAULT ''
@@ -1855,4 +1857,5 @@ CREATE INDEX IF NOT EXISTS idx_direction_ledger_exp
     ON direction_ledger(exploration_id, id);
 CREATE INDEX IF NOT EXISTS idx_direction_ledger_exp_intent
     ON direction_ledger(exploration_id, intent_id);
+ALTER TABLE direction_ledger ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'intent' CHECK (origin IN ('intent','request','observed'));
 

@@ -616,6 +616,49 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 	)
 }
 
+type listAssetItem struct {
+	*db.Asset
+	HistoricalUnverified bool `json:"historical_unverified,omitempty"`
+}
+
+func (t *ToolSet) listContextTaskIDs() map[int64]bool {
+	if t.taskID <= 0 {
+		return nil
+	}
+	ids := map[int64]bool{t.taskID: true}
+	if t.ts != nil {
+		if sources, err := t.ts.DirectSourceStores(); err == nil {
+			for _, src := range sources {
+				if src.Task.TaskID > 0 {
+					ids[src.Task.TaskID] = true
+				}
+			}
+		}
+	}
+	if t.as != nil {
+		if scopes, err := t.as.ListTaskScopeWithSources(t.taskID); err == nil {
+			for _, sc := range scopes {
+				if sc.TaskID > 0 {
+					ids[sc.TaskID] = true
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func assetInContextTasks(a *db.Asset, contextTaskIDs map[int64]bool) bool {
+	if a == nil || len(contextTaskIDs) == 0 {
+		return true
+	}
+	for _, tid := range a.TaskIDs {
+		if contextTaskIDs[tid] {
+			return true
+		}
+	}
+	return false
+}
+
 // listAssets lets an agent query the asset table.
 func (t *ToolSet) listAssets() actool.CoreTool {
 	return readTool(
@@ -665,10 +708,25 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("DSL 错误: " + err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"count":  len(assets),
-				"assets": assets,
-			})
+			contextTaskIDs := t.listContextTaskIDs()
+			items := make([]listAssetItem, 0, len(assets))
+			hasHistoricalUnverified := false
+			for _, asset := range assets {
+				item := listAssetItem{Asset: asset}
+				if t.taskID > 0 && !assetInContextTasks(asset, contextTaskIDs) {
+					item.HistoricalUnverified = true
+					hasHistoricalUnverified = true
+				}
+				items = append(items, item)
+			}
+			resp := map[string]any{
+				"count":  len(items),
+				"assets": items,
+			}
+			if hasHistoricalUnverified {
+				resp["warning"] = "部分返回资产标记为 historical_unverified=true（来自其他历史任务，未在本任务或直接来源任务中实测）。利用前请先做实时探测验证其当前存活与可达性。"
+			}
+			return jsonResult(resp)
 		},
 	)
 }
@@ -752,7 +810,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.listFacts(), t.listCompanies(),
 		// engagement governance：worker 必须回写链路证据、制品来源与覆盖结论；
 		// planner 负责开/关 hypothesis，worker 可追加证据与成本。
-		t.routeProbe(), t.routeList(),
+		t.routeList(),
 		t.watcherRegister(), t.watcherUpdate(), t.watcherList(),
 		t.artifactRegister(), t.artifactOrigin(), t.artifactList(), t.artifactCleanup(),
 		t.coverageUpdate(), t.coverageList(), t.coverageSeed(),

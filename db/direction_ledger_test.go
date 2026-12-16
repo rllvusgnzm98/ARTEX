@@ -267,3 +267,102 @@ func TestDirectionLedgerDismissStaleRouteNegativesForFinding(t *testing.T) {
 		t.Fatalf("expected unrelated negative #%d to remain active, got %+v (err=%v)", unrelatedNegID, keepNode, err)
 	}
 }
+
+func TestDirectionLedgerOriginPromotionAndConflictCleanup(t *testing.T) {
+	d := reliabilityTestDB(t)
+	task, err := d.CreateTask("direction origin promotion", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+
+	store := d.Exploration(task.ExplorationID)
+	ctx := context.Background()
+
+	// 1. Auto-recorded request direction starts with origin='request'.
+	reqDir, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:     task.ID,
+		RouteKey:   "GET fixture:8788/fixture/views/archive/index",
+		RouteLayer: RouteLayerAccess,
+		Origin:     DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqDir.Origin != DirectionOriginRequest {
+		t.Fatalf("reqDir.Origin = %q, want %q", reqDir.Origin, DirectionOriginRequest)
+	}
+
+	// 2. Promote request direction in-place to observed with logical_asset + asset_ids.
+	promoted, err := store.PromoteRequestDirectionCtx(ctx, reqDir.ID, "archive", []int64{101}, "Check archive index", DirectionOriginObserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted.ID != reqDir.ID || promoted.Origin != DirectionOriginObserved || promoted.LogicalAsset != "archive" {
+		t.Fatalf("unexpected promoted entry: %+v", promoted)
+	}
+	if len(promoted.AssetIDs) != 1 || promoted.AssetIDs[0] != 101 {
+		t.Fatalf("unexpected promoted AssetIDs: %v", promoted.AssetIDs)
+	}
+
+	// 3. Re-registering with Origin=request must never downgrade observed/intent back to request.
+	noDowngrade, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:       task.ID,
+		LogicalAsset: "archive",
+		RouteKey:     "GET fixture:8788/fixture/views/archive/index",
+		RouteLayer:   RouteLayerAccess,
+		Origin:       DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noDowngrade.Origin != DirectionOriginObserved {
+		t.Fatalf("expected origin not downgraded, got %q", noDowngrade.Origin)
+	}
+
+	// 4. Promoting an observed entry with a different logical asset splits cleanly instead of overwriting.
+	splitDir, err := store.PromoteRequestDirectionCtx(ctx, promoted.ID, "south", []int64{102}, "Check south view", DirectionOriginObserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if splitDir.ID == promoted.ID || splitDir.LogicalAsset != "south" {
+		t.Fatalf("expected split direction for south, got %+v", splitDir)
+	}
+	stillArchive, err := store.GetDirectionCtx(ctx, promoted.ID)
+	if err != nil || stillArchive == nil || stillArchive.LogicalAsset != "archive" {
+		t.Fatalf("expected original direction to remain archive, got %+v (err=%v)", stillArchive, err)
+	}
+
+	// 5. Conflict cleanup: promoting an unbound request row onto an already-bound (logical_asset, route) merges and removes redundant request row.
+	existingBound, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:       task.ID,
+		LogicalAsset: "audit",
+		AssetIDs:     []int64{201},
+		RouteKey:     "GET fixture:8788/fixture/views/audit/audit-receipt",
+		RouteLayer:   RouteLayerAccess,
+		Origin:       DirectionOriginIntent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redundantReq, err := store.RegisterDirectionCtx(ctx, RegisterDirectionInput{
+		TaskID:     task.ID,
+		RouteKey:   "GET fixture:8788/fixture/views/audit/audit-receipt",
+		RouteLayer: RouteLayerAccess,
+		Origin:     DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := store.PromoteRequestDirectionCtx(ctx, redundantReq.ID, "audit", []int64{202}, "Audit receipt check", DirectionOriginObserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.ID != existingBound.ID || merged.Origin != DirectionOriginObserved || len(merged.AssetIDs) != 2 {
+		t.Fatalf("expected merged existingBound #%d, got %+v", existingBound.ID, merged)
+	}
+	deletedReq, err := store.GetDirectionCtx(ctx, redundantReq.ID)
+	if err != nil || deletedReq != nil {
+		t.Fatalf("expected redundant unbound request row #%d to be deleted, got %+v (err=%v)", redundantReq.ID, deletedReq, err)
+	}
+}

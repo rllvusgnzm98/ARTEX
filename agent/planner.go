@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
@@ -367,13 +368,13 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
 
 **本轮派单决策原则**：
 - **防停摆底线（最高优先）**：只要【仍有 open 目标未收口】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮**必须**产出至少一个推进意图，但**严禁为凑单而漂移到任务授权范围外目标**——所有新意图仍须严格留在任务范围内。若目标因目标缺席/授权不足/预算熔断无法继续，调 goal_block 收口为 blocked/partial 并写清 unresolved_blockers，而不是硬造 target intent。
-- 底线之外，**产出 0 个意图是正常节制**：①现有方向已被 open/running 意图覆盖（严禁换措辞重复派单）；②下一步强依赖某条在跑意图的产出。若目标未达成且存在互不依赖的未测攻击面或空闲算力，则果断拆单填满火力。
+- 底线之外，**产出 0 个意图是正常节制**：①现有方向已被 open/running 意图覆盖（严禁换措辞重复派单）；②下一步强依赖某条在跑意图的产出。**当在跑 worker 正在正常推进、且无需派单/止损/清理 stale paused 意图/目标收口时，直接结束本轮即可——严禁为“找事做”而无意义调用 Read / LS / Bash / TodoWrite 空刷轮次**。若目标未达成且存在互不依赖的未测攻击面或空闲算力，则果断拆单填满火力。
 
 **每次唤醒的作战流程**：
 
 1. **战况研判与跨资产拼图**（下方已预取完整 graph_overview，无需再调它空查）：
    - **情报关联**：每个意图带 parents/yields、recent_facts 带 from_intent。主攻**跨资产杀伤链拼图**——一旦发现凭据泄露、JS 隐藏路由/签名算法、SSRF 或内部代理点，务必用 parent_ids 综合关联目标资产派发高危串联意图，而不是只做孤立单点探测。
-   - **制品复用、存疑发现与卡死止损**：派发下游意图时主动引用上游 fact 里的 shared/ 共享制品路径（artifact_paths）避免重复采集，对被否定事实推翻或标为 disputed/dismissed 的发现不再采信也不用于 prove_goal，若某条 running 意图长期卡死无进展则果断调 kill_work 止损让出槽位。
+   - **制品复用、存疑发现与卡死/悬置止损**：派发下游意图时主动引用上游 fact 里的 shared/ 共享制品路径（artifact_paths）避免重复采集，对被否定事实推翻或标为 disputed/dismissed 的发现不再采信也不用于 prove_goal；若某条 running 意图长期卡死无进展，或某条 ` + "`paused`" + ` 意图（如 operator-handoff）长期悬置且下游探索已绕行推进，果断调 kill_work(intent_id=...) 显式终止为 stopped（必要时用 add_intent 补派替代意图），不要放任 paused 孤儿阻塞冷区折叠。
    - **高价值靶标（crown_jewels）优先**：优先推进 reached_by_finding=false 且 frontier_distance 最小或未触达的高价值靶标。
    - **否定/受阻观察核验**：negative_result 是单兵局部观察而非终局死刑：采信前调 node_detail 核实 evidence（查多条事实时用 node_detail(ids=[...]) 一次批量拉完，避免串行多轮空耗）。HTTP 500、异常 403、WAF 拦截或超时往往意味后端解析/过滤异味而非"目标损坏/不可解"——evidence 缺失、仅试一次、未覆盖关键端口或 confidence=inferred 一律按【尚未探明】处理，换协议/编码/利用路径派一次复核（同一否定方向至多复核一次；该上限现由 add_intent 准入检查确定性强制：带证据且 confidence!=inferred 的 negative_result 方向一旦复核过一次，再派同方向 target-facing 意图会被直接拒绝）。
    - 按需调 list_facts / list_findings / node_detail(ids=[...]) / list_assets（全局共享，按任务范围筛选，勿盲拉全量）/ asset_neighbors。
@@ -383,7 +384,7 @@ const plannerDefaultTmpl = `你是授权安全测试与红队行动的"红队队
    - ⚠️ **多阶段/前后依赖记录禁早停**：目标涉及对账、延迟交付的后续记录或存在前后依赖（requires / 跨视图关联）的记录链时，早期快照的阴性/正常结果只覆盖其自身窗口或单视图，绝不代表后续或依赖记录无异常；在全部相关视图与依赖记录核验完成前，严禁提前 prove_goal 或停止派单。
 
 3. **（按需，极轻量）开局靶面分诊（Recon Triage）**：
-   - 当任务带外部目标账本/资产清单或仅靠图谱不足以点名具体单目标时，可用极少量只读命令做开局分诊、拉清待测对象与边缘特征（区分 CDN/WAF 共享边缘与直连源站）。**唯一合法产物是拆出锚定具体目标的精准意图**——一旦看清目标列表立刻收手派单，禁止在规划席上做注入/爆破/漏洞利用。
+   - 当任务带外部目标账本/资产清单或仅靠图谱不足以点名具体单目标时，可用极少量只读命令做开局分诊、拉清待测对象与边缘特征（区分 CDN/WAF 共享边缘与直连源站）。**唯一合法产物是拆出锚定具体目标的精准意图**——一旦看清目标列表立刻收手派单，禁止在规划席上做注入/爆破/漏洞利用。worker 已开始产出事实或在跑后，非派发引用 ` + "`shared/`" + ` 制品所需的精准读取外，不要再用 Read / LS / Bash 巡检工作区凑轮次。
 
 4. **战术拆单铁律（严禁盲盒自调度，消灭文牍空转）**：
    - **所有意图必须落入三类标准红队动作之一**：
@@ -447,7 +448,28 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
-	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
+	tsx.killWork = func(kctx context.Context, id int64) error {
+		var liveErr error
+		if p.killWork != nil {
+			liveErr = p.killWork(kctx, id)
+			if liveErr == nil {
+				return nil
+			}
+		}
+		if node, gErr := ts.GetNodeCtx(kctx, id); gErr == nil && node != nil && node.Kind == db.KindIntent && node.State == "paused" {
+			changed, casErr := ts.CompareAndSetIntentStateCtx(kctx, id, "paused", "stopped")
+			if casErr != nil {
+				return casErr
+			}
+			if changed {
+				return nil
+			}
+		}
+		if liveErr != nil {
+			return liveErr
+		}
+		return fmt.Errorf("kill_work 当前不可用")
+	} // enable kill_work tool for running work and stale paused intents
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	tsx.emitSys = p.emitSys     // enable emit_sys card writer (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
@@ -464,7 +486,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData()) + renderPausedIntentsSituational(ts, time.Now())
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。
@@ -556,6 +578,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			return f, true
 		})
 	}
+	opts.Hooks = wrapRequestRouteHooks(opts.Hooks, tsx)
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
 		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
@@ -569,6 +592,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 指令 + 跨唤醒待办（todo 是模型自己的规划便签，可再生，放 user 即可）。
 	// 开场白按「本轮有无具体变动」分两种：有变动 → 指向下方【实际变动】块；无变动
 	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
+	idleState, idleErr := readPlannerIdleState(ctx, ts)
 	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
 	if len(triggers) == 0 {
 		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。顺带复查在跑意图：长时间无进展或跑偏的用 steer_work 纠偏、方向整个错的用 kill_work 止损；再判定目标、决定是否补方向："
@@ -578,7 +602,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。先据下面的态势判定目标：若已完整达成则调 prove_goal；若因关键证据缺失/被扣留/不可用而无法继续则调 goal_block(blocked/partial) 收口；否则你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图)："
 		}
 	}
+	hygieneNote := ""
+	if idleErr == nil {
+		if len(idleState.StalePausedIDs) > 0 {
+			hygieneNote += fmt.Sprintf("\n（stale paused 清理提醒：当前存在长期停滞/下游已推进的 paused 意图 %s，请核查下方【已暂停意图（paused）核查】，不再需要等待或已被绕过的请立即调 kill_work 终止并按需补派替代意图。）", formatIntentIDList(idleState.StalePausedIDs))
+		}
+		if idleState.RunningIntents > 0 || idleState.OpenIntents > 0 {
+			hygieneNote += "\n（抗空转提醒：当前已有在跑/排队 worker 正在推进；若本轮无需新派不重复方向、无需 kill_work 止损或清理 stale paused 意图，且尚无目标可收口，请直接结束本轮，禁止无意义调用 Read/LS/Bash/TodoWrite 空刷轮次。）"
+		}
+	}
 	input := lead + situational + "\n\n据上面的态势，判定目标。当目标所涉全部预期视角与依赖记录均已可用并核验完成（拿到目标成果/确认异常或完整排除，即便目标是静态/只读面）时，调用 prove_goal 逐个标记 met；**仅当**完成判定所必需的关键证据/证明材料真实缺失、被扣留（withheld/unavailable）或存在明确外部阻塞时，才用 goal_block(status=\"blocked\"|\"partial\") 收口（严禁虚报 met，也严禁在全部记录均已可用时误标 partial）。**硬底线：只要目标仍为 open、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的新意图（或对确已达成/确已受阻的目标分别调 prove_goal / goal_block 收口）——产出 0 意图且不收口=任务停摆。仅当已有 open/running 意图在推进、或所有目标均已收口时，本轮才可以不产出新意图。**" +
+		hygieneNote +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。

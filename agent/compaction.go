@@ -47,7 +47,7 @@ type Compactor struct {
 	prov     llm.Provider
 	model    string
 	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
+	n, m     int           // minor / major thresholds (N=10, M=8)
 	maxGen   int           // max digest generation before freezing against churn
 	cooldown time.Duration // min gap between compactions per task (§7 60s)
 	maxDur   time.Duration // hard cap on one background compaction
@@ -64,7 +64,7 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 		prov:     prov,
 		model:    model,
 		params:   defaultColdParams(),
-		n:        20,
+		n:        10,
 		m:        8,
 		maxGen:   maxDigestGeneration,
 		cooldown: 60 * time.Second,

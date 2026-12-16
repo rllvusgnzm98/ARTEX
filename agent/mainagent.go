@@ -266,6 +266,7 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 		opts.Hooks = m.guardFn(taskID)
 	}
 	opts.Hooks = WrapMainAgentFence(opts.Hooks)
+	opts.Hooks = wrapRequestRouteHooks(opts.Hooks, tsx)
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx
 		// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still

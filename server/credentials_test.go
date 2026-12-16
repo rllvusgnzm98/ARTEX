@@ -809,3 +809,230 @@ func TestCredentialInheritAPIIdempotentRevokeAndNoParent(t *testing.T) {
 		t.Fatalf("无父任务响应体不应像 500: %s", raw)
 	}
 }
+
+func TestCredentialExtractHost(t *testing.T) {
+	cases := []struct {
+		name         string
+		host         string
+		source       string
+		wantHost     string
+		wantExplicit bool
+	}{
+		{
+			name:         "explicit IPv4",
+			host:         "192.168.52.20",
+			source:       "from 10.0.0.1",
+			wantHost:     "192.168.52.20",
+			wantExplicit: true,
+		},
+		{
+			name:         "explicit URL extracts hostname",
+			host:         "http://192.168.52.20:8080/login",
+			source:       "web panel",
+			wantHost:     "192.168.52.20",
+			wantExplicit: true,
+		},
+		{
+			name:         "explicit single-label hostname allowed",
+			host:         "DC01",
+			source:       "kerberoast",
+			wantHost:     "dc01",
+			wantExplicit: true,
+		},
+		{
+			name:         "parsed IPv4 from source",
+			source:       "ssh://192.168.52.20:22 /etc/shadow",
+			wantHost:     "192.168.52.20",
+			wantExplicit: false,
+		},
+		{
+			name:         "parsed IPv4 from prose source",
+			source:       "from 192.168.52.30 (PC1) SAM dump",
+			wantHost:     "192.168.52.30",
+			wantExplicit: false,
+		},
+		{
+			name:         "parsed URL host from source",
+			source:       "http://portal.corp.local:8080/config.php",
+			wantHost:     "portal.corp.local",
+			wantExplicit: false,
+		},
+		{
+			name:         "parsed user@host from source",
+			source:       "ssh ops@app01.internal",
+			wantHost:     "app01.internal",
+			wantExplicit: false,
+		},
+		{
+			name:         "file paths and extensions are ignored",
+			source:       "read config.php from /var/www/html/db.json",
+			wantHost:     "",
+			wantExplicit: false,
+		},
+		{
+			name:         "invalid IP octets ignored",
+			source:       "version 999.999.999.999",
+			wantHost:     "",
+			wantExplicit: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotHost, gotExplicit := extractCredentialHost(tc.host, tc.source)
+			if gotHost != tc.wantHost || gotExplicit != tc.wantExplicit {
+				t.Fatalf("extractCredentialHost(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.host, tc.source, gotHost, gotExplicit, tc.wantHost, tc.wantExplicit)
+			}
+		})
+	}
+}
+
+func TestCredentialToolSchemaGuidance(t *testing.T) {
+	s := &Server{}
+	tool := s.addCredentialTool()
+	desc := tool.Description()
+	for _, kw := range []string{"host_asset_id", "host", "register_session", "dual_account_verify", "verified"} {
+		if !strings.Contains(desc, kw) {
+			t.Fatalf("add_credential description should mention %q: %s", kw, desc)
+		}
+	}
+	schema := tool.InputSchema()
+	props, _ := schema["properties"].(map[string]any)
+	hostProp, ok := props["host"].(map[string]any)
+	if !ok || hostProp["type"] != "string" {
+		t.Fatalf("add_credential schema must define string host property: %#v", props["host"])
+	}
+	if _, ok := props["host_asset_id"].(map[string]any); !ok {
+		t.Fatalf("add_credential schema missing host_asset_id property: %#v", props)
+	}
+}
+
+func TestCredentialAddAutoResolvesHostAssetID(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	task, err := m.CreateTaskWithOptions("cred auto host_asset_id", "fixture", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := mustTaskID(t, task.ID)
+	t.Cleanup(func() { _ = m.PG().DeleteTask(taskID) })
+
+	if _, err := m.Assets().AddAgentScope(taskID, "cidr", "10.20.30.0/24", "lab ip scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Assets().AddAgentScope(taskID, "root_domain", "corp.local", "lab domain scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	ipID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: "10.20.30.5", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subID, err := m.Assets().UpsertSubdomain(db.UpsertSubdomainReq{
+		Domain: "dc01.corp.local", TaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customID, err := m.Assets().UpsertIP(db.UpsertIPReq{IP: "10.20.30.88", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = m.PG().Exec(`DELETE FROM assets WHERE ip IN ('10.20.30.5','10.20.30.88','10.20.30.99') OR domain IN ('dc01.corp.local','corp.local')`)
+	})
+
+	cs := db.NewCredentialStore(m.PG(), []byte("cred-auto-resolve-test-master-key"))
+	s := &Server{credStore: cs, m: m}
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID})
+	tool := s.addCredentialTool()
+
+	addCred := func(payload map[string]any) (int64, map[string]any) {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		res, cerr := tool.Call(ctx, raw, &actool.ToolContext{})
+		if cerr != nil || res.IsError {
+			t.Fatalf("add_credential failed: err=%v res=%s", cerr, res.Flatten())
+		}
+		out := toolResultJSON(t, res)
+		cid := int64(out["credential_id"].(float64))
+		t.Cleanup(func() { _ = cs.Delete(context.Background(), cid) })
+		return cid, out
+	}
+
+	// 1. Resolve from explicit host (IPv4) via QueryDSLInScope.
+	cid1, out1 := addCred(map[string]any{
+		"username": "u1", "cred_type": db.CredPassword, "secret": "s1",
+		"source": "ssh password", "host": "10.20.30.5",
+	})
+	if got := int64(out1["host_asset_id"].(float64)); got != ipID {
+		t.Fatalf("explicit host IP resolved host_asset_id=%d, want %d", got, ipID)
+	}
+	if rec, _ := cs.Get(context.Background(), cid1); rec == nil || rec.HostAssetID != ipID {
+		t.Fatalf("stored HostAssetID=%v, want %d", rec, ipID)
+	}
+
+	// 2. Resolve from source when host omitted.
+	cid2, out2 := addCred(map[string]any{
+		"username": "u2", "cred_type": db.CredPassword, "secret": "s2",
+		"source": "ssh://10.20.30.5:22 /etc/shadow",
+	})
+	if got := int64(out2["host_asset_id"].(float64)); got != ipID {
+		t.Fatalf("source IPv4 resolved host_asset_id=%d, want %d", got, ipID)
+	}
+	if rec, _ := cs.Get(context.Background(), cid2); rec == nil || rec.HostAssetID != ipID {
+		t.Fatalf("stored HostAssetID=%v, want %d", rec, ipID)
+	}
+
+	// 3. Resolve from explicit hostname via QueryDSLInScope.
+	cid3, out3 := addCred(map[string]any{
+		"username": "u3", "cred_type": db.CredPassword, "secret": "s3",
+		"source": "winrm", "host": "dc01.corp.local",
+	})
+	if got := int64(out3["host_asset_id"].(float64)); got != subID {
+		t.Fatalf("hostname resolved host_asset_id=%d, want %d", got, subID)
+	}
+	if rec, _ := cs.Get(context.Background(), cid3); rec == nil || rec.HostAssetID != subID {
+		t.Fatalf("stored HostAssetID=%v, want %d", rec, subID)
+	}
+
+	// 4. Explicit host_asset_id takes precedence over host/source.
+	cid4, out4 := addCred(map[string]any{
+		"username": "u4", "cred_type": db.CredPassword, "secret": "s4",
+		"source": "10.20.30.5", "host": "10.20.30.5", "host_asset_id": customID,
+	})
+	if got := int64(out4["host_asset_id"].(float64)); got != customID {
+		t.Fatalf("explicit host_asset_id overridden: got %d, want %d", got, customID)
+	}
+	if rec, _ := cs.Get(context.Background(), cid4); rec == nil || rec.HostAssetID != customID {
+		t.Fatalf("stored HostAssetID=%v, want %d", rec, customID)
+	}
+
+	// 5. In-scope IP not yet in assets gets created via UpsertIP.
+	cid5, out5 := addCred(map[string]any{
+		"username": "u5", "cred_type": db.CredPassword, "secret": "s5",
+		"source": "rdp", "host": "10.20.30.99",
+	})
+	got5, _ := out5["host_asset_id"].(float64)
+	if got5 <= 0 {
+		t.Fatalf("expected in-scope new IP to be upserted and resolved, got %#v", out5)
+	}
+	if rec, _ := cs.Get(context.Background(), cid5); rec == nil || rec.HostAssetID != int64(got5) {
+		t.Fatalf("stored HostAssetID=%v, want %v", rec, got5)
+	}
+
+	// 6. Out-of-scope IP in source must NOT create or attach an out-of-scope asset.
+	cid6, out6 := addCred(map[string]any{
+		"username": "u6", "cred_type": db.CredPassword, "secret": "s6",
+		"source": "external 192.0.2.99",
+	})
+	if out6["host_asset_id"] != nil {
+		t.Fatalf("out-of-scope IP must not resolve host_asset_id: %#v", out6)
+	}
+	if rec, _ := cs.Get(context.Background(), cid6); rec == nil || rec.HostAssetID != 0 {
+		t.Fatalf("out-of-scope IP must leave HostAssetID=0: %+v", rec)
+	}
+}

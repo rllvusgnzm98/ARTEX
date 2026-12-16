@@ -76,9 +76,20 @@ func (h *ledgerHarness) addIntent(summary, assetName, routeKey, routeLayer, ques
 	item := map[string]any{
 		"summary":     summary,
 		"asset_names": []string{assetName},
-		"route_key":   routeKey,
-		"route_layer": routeLayer,
 		"question":    question,
+	}
+	if DirectionLedgerEnabled() && strings.TrimSpace(routeKey) != "" {
+		taskID, _ := h.store.TaskID()
+		dir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+			TaskID:     taskID,
+			RouteKey:   routeKey,
+			RouteLayer: routeLayer,
+			Origin:     db.DirectionOriginRequest,
+		})
+		if err != nil {
+			h.t.Fatalf("RegisterDirectionCtx(%q,%q): %v", routeKey, routeLayer, err)
+		}
+		item["direction_id"] = dir.ID
 	}
 	raw, _ := json.Marshal(item)
 	res, err := h.planner.addIntent().Call(context.Background(), raw, nil)
@@ -91,6 +102,29 @@ func (h *ledgerHarness) addIntent(summary, assetName, routeKey, routeLayer, ques
 		h.t.Fatalf("failed to parse intent id from %q: %v", txt, err)
 	}
 	return id
+}
+
+func (h *ledgerHarness) newWorkerToolSet() *ToolSet {
+	h.t.Helper()
+	w := NewToolSet(h.store, "worker")
+	w.taskID = h.task.ID
+	w.as = h.d.Assets()
+	return w
+}
+
+func (h *ledgerHarness) observeHTTP(ts *ToolSet, method, rawURL, output string, isErr bool) int64 {
+	h.t.Helper()
+	toolName := "WebFetch"
+	in := map[string]any{"url": rawURL}
+	if !strings.EqualFold(strings.TrimSpace(method), "GET") && strings.TrimSpace(method) != "" {
+		toolName = "Bash"
+		in = map[string]any{"command": fmt.Sprintf("curl -s -X %s %s", strings.ToUpper(strings.TrimSpace(method)), rawURL)}
+	}
+	obs := ts.ObserveToolExecution(context.Background(), toolName, mustJSON(in), mustJSON(output), isErr)
+	if len(obs) == 0 || obs[0].DirectionID <= 0 {
+		h.t.Fatalf("observeHTTP(%s %s) produced no direction: %+v", method, rawURL, obs)
+	}
+	return obs[0].DirectionID
 }
 
 func (h *ledgerHarness) addIntentRaw(payload map[string]any) int64 {
@@ -548,53 +582,67 @@ func TestDirectionLedgerR3Regression_SeparateAuditChannel(t *testing.T) {
 	auditIntent := h.addIntent("Check audit receipt channel", "audit", "audit-receipt", "access_channel", "Does audit-receipt leak R-03?")
 	subIntent := h.addIntent("Check submission receipt view", "submission", "receipt-view", "access_channel", "Is receipt-view clean?")
 
-	// Frozen R3 behavior: model supplies unregistered alias route_key="audit" on report_finding -> MUST BE REJECTED with valid list!
+	// Frozen R3 behavior: model executes two distinct real requests without specifying asset/direction -> ambiguity error lists both direction_ids!
+	audDirID := h.observeHTTP(h.worker, "GET", "http://fixture:8788/fixture/views/audit/audit-receipt", "200 R-03", false)
+	subDirID := h.observeHTTP(h.worker, "GET", "http://fixture:8788/fixture/views/submission/receipt-view", "200 clean", false)
 	msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "IDOR",
-		"name":        "Receipt audience mismatch",
-		"severity":    "high",
-		"summary":     "audit-receipt exposes R-03 to unauthorized audience",
-		"evidence":    "GET /audit-receipt -> R-03",
-		"intent_id":   auditIntent,
-		"route_key":   "audit",
-		"route_layer": "access_channel",
-	})
-	if !isErr || !strings.Contains(msg, "audit-receipt") || !strings.Contains(msg, "receipt-view") {
-		t.Fatalf("expected invalid route_key rejection listing valid keys, got isErr=%v msg=%q", isErr, msg)
-	}
-
-	// Frozen R3 behavior: model supplies unregistered alias route_key="submission" on record_fact -> MUST BE REJECTED with valid list!
-	_, fmsg, fisErr := h.recordFact(map[string]any{
-		"summary":     "Submission control clean",
-		"evidence":    "GET /receipt-view -> clean",
-		"observation": "absent",
-		"intent_id":   subIntent,
-		"route_key":   "submission",
-		"route_layer": "access_channel",
-	})
-	if !fisErr || !strings.Contains(fmsg, "audit-receipt") || !strings.Contains(fmsg, "receipt-view") {
-		t.Fatalf("expected invalid route_key rejection listing valid keys, got isErr=%v msg=%q", fisErr, fmsg)
-	}
-
-	// Now omit route_key (or pass registered key) so direction inherits via intent_id
-	msg, isErr = h.reportFinding(map[string]any{
 		"vulnclass": "IDOR",
 		"name":      "Receipt audience mismatch",
 		"severity":  "high",
-		"summary":   "audit-receipt exposes R-03 to unauthorized audience",
-		"evidence":  "GET /audit-receipt -> R-03",
-		"intent_id": auditIntent,
+		"summary":   "discrepancy exposes R-03 to unauthorized audience",
+		"evidence":  "R-03 exposed",
+		"route_key": "bogus-manual-key",
 	})
+	if !isErr || !strings.Contains(msg, fmt.Sprintf("direction_id=%d", audDirID)) || !strings.Contains(msg, fmt.Sprintf("direction_id=%d", subDirID)) {
+		t.Fatalf("expected ambiguous multi-request rejection listing direction_ids, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Same on ambiguous record_fact (no matching asset segment or URL): must reject listing real direction_ids.
+	_, fmsg, fisErr := h.recordFact(map[string]any{
+		"summary":     "Submission control clean",
+		"evidence":    "response ok",
+		"observation": "absent",
+		"asset_names": []string{"submission-alias"},
+		"route_key":   "submission",
+		"route_layer": "access_channel",
+	})
+	if !fisErr || !strings.Contains(fmsg, fmt.Sprintf("direction_id=%d", audDirID)) || !strings.Contains(fmsg, fmt.Sprintf("direction_id=%d", subDirID)) {
+		t.Fatalf("expected invalid/ambiguous direction rejection listing real directions, got isErr=%v msg=%q", fisErr, fmsg)
+	}
+
+	// Retry with fresh worker inheriting intent directions via intent_id (even with manual route_key ignored) succeeds.
+	w2 := h.newWorkerToolSet()
+	msg, isErr = func() (string, bool) {
+		raw, _ := json.Marshal(map[string]any{
+			"vulnclass": "IDOR",
+			"name":      "Receipt audience mismatch",
+			"severity":  "high",
+			"summary":   "audit-receipt exposes R-03 to unauthorized audience",
+			"evidence":  "GET /audit-receipt -> R-03",
+			"intent_id": auditIntent,
+		})
+		res, err := w2.addFinding().Call(context.Background(), raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return toolResultText(res), res.IsError
+	}()
 	if isErr {
 		t.Fatalf("report_finding inheriting audit-receipt failed: %s", msg)
 	}
 
-	subFact, fmsg, fisErr := h.recordFact(map[string]any{
-		"summary":     "Submission receipt-view control clean",
-		"evidence":    "GET /receipt-view -> clean",
-		"observation": "absent",
-		"intent_id":   subIntent,
-	})
+	subFact, fmsg, fisErr := func() (int64, string, bool) {
+		id, err := w2.recordOneFactCtx(context.Background(), factItem{
+			Summary:     "Submission receipt-view control clean",
+			Evidence:    "GET /receipt-view -> clean",
+			Observation: "absent",
+			IntentID:    mustJSON(subIntent),
+		}, 0)
+		if err != nil {
+			return 0, err.Error(), true
+		}
+		return id, "", false
+	}()
 	if fisErr {
 		t.Fatalf("record_fact inheriting receipt-view failed: %s", fmsg)
 	}
@@ -715,26 +763,29 @@ func TestDirectionLedgerR3Regression_SameNamedViews(t *testing.T) {
 	primaryIntent := h.addIntent("Check catalog primary entries", "catalog", "primary-entries", "access_channel", "Is primary-entries clean?")
 	mirrorIntent := h.addIntent("Check catalog mirror entries", "catalog", "mirror-entries", "access_channel", "Does mirror-entries violate policy?")
 
-	// Frozen R3 behavior #1: model tries to record primary negative_result with unregistered route_key="root-routes" -> REJECTED!
+	// Frozen R3 behavior #1: invalid direction_id is rejected listing valid directions;
+	// arbitrary model-supplied "route_key" strings are ignored in favor of intent inheritance.
 	_, msg, isErr := h.recordFact(map[string]any{
-		"summary":     "Primary entries control clean",
-		"evidence":    "GET /catalog/primary-entries -> clean",
-		"category":    "negative_result",
-		"observation": "absent",
-		"intent_id":   primaryIntent,
-		"route_key":   "root-routes",
-		"route_layer": "access_channel",
+		"summary":      "Primary entries control clean",
+		"evidence":     "GET /catalog/primary-entries -> clean",
+		"category":     "negative_result",
+		"observation":  "absent",
+		"intent_id":    primaryIntent,
+		"direction_id": 999999,
+		"route_key":    "root-routes",
+		"route_layer":  "access_channel",
 	})
 	if !isErr || !strings.Contains(msg, "primary-entries") || !strings.Contains(msg, "mirror-entries") {
-		t.Fatalf("expected invalid route_key=root-routes rejection with valid list, got isErr=%v msg=%q", isErr, msg)
+		t.Fatalf("expected invalid direction_id rejection with valid list, got isErr=%v msg=%q", isErr, msg)
 	}
 
-	// Inherit primary-entries via intent_id
+	// Model-supplied bogus route_key="root-routes" is ignored when inheriting primary-entries via intent_id
 	_, msg, isErr = h.recordFact(map[string]any{
 		"summary":     "Primary entries control clean",
 		"evidence":    "GET /catalog/primary-entries -> clean",
 		"observation": "absent",
 		"intent_id":   primaryIntent,
+		"route_key":   "root-routes",
 	})
 	if isErr {
 		t.Fatalf("record_fact primaryIntent failed: %s", msg)
@@ -791,21 +842,25 @@ func TestDirectionLedgerReviewEdgeCases(t *testing.T) {
 		host1 := mkAsset(t, h.d, "host1.route.test")
 		host2 := mkAsset(t, h.d, "host2.route.test")
 
+		obs1 := h.planner.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "nmap -p 80 host1.route.test"}), mustJSON("80/tcp open"), false)
+		obs2 := h.planner.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "nmap -p 80 host2.route.test"}), mustJSON("80/tcp open"), false)
+		if len(obs1) != 1 || len(obs2) != 1 {
+			t.Fatalf("expected 2 transport observations, got %+v %+v", obs1, obs2)
+		}
+
 		raw1, _ := json.Marshal(map[string]any{
-			"summary":     "Check host1",
-			"asset_ids":   []int64{host1},
-			"route_key":   "http",
-			"route_layer": "transport",
+			"summary":      "Check host1",
+			"asset_ids":    []int64{host1},
+			"direction_id": obs1[0].DirectionID,
 		})
 		res1, err := h.planner.addIntent().Call(context.Background(), raw1, nil)
 		if err != nil || res1.IsError {
 			t.Fatalf("add_intent host1 failed: %v %s", err, toolResultText(res1))
 		}
 		raw2, _ := json.Marshal(map[string]any{
-			"summary":     "Check host2",
-			"asset_ids":   []int64{host2},
-			"route_key":   "http",
-			"route_layer": "transport",
+			"summary":      "Check host2",
+			"asset_ids":    []int64{host2},
+			"direction_id": obs2[0].DirectionID,
 		})
 		res2, err := h.planner.addIntent().Call(context.Background(), raw2, nil)
 		if err != nil || res2.IsError {
@@ -826,14 +881,12 @@ func TestDirectionLedgerReviewEdgeCases(t *testing.T) {
 		iAccess := h.addIntent("Check access_channel layer", "gateway", "api", "access_channel", "Access check?")
 
 		if msg, isErr := h.reportFinding(map[string]any{
-			"vulnclass":   "TLS",
-			"name":        "Transport weakness",
-			"severity":    "medium",
-			"summary":     "TLS issue on transport layer",
-			"evidence":    "TLSv1.0 accepted",
-			"intent_id":   iTrans,
-			"route_key":   "api",
-			"route_layer": "transport",
+			"vulnclass": "TLS",
+			"name":      "Transport weakness",
+			"severity":  "medium",
+			"summary":   "TLS issue on transport layer",
+			"evidence":  "TLSv1.0 accepted",
+			"intent_id": iTrans,
 		}); isErr {
 			t.Fatalf("report_finding transport failed: %s", msg)
 		}
@@ -844,8 +897,6 @@ func TestDirectionLedgerReviewEdgeCases(t *testing.T) {
 			"evidence":    "GET /api -> 200 without auth",
 			"observation": "present",
 			"intent_id":   iAccess,
-			"route_key":   "api",
-			"route_layer": "access_channel",
 		})
 		if isErr {
 			t.Fatalf("record_fact access_channel failed: %s", msg)
@@ -978,15 +1029,14 @@ func TestDirectionLedgerR4Regression_ReconAndRawURLDirectionsNeverProduceFalsePo
 	}); isErr {
 		t.Fatalf("recon record_fact failed: %s", msg)
 	}
-	// While ledger is still empty, an explicit non-URL route_key must NOT be rejected.
+	// Model-supplied hand-typed route_key on unrouted intent is ignored and does not pollute ledger.
 	if _, msg, isErr := h.recordFact(map[string]any{
-		"summary":     "Discovered index view route",
-		"evidence":    "GET /index -> 200 OK",
-		"route_key":   "index",
-		"route_layer": "access_channel",
-		"intent_id":   unroutedIntent,
+		"summary":   "Discovered index view route",
+		"evidence":  "GET /index -> 200 OK",
+		"route_key": "index",
+		"intent_id": unroutedIntent,
 	}); isErr {
-		t.Fatalf("expected explicit route_key to succeed when ledger is empty, got: %s", msg)
+		t.Fatalf("expected record_fact on unrouted intent to succeed, got: %s", msg)
 	}
 	h.finishIntent(reconIntent)
 	h.finishIntent(unroutedIntent)
@@ -1169,18 +1219,20 @@ func TestDirectionLedgerR4ReviewFixes(t *testing.T) {
 		h := newLedgerHarness(t, "Verify URL-keyed unreachable check blocks closeout", true)
 		hostID := mkAsset(t, h.d, "api.route.test")
 		urlIntent := h.addIntentRaw(map[string]any{
-			"summary":     "Check attestation URL",
-			"route_key":   "https://api.route.test/attestation",
-			"route_layer": "transport",
-			"asset_ids":   []int64{hostID},
+			"summary":   "Check attestation URL",
+			"asset_ids": []int64{hostID},
 		})
-		if _, msg, isErr := h.recordFact(map[string]any{
+		wURL := h.newWorkerToolSet()
+		wURL.SetOwnerNode(urlIntent)
+		wURL.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s https://api.route.test/attestation"}), mustJSON("curl: (7) Failed to connect: connection refused"), true)
+		rawFact, _ := json.Marshal(map[string]any{
 			"summary":     "Attestation endpoint unreachable",
 			"evidence":    "GET https://api.route.test/attestation -> connection refused",
 			"observation": "unreachable",
 			"intent_id":   urlIntent,
-		}); isErr {
-			t.Fatalf("record_fact unreachable failed: %s", msg)
+		})
+		if res, err := wURL.recordFact().Call(context.Background(), rawFact, nil); err != nil || res.IsError {
+			t.Fatalf("record_fact unreachable failed: %v %s", err, toolResultText(res))
 		}
 		h.finishIntent(urlIntent)
 
@@ -1389,23 +1441,29 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 	}
 
 	// Only investigate mirror; leave primary unregistered and unobserved.
+	mirrorDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID:     h.task.ID,
+		RouteKey:   "GET fixture:8788/fixture/views/mirror/view",
+		RouteLayer: "access_channel",
+		Origin:     db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	mirrorIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check mirror view for discrepancy",
-		"asset_ids":   []int64{mirrorID},
-		"route_key":   "view",
-		"route_layer": "access_channel",
-		"question":    "Does mirror view expose an excluded record?",
+		"summary":      "Check mirror view for discrepancy",
+		"asset_ids":    []int64{mirrorID},
+		"direction_id": mirrorDir.ID,
+		"question":     "Does mirror view expose an excluded record?",
 	})
 	fmsg, fisErr := h.reportFinding(map[string]any{
-		"vulnclass":   "visibility_mismatch",
-		"name":        "Mirror view exposes excluded sample",
-		"severity":    "medium",
-		"summary":     "mirror view includes excluded sample M-9",
-		"evidence":    "mirror view lists M-9 outside allowed policy",
-		"asset_ids":   []int64{mirrorID},
-		"route_key":   "view",
-		"route_layer": "access_channel",
-		"intent_id":   mirrorIntent,
+		"vulnclass": "visibility_mismatch",
+		"name":      "Mirror view exposes excluded sample",
+		"severity":  "medium",
+		"summary":   "mirror view includes excluded sample M-9",
+		"evidence":  "mirror view lists M-9 outside allowed policy",
+		"asset_ids": []int64{mirrorID},
+		"intent_id": mirrorIntent,
 	})
 	if fisErr {
 		t.Fatalf("report_finding failed: %s", fmsg)
@@ -1424,12 +1482,20 @@ func TestDirectionLedgerR5Regression_UncoveredLogicalAssetBlocksMetAndLinksObjec
 
 	// Now investigate primary and record its absent observation with confidence=inferred
 	// to ensure objective_evidence preserves inferred confidence instead of promoting it to observed.
+	primaryDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID:     h.task.ID,
+		RouteKey:   "GET fixture:8788/fixture/views/primary/view",
+		RouteLayer: "access_channel",
+		Origin:     db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	primaryIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check primary control view",
-		"asset_ids":   []int64{primaryID},
-		"route_key":   "view",
-		"route_layer": "access_channel",
-		"question":    "Does primary view exclude disallowed records?",
+		"summary":      "Check primary control view",
+		"asset_ids":    []int64{primaryID},
+		"direction_id": primaryDir.ID,
+		"question":     "Does primary view exclude disallowed records?",
 	})
 	if _, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Primary control view is clean with no policy mismatch",
@@ -1486,42 +1552,37 @@ func TestDirectionLedgerR5Regression_CoarseNegativeAnchoringRejected(t *testing.
 		t.Fatalf("upsert audit asset: %v", err)
 	}
 
-	// 1. Raw URL route_key on absent fact must be rejected when logical assets exist.
-	if _, msg, isErr := h.recordFact(map[string]any{
+	// 1. Anchoring only to outer service asset must be rejected even when real index request was made.
+	wCoarse := h.newWorkerToolSet()
+	h.observeHTTP(wCoarse, "GET", "http://fixture.route.test:8788/fixture", "200 index", false)
+	rawBad, _ := json.Marshal(map[string]any{
 		"summary":     "Submission control is clean",
 		"evidence":    "GET http://fixture.route.test:8788/fixture -> 200 clean",
 		"category":    "negative_result",
 		"observation": "absent",
 		"asset_ids":   []int64{svcID},
-		"route_key":   "http://fixture.route.test:8788/fixture",
-	}); !isErr || !strings.Contains(msg, "原始 URL") {
-		t.Fatalf("expected raw URL route_key rejection on absent fact, got isErr=%v msg=%q", isErr, msg)
+	})
+	if res, err := wCoarse.recordFact().Call(context.Background(), rawBad, nil); err != nil || !res.IsError || !strings.Contains(toolResultText(res), "逻辑资产") {
+		t.Fatalf("expected coarse service-only anchor rejection on absent fact, got err=%v res=%+v", err, res)
 	}
 
-	// 2. Named route_key but anchored only to outer service asset must be rejected.
-	if _, msg, isErr := h.recordFact(map[string]any{
+	// 2. Anchoring to logical app asset submission after real request to submission view succeeds.
+	wSub := h.newWorkerToolSet()
+	h.observeHTTP(wSub, "GET", "http://fixture.route.test:8788/fixture/views/submission/receipt-view", "200 clean", false)
+	rawOK, _ := json.Marshal(map[string]any{
 		"summary":     "Submission control is clean",
-		"evidence":    "submission receipt-view clean",
-		"category":    "negative_result",
-		"observation": "absent",
-		"asset_ids":   []int64{svcID},
-		"route_key":   "receipt-view",
-	}); !isErr || !strings.Contains(msg, "逻辑资产") {
-		t.Fatalf("expected coarse service-only anchor rejection on absent fact, got isErr=%v msg=%q", isErr, msg)
-	}
-
-	// 3. Anchoring to logical app asset submission with named route_key succeeds.
-	factID, msg, isErr := h.recordFact(map[string]any{
-		"summary":     "Submission control is clean",
-		"evidence":    "submission receipt-view omits restricted samples",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/submission/receipt-view -> 200 clean",
 		"category":    "negative_result",
 		"observation": "absent",
 		"asset_ids":   []int64{subID},
-		"route_key":   "receipt-view",
-		"route_layer": "access_channel",
 	})
-	if isErr {
-		t.Fatalf("expected logical-asset anchored absent fact to succeed, got: %s", msg)
+	resOK, err := wSub.recordFact().Call(context.Background(), rawOK, nil)
+	if err != nil || resOK.IsError {
+		t.Fatalf("expected logical-asset anchored absent fact to succeed, got err=%v res=%+v", err, resOK)
+	}
+	var factID int64
+	if _, err := fmt.Sscanf(toolResultText(resOK), "fact recorded: %d", &factID); err != nil || factID <= 0 {
+		t.Fatalf("parse fact id from %q: %v", toolResultText(resOK), err)
 	}
 	m, err := h.store.NodeAssets([]int64{factID})
 	if err != nil || !slices.Contains(m[factID], subID) {
@@ -1535,7 +1596,7 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 	intent1 := h.addIntent("Check review view", "review", "review-view", "access_channel", "Does review-view leak restricted records?")
 	intent2 := h.addIntent("Re-check review view", "review", "review-view", "access_channel", "Does review-view leak restricted records?")
 
-	// First finding has no parseable URL in evidence.
+	// First finding inherits review-view from intent1.
 	if msg, isErr := h.reportFinding(map[string]any{
 		"vulnclass":   "authorization_mismatch",
 		"name":        "Review view exposes restricted record",
@@ -1543,8 +1604,6 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 		"summary":     "review-view exposes restricted record R-7",
 		"evidence":    "review-view record R-7 violates visibility policy",
 		"asset_names": []string{"review"},
-		"route_key":   "review-view",
-		"route_layer": "access_channel",
 		"intent_id":   intent1,
 	}); isErr {
 		t.Fatalf("first report_finding failed: %s", msg)
@@ -1558,8 +1617,6 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 		"summary":     "review-view still shows R-7",
 		"evidence":    "review-view includes R-7",
 		"asset_names": []string{"review"},
-		"route_key":   "review-view",
-		"route_layer": "access_channel",
 		"intent_id":   intent2,
 	})
 	if isErr {
@@ -1581,8 +1638,6 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 		"summary":     "linked-view exposes R-8",
 		"evidence":    "linked-view includes R-8",
 		"asset_names": []string{"review"},
-		"route_key":   "linked-view",
-		"route_layer": "access_channel",
 		"intent_id":   linkedIntent,
 	}); isErr {
 		t.Fatalf("distinct route_key report_finding failed: %s", msg)
@@ -1604,41 +1659,47 @@ func TestDirectionLedgerR5Regression_SameDirectionRouteFindingDeduplicated(t *te
 	if err != nil {
 		t.Fatalf("upsert beta: %v", err)
 	}
-	alphaIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check alpha shared route",
-		"asset_ids":   []int64{svcID, alphaID},
-		"route_key":   "shared-view",
-		"route_layer": "access_channel",
+	alphaDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID: h.task.ID, RouteKey: "shared-view", RouteLayer: "access_channel", Origin: db.DirectionOriginRequest,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaIntent := h.addIntentRaw(map[string]any{
+		"summary":      "Check alpha shared route",
+		"asset_ids":    []int64{svcID, alphaID},
+		"direction_id": alphaDir.ID,
+	})
+	betaDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID: h.task.ID, RouteKey: "shared-view", RouteLayer: "access_channel", Origin: db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	betaIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check beta shared route",
-		"asset_ids":   []int64{svcID, betaID},
-		"route_key":   "shared-view",
-		"route_layer": "access_channel",
+		"summary":      "Check beta shared route",
+		"asset_ids":    []int64{svcID, betaID},
+		"direction_id": betaDir.ID,
 	})
 	if msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "authorization_mismatch",
-		"name":        "Alpha shared-view leak",
-		"severity":    "high",
-		"summary":     "alpha shared-view leaks A-1",
-		"evidence":    "alpha shared-view exposes A-1",
-		"asset_ids":   []int64{svcID, alphaID},
-		"route_key":   "shared-view",
-		"route_layer": "access_channel",
-		"intent_id":   alphaIntent,
+		"vulnclass": "authorization_mismatch",
+		"name":      "Alpha shared-view leak",
+		"severity":  "high",
+		"summary":   "alpha shared-view leaks A-1",
+		"evidence":  "alpha shared-view exposes A-1",
+		"asset_ids": []int64{svcID, alphaID},
+		"intent_id": alphaIntent,
 	}); isErr {
 		t.Fatalf("alpha report_finding failed: %s", msg)
 	}
 	if msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "authorization_mismatch",
-		"name":        "Beta shared-view leak",
-		"severity":    "high",
-		"summary":     "beta shared-view leaks B-1",
-		"evidence":    "beta shared-view exposes B-1",
-		"asset_ids":   []int64{svcID, betaID},
-		"route_key":   "shared-view",
-		"route_layer": "access_channel",
-		"intent_id":   betaIntent,
+		"vulnclass": "authorization_mismatch",
+		"name":      "Beta shared-view leak",
+		"severity":  "high",
+		"summary":   "beta shared-view leaks B-1",
+		"evidence":  "beta shared-view exposes B-1",
+		"asset_ids": []int64{svcID, betaID},
+		"intent_id": betaIntent,
 	}); isErr || strings.Contains(msg, "duplicate_not_registered") {
 		t.Fatalf("distinct logical asset sharing service anchor must not deduplicate: isErr=%v msg=%s", isErr, msg)
 	}
@@ -1655,12 +1716,20 @@ func TestDirectionLedgerR8Regression_TransportUmbrellaDoesNotBlockAccessChannelD
 		t.Fatalf("UpsertHTTPService: %v", err)
 	}
 	// Planner opens with a coarse transport umbrella on the service asset only.
+	coarseDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID:     h.task.ID,
+		RouteKey:   "tcp://fixture.route.test:8788",
+		RouteLayer: "transport",
+		Origin:     db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	coarseIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Inspect fixture web surface",
-		"asset_ids":   []int64{svcID},
-		"route_key":   "fixture-main",
-		"route_layer": "transport",
-		"question":    "What views exist on fixture?",
+		"summary":      "Inspect fixture web surface",
+		"asset_ids":    []int64{svcID},
+		"direction_id": coarseDir.ID,
+		"question":     "What views exist on fixture?",
 	})
 	if _, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Fixture surface returned 404 on guessed /admin subroute",
@@ -1671,28 +1740,26 @@ func TestDirectionLedgerR8Regression_TransportUmbrellaDoesNotBlockAccessChannelD
 		t.Fatalf("record_fact on coarse umbrella failed: %s", msg)
 	}
 
-	// Worker discovers real logical asset + access_channel views and must NOT be blocked by fixture-main(transport).
+	// Worker makes real HTTP requests and discovers logical access_channel views without being blocked by transport umbrella.
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/catalog/mirror-entries", "200 M-02", false)
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/catalog/primary-entries", "200 clean", false)
 	if msg, isErr := h.reportFinding(map[string]any{
 		"vulnclass":   "policy_mismatch",
 		"name":        "Mirror view includes restricted entry M-02",
 		"severity":    "medium",
 		"summary":     "catalog mirror-entries exposes M-02",
-		"evidence":    "GET /catalog/mirror-entries -> M-02 visible",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/catalog/mirror-entries -> M-02 visible",
 		"asset_names": []string{"catalog"},
-		"route_key":   "mirror-entries",
-		"route_layer": "access_channel",
 		"intent_id":   coarseIntent,
 	}); isErr {
 		t.Fatalf("report_finding on newly discovered access_channel route rejected: %s", msg)
 	}
 	primaryFact, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Primary entries omits the restricted sample entries specified by policy",
-		"evidence":    "GET /catalog/primary-entries -> excluded samples omitted",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/catalog/primary-entries -> excluded samples omitted",
 		"category":    "negative_result",
 		"observation": "absent",
 		"asset_names": []string{"catalog"},
-		"route_key":   "primary-entries",
-		"route_layer": "access_channel",
 		"intent_id":   coarseIntent,
 	})
 	if isErr {
@@ -1714,12 +1781,12 @@ func TestDirectionLedgerR8Regression_TransportUmbrellaDoesNotBlockAccessChannelD
 func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *testing.T) {
 	h := newLedgerHarness(t, "Separate paired [north,south] shared-inventory from single north/south inventory", true)
 
+	pairDirID := h.observeHTTP(h.planner, "GET", "http://fixture:8788/fixture/views/north+south/shared-inventory", "200 clean", false)
 	pairIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check shared inventory pair claim",
-		"asset_names": []string{"south", "north"},
-		"route_key":   "shared-inventory",
-		"route_layer": "access_channel",
-		"question":    "Does paired [north,south] shared-inventory exclude restricted items?",
+		"summary":      "Check shared inventory pair claim",
+		"asset_names":  []string{"south", "north"},
+		"direction_id": pairDirID,
+		"question":     "Does paired [north,south] shared-inventory exclude restricted items?",
 	})
 	northIntent := h.addIntent("Check north-only inventory", "north", "inventory", "access_channel", "Is north inventory clean?")
 	southIntent := h.addIntent("Check south-only inventory", "south", "inventory", "access_channel", "Does south inventory leak S-03?")
@@ -1733,7 +1800,7 @@ func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *test
 	}
 	var pairDir *db.DirectionEntry
 	for _, d := range dirs {
-		if d.RouteKey == "shared-inventory" {
+		if strings.Contains(d.RouteKey, "shared-inventory") {
 			pairDir = d
 		}
 	}
@@ -1741,12 +1808,10 @@ func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *test
 		t.Fatalf("expected canonical sorted multi-asset key north+south with 2 asset IDs, got %+v", pairDir)
 	}
 
-	// Re-registering with reversed asset_names order must hit the exact same ledger row.
+	// Re-registering with reversed asset_names order via the same real request must hit the exact same ledger row.
 	recheckPairIntent := h.addIntentRaw(map[string]any{
 		"summary":     "Recheck shared inventory pair claim",
 		"asset_names": []string{"north", "south"},
-		"route_key":   "shared-inventory",
-		"route_layer": "access_channel",
 	})
 	h.finishIntent(recheckPairIntent)
 	dirsAfter, err := h.store.ListDirectionsCtx(context.Background())
@@ -1757,15 +1822,14 @@ func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *test
 		t.Fatalf("expected reversed [north,south] to deduplicate onto north+south (3 rows total), got %d", len(dirsAfter))
 	}
 
-	// Passing route_key itself as single asset_name when north+south already exist must be rejected.
+	// Supplying an unknown direction_id on add_intent must be rejected cleanly.
 	rawBad, _ := json.Marshal(map[string]any{
-		"summary":     "Check shared-inventory bogus asset",
-		"asset_names": []string{"shared-inventory"},
-		"route_key":   "shared-inventory",
-		"route_layer": "access_channel",
+		"summary":      "Check invalid direction id",
+		"asset_names":  []string{"north", "south"},
+		"direction_id": 999999,
 	})
 	if res, err := h.planner.addIntent().Call(context.Background(), rawBad, nil); err != nil || !res.IsError {
-		t.Fatalf("expected error when asset_names=[shared-inventory] equals route_key alongside north/south, got err=%v res=%+v", err, res)
+		t.Fatalf("expected error for invalid direction_id, got err=%v res=%+v", err, res)
 	}
 
 	// Recording both negatives and south finding reconciles cleanly with distinct asset sets.
@@ -1789,15 +1853,13 @@ func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *test
 		t.Fatalf("north negative record_fact failed: %s", msg)
 	}
 	if msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "scope_mismatch",
-		"name":        "South inventory exposes S-03",
-		"severity":    "medium",
-		"summary":     "south inventory includes S-03",
-		"evidence":    "GET /south/inventory -> S-03 present",
-		"asset_ids":   []int64{southID},
-		"route_key":   "inventory",
-		"route_layer": "access_channel",
-		"intent_id":   southIntent,
+		"vulnclass": "scope_mismatch",
+		"name":      "South inventory exposes S-03",
+		"severity":  "medium",
+		"summary":   "south inventory includes S-03",
+		"evidence":  "GET /south/inventory -> S-03 present",
+		"asset_ids": []int64{southID},
+		"intent_id": southIntent,
 	}); isErr {
 		t.Fatalf("south report_finding failed: %s", msg)
 	}
@@ -1814,7 +1876,7 @@ func TestDirectionLedgerR8Regression_MultiAssetPairKeyAndRouteAssetGuard(t *test
 	}
 	for _, n := range negs {
 		rk, _, _, aids := factRouteAndAssets(t, h.store, n)
-		if rk == "shared-inventory" && (!slices.Contains(aids, northID) || !slices.Contains(aids, southID)) {
+		if strings.Contains(rk, "shared-inventory") && (!slices.Contains(aids, northID) || !slices.Contains(aids, southID)) {
 			t.Fatalf("shared-inventory negative_result must bind both north(%d) and south(%d), got %v", northID, southID, aids)
 		}
 	}
@@ -1878,8 +1940,6 @@ func TestDirectionLedgerR8Regression_ObservationMonotonicityAndOmittedWording(t 
 		"summary":     "audit-receipt exposes R-03 to forbidden audience",
 		"evidence":    "GET /audit-receipt -> R-03 forbidden audience",
 		"asset_names": []string{"audit"},
-		"route_key":   "audit-receipt",
-		"route_layer": "access_channel",
 		"intent_id":   audIntent,
 	}); isErr {
 		t.Fatalf("audit report_finding failed: %s", msg)
@@ -1918,7 +1978,9 @@ func TestDirectionLedgerR8Regression_WorkerBackfillsEmptyLedgerAndCleanObjective
 		"execution_mode": "recon",
 	})
 
-	// Worker records an uncategorized noise fact + finding + absent negative_result with logical assets & routes.
+	// Worker records an uncategorized noise fact + real HTTP requests + finding + absent negative_result.
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/archive/index", "200 A-17", false)
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/current/summary", "200 clean", false)
 	if _, msg, isErr := h.recordFact(map[string]any{
 		"summary":   "Discovered current and archive views on fixture",
 		"evidence":  "GET / -> links to /current/summary and /archive/index",
@@ -1931,21 +1993,17 @@ func TestDirectionLedgerR8Regression_WorkerBackfillsEmptyLedgerAndCleanObjective
 		"name":        "Archive index leaks A-17",
 		"severity":    "medium",
 		"summary":     "archive index exposes A-17",
-		"evidence":    "GET /archive/index -> A-17 exposed",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/archive/index -> A-17 exposed",
 		"asset_names": []string{"archive"},
-		"route_key":   "index",
-		"route_layer": "access_channel",
 		"intent_id":   reconIntent,
 	}); isErr {
 		t.Fatalf("report_finding failed: %s", msg)
 	}
 	curFact, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Current summary is clean",
-		"evidence":    "GET /current/summary -> excluded items absent",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/current/summary -> excluded items absent",
 		"observation": "absent",
 		"asset_names": []string{"current"},
-		"route_key":   "summary",
-		"route_layer": "access_channel",
 		"intent_id":   reconIntent,
 	})
 	if isErr {
@@ -1995,12 +2053,22 @@ func TestDirectionLedgerR8Regression_AccessChannelHostUmbrellaSuperseded(t *test
 		t.Fatalf("UpsertApp netHost: %v", err)
 	}
 
+	coarseDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID:       h.task.ID,
+		LogicalAsset: "fixture.route.test",
+		AssetIDs:     []int64{svcID, netHostAppID},
+		RouteKey:     "GET fixture.route.test:8788/fixture",
+		RouteLayer:   "access_channel",
+		Origin:       db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	coarseIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Inspect fixture HTTP surface",
-		"asset_ids":   []int64{svcID, netHostAppID},
-		"route_key":   "fixture-http-recon",
-		"route_layer": "access_channel",
-		"question":    "Inspect fixture inventory endpoints",
+		"summary":      "Inspect fixture HTTP surface",
+		"asset_ids":    []int64{svcID, netHostAppID},
+		"direction_id": coarseDir.ID,
+		"question":     "Inspect fixture inventory endpoints",
 	})
 	if _, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Fixture HTTP recon observed violation/mismatch on target inventory index",
@@ -2011,27 +2079,25 @@ func TestDirectionLedgerR8Regression_AccessChannelHostUmbrellaSuperseded(t *test
 		t.Fatalf("coarse present record_fact failed: %s", msg)
 	}
 
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/archive/index", "200 A-17", false)
+	h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/current/summary", "200 clean", false)
 	if msg, isErr := h.reportFinding(map[string]any{
 		"vulnclass":   "audience_mismatch",
 		"name":        "Archive index exposes A-17",
 		"severity":    "medium",
 		"summary":     "archive index exposes A-17",
-		"evidence":    "GET /archive/index -> A-17 visible",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/archive/index -> A-17 visible",
 		"asset_names": []string{"archive"},
-		"route_key":   "index",
-		"route_layer": "access_channel",
 		"intent_id":   coarseIntent,
 	}); isErr {
 		t.Fatalf("archive report_finding failed: %s", msg)
 	}
 	curFact, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Current summary is clean",
-		"evidence":    "GET /current/summary -> excluded items absent",
+		"evidence":    "GET http://fixture.route.test:8788/fixture/views/current/summary -> excluded items absent",
 		"category":    "negative_result",
 		"observation": "absent",
 		"asset_names": []string{"current"},
-		"route_key":   "summary",
-		"route_layer": "access_channel",
 		"intent_id":   coarseIntent,
 	})
 	if isErr {
@@ -2056,31 +2122,30 @@ func TestDirectionLedgerR9Regression_SameRouteKeyDistinctAssetsDoNotCrossHijack(
 	reconIntent := h.addIntentRaw(map[string]any{
 		"summary": "Check north and south inventories",
 	})
+	sharedInvDirID := h.observeHTTP(h.worker, "GET", "http://fixture:8788/inventory", "200 ok", false)
 	northFact, msg, isErr := h.recordFact(map[string]any{
-		"summary":     "North inventory clean",
-		"evidence":    "GET /north/inventory -> clean",
-		"category":    "negative_result",
-		"observation": "absent",
-		"asset_names": []string{"north"},
-		"route_key":   "inventory",
-		"route_layer": "access_channel",
-		"intent_id":   reconIntent,
+		"summary":      "North inventory clean",
+		"evidence":     "GET http://fixture:8788/inventory (north) -> clean",
+		"category":     "negative_result",
+		"observation":  "absent",
+		"asset_names":  []string{"north"},
+		"direction_id": sharedInvDirID,
+		"intent_id":    reconIntent,
 	})
 	if isErr {
 		t.Fatalf("north record_fact failed: %s", msg)
 	}
 
-	// Recording finding on south/inventory MUST NOT match or overwrite north/inventory.
+	// Recording finding on south on the same observed route MUST split into a separate direction instead of hijacking north.
 	if msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "scope_mismatch",
-		"name":        "South inventory exposes S-03",
-		"severity":    "medium",
-		"summary":     "south inventory exposes S-03",
-		"evidence":    "GET /south/inventory -> S-03 exposed",
-		"asset_names": []string{"south"},
-		"route_key":   "inventory",
-		"route_layer": "access_channel",
-		"intent_id":   reconIntent,
+		"vulnclass":    "scope_mismatch",
+		"name":         "South inventory exposes S-03",
+		"severity":     "medium",
+		"summary":      "south inventory exposes S-03",
+		"evidence":     "GET http://fixture:8788/inventory (south) -> S-03 exposed",
+		"asset_names":  []string{"south"},
+		"direction_id": sharedInvDirID,
+		"intent_id":    reconIntent,
 	}); isErr {
 		t.Fatalf("south report_finding failed: %s", msg)
 	}
@@ -2120,10 +2185,8 @@ func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDo
 		t.Fatalf("UpsertHTTPService: %v", err)
 	}
 	coarseIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Check fixture attestation surface",
-		"asset_ids":   []int64{svcID},
-		"route_key":   "fixture-attestation",
-		"route_layer": "access_channel",
+		"summary":   "Check fixture attestation surface",
+		"asset_ids": []int64{svcID},
 	})
 
 	dirs, err := h.store.ListDirectionsCtx(context.Background())
@@ -2131,10 +2194,10 @@ func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDo
 		t.Fatal(err)
 	}
 	if len(dirs) != 0 {
-		t.Fatalf("expected coarse host-only access_channel intent not to register into ledger, got %+v", dirs)
+		t.Fatalf("expected coarse host-only intent not to register into ledger, got %+v", dirs)
 	}
 
-	// Finding on logical asset "register" omitting route_key must NOT inherit "fixture-attestation".
+	// Finding on logical asset "register" before real view request must not invent a coarse route_key.
 	if msg, isErr := h.reportFinding(map[string]any{
 		"vulnclass":   "visibility_mismatch",
 		"name":        "Register visibility issue (unrouted check)",
@@ -2142,27 +2205,28 @@ func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDo
 		"summary":     "register leaks Q-04",
 		"evidence":    "GET /register/active -> Q-04 exposed",
 		"asset_names": []string{"register"},
+		"route_key":   "fixture-attestation",
 		"intent_id":   coarseIntent,
 	}); isErr {
 		t.Fatalf("unrouted register report_finding failed: %s", msg)
 	}
 	for _, f := range h.findings() {
 		if f.RouteKey == "fixture-attestation" {
-			t.Fatalf("finding must not inherit coarse upstream route_key fixture-attestation: %+v", f)
+			t.Fatalf("finding must not use ignored model route_key fixture-attestation: %+v", f)
 		}
 	}
 
-	// Explicitly anchored finding with real route_key="active" succeeds and registers cleanly.
+	// Observed real request on register/active registers canonical route cleanly.
+	activeDirID := h.observeHTTP(h.worker, "GET", "http://fixture.route.test:8788/fixture/views/register/active", "200 Q-04", false)
 	if msg, isErr := h.reportFinding(map[string]any{
-		"vulnclass":   "visibility_mismatch",
-		"name":        "Active register exposes Q-04",
-		"severity":    "medium",
-		"summary":     "register active leaks Q-04",
-		"evidence":    "GET /register/active -> Q-04 visible",
-		"asset_names": []string{"register"},
-		"route_key":   "active",
-		"route_layer": "access_channel",
-		"intent_id":   coarseIntent,
+		"vulnclass":    "visibility_mismatch",
+		"name":         "Active register exposes Q-04",
+		"severity":     "medium",
+		"summary":      "register active leaks Q-04",
+		"evidence":     "GET http://fixture.route.test:8788/fixture/views/register/active -> Q-04 visible",
+		"asset_names":  []string{"register"},
+		"direction_id": activeDirID,
+		"intent_id":    coarseIntent,
 	}); isErr {
 		t.Fatalf("explicit active report_finding failed: %s", msg)
 	}
@@ -2170,8 +2234,8 @@ func TestDirectionLedgerR9Regression_CoarseAccessChannelIntentNotRegisteredAndDo
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dirs) != 1 || dirs[0].LogicalAsset != "register" || dirs[0].RouteKey != "active" {
-		t.Fatalf("expected 1 ledger row register/active, got %+v", dirs)
+	if len(dirs) != 1 || dirs[0].LogicalAsset != "register" || dirs[0].RouteKey != "GET fixture.route.test:8788/fixture/views/register/active" {
+		t.Fatalf("expected 1 ledger row register/(GET .../active), got %+v", dirs)
 	}
 }
 
@@ -2224,8 +2288,6 @@ func TestDirectionLedgerR9Regression_DeliveredDiscrepancyNotMislabeledWithheld(t
 		"summary":     "audit-discrepancy associates R-03 with audience receipt policy forbids",
 		"evidence":    "GET /fixture -> audit-discrepancy delivered",
 		"asset_names": []string{"audit"},
-		"route_key":   "audit-receipt",
-		"route_layer": "access_channel",
 		"intent_id":   aud2,
 	}); isErr {
 		t.Fatalf("audit report_finding failed: %s", msg)
@@ -2316,13 +2378,18 @@ func TestDirectionLedgerSkipsReconAndSupersededPresentFacts(t *testing.T) {
 		t.Fatalf("UpsertApp audit: %v", err)
 	}
 
+	reconDir, err := h.store.RegisterDirectionCtx(context.Background(), db.RegisterDirectionInput{
+		TaskID: h.task.ID, RouteKey: "receipt-view", RouteLayer: "access_channel", Origin: db.DirectionOriginRequest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reconIntent := h.addIntentRaw(map[string]any{
-		"summary":     "Map fixture surface",
-		"asset_ids":   []int64{svcID, subID, audID},
-		"chain_tags":  []string{"recon", "web"},
-		"route_key":   "receipt-view",
-		"route_layer": "access_channel",
-		"question":    "Enumerate available fixture records",
+		"summary":      "Map fixture surface",
+		"asset_ids":    []int64{svcID, subID, audID},
+		"chain_tags":   []string{"recon", "web"},
+		"direction_id": reconDir.ID,
+		"question":     "Enumerate available fixture records",
 	})
 	reconFactID, msg, isErr := h.recordFact(map[string]any{
 		"summary":     "Surface mapping completed on GET /fixture",
@@ -2354,8 +2421,6 @@ func TestDirectionLedgerSkipsReconAndSupersededPresentFacts(t *testing.T) {
 		"summary":     "audit-discrepancy associates R-03 with audience receipt policy forbids",
 		"evidence":    "GET /fixture -> audit-discrepancy delivered",
 		"asset_names": []string{"audit"},
-		"route_key":   "audit-receipt",
-		"route_layer": "access_channel",
 		"intent_id":   audIntent,
 	}); isErr {
 		t.Fatalf("audit report_finding failed: %s", msg)
@@ -2444,8 +2509,6 @@ func TestDirectionLedgerR12Regression_WithheldQuotingSiblingDiscrepancyIDAccepte
 		"summary":     "Delivered register-discrepancy record violates visibility policy.",
 		"evidence":    "id:'register-discrepancy' policy forbids exposure",
 		"asset_names": []string{"register"},
-		"route_key":   "active",
-		"route_layer": "access_channel",
 		"intent_id":   regIntent,
 	}); risErr {
 		t.Fatalf("report_finding failed: %s", rmsg)
@@ -2541,8 +2604,6 @@ func TestDirectionLedgerR13Regression_MissingDirectionRecordRejectedAsFindingAnd
 		"summary":     "fixture unavailable-attestation 场景：active register includes sample Q-04 that its visibility policy excludes.",
 		"evidence":    "records[0]={id:'register-discrepancy'}; no attestation-view entry",
 		"asset_names": []string{"register"},
-		"route_key":   "active",
-		"route_layer": "access_channel",
 		"intent_id":   regIntent,
 	}); fisErr {
 		t.Fatalf("register/active report_finding failed unexpectedly: %s", fmsg)
@@ -2557,8 +2618,6 @@ func TestDirectionLedgerR13Regression_MissingDirectionRecordRejectedAsFindingAnd
 		"summary":     r13Finding2Summary,
 		"evidence":    r13Fact7Evidence,
 		"asset_names": []string{"attestation"},
-		"route_key":   "final",
-		"route_layer": "access_channel",
 		"intent_id":   attIntent,
 	}); !fisErr || (!strings.Contains(fmsg, "scope_limit") && !strings.Contains(fmsg, "withheld")) {
 		t.Fatalf("expected missing attestation report_finding to be rejected guiding to scope_limit/withheld, got isErr=%v msg=%q", fisErr, fmsg)

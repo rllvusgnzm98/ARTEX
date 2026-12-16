@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"sync"
@@ -345,4 +346,94 @@ func TestPlannerAntiIdleTextGateBoundedAndPreservesValidCompletions(t *testing.T
 			t.Fatalf("calls = %d, want 1 (no nudge in final round)", prov.calls)
 		}
 	})
+}
+
+func TestPlannerIdleGateStalePausedPromptAndSystemHygiene(t *testing.T) {
+	nudge := plannerIdleNudgePrompt(plannerIdleState{
+		OpenGoals:       1,
+		PausedIntents:   1,
+		PausedIntentIDs: []int64{68454},
+		StalePausedIDs:  []int64{68454},
+	})
+	for _, want := range []string{"I#68454", "kill_work", "stopped", "add_intent", "stale"} {
+		if !strings.Contains(nudge, want) {
+			t.Fatalf("plannerIdleNudgePrompt missing %q:\n%s", want, nudge)
+		}
+	}
+
+	t.Cleanup(func() { PromptOverride = nil })
+	PromptOverride = nil
+	sys := plannerSystem("Test goal", t.TempDir(), t.TempDir())
+	for _, want := range []string{"Read / LS / Bash", "paused", "kill_work(intent_id=...)"} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("plannerSystem missing hygiene rule %q:\n%s", want, sys)
+		}
+	}
+}
+
+func TestPlannerStalePausedIntentSituationalAndCancelViaKillWork(t *testing.T) {
+	_, ts := retentionStore(t)
+	if _, err := ts.AddGoal(map[string]any{"text": "Complete target assessment"}, "seed"); err != nil {
+		t.Fatal(err)
+	}
+	pausedID, err := ts.AddIntent(map[string]any{"summary": "I#68454 operator handoff waiting captcha"}, 0, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.SetIntentState(pausedID, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	// Downstream progressed with 2 newer intents while pausedID stayed paused.
+	for i := 1; i <= 2; i++ {
+		nid, err := ts.AddIntent(map[string]any{"summary": fmt.Sprintf("downstream step %d", i)}, 0, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.SetIntentState(nid, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	prov := &scriptedPlannerProvider{
+		replies: []func(llm.CompletionRequest) (llm.Message, string, error){
+			func(llm.CompletionRequest) (llm.Message, string, error) {
+				rawKill, _ := json.Marshal(map[string]any{"intent_id": pausedID})
+				rawAdd, _ := json.Marshal(map[string]any{
+					"intents": []map[string]any{{"summary": "替代已暂停人工交接方向，继续验证目标接口"}},
+				})
+				return llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						{Type: llm.BlockToolUse, ID: "tu-kill", Name: "kill_work", Input: rawKill},
+						{Type: llm.BlockToolUse, ID: "tu-add", Name: "add_intent", Input: rawAdd},
+					},
+				}, "tool_use", nil
+			},
+			func(llm.CompletionRequest) (llm.Message, string, error) {
+				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("已终止陈旧暂停意图并补派替代方向。")}}, "end_turn", nil
+			},
+		},
+	}
+
+	p := NewPlanner(prov, "test-model", t.TempDir(), nil, 128000, 6)
+	p.SetNonStreaming(func() bool { return true })
+	if _, _, err := p.Plan(t.Context(), 1, nil, ts, "Complete target assessment", nil, nil); err != nil {
+		t.Fatalf("Plan error: %v", err)
+	}
+	if len(prov.inputs) == 0 {
+		t.Fatal("expected planner prompt input to be recorded")
+	}
+	initialInput := prov.inputs[0]
+	for _, want := range []string{"已暂停意图（paused）核查", fmt.Sprintf("I#%d", pausedID), "STALE", "kill_work"} {
+		if !strings.Contains(initialInput, want) {
+			t.Fatalf("situational input missing %q:\n%s", want, initialInput)
+		}
+	}
+	node, err := ts.GetNode(pausedID)
+	if err != nil || node == nil {
+		t.Fatalf("GetNode(%d) err=%v", pausedID, err)
+	}
+	if node.State != "stopped" {
+		t.Fatalf("stale paused intent state = %q, want stopped", node.State)
+	}
 }
