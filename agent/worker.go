@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -242,8 +243,12 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	}
 	all := actool.DefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
+	bashCfg := toolguard.FromEnv()
 	for _, t := range all {
 		if !drop[t.Name()] {
+			if t.Name() == "Bash" {
+				t = toolguard.WrapBash(t, bashCfg)
+			}
 			out = append(out, wrapConcurrentBash(t))
 		}
 	}
@@ -284,6 +289,26 @@ func (w *Worker) proxyForTask(taskID int64) (addr, caCert string) {
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
+// wgetRCPathFor writes a wgetrc next to the MITM CA and returns its path. wget
+// reads neither SSL_CERT_FILE nor CURL_CA_BUNDLE, so every other tool in the
+// shell verified TLS through the recording proxy while a plain `wget https://…`
+// failed with a certificate error. wget honours WGETRC, so point it at a
+// config that names the CA.
+func wgetRCPathFor(caCert string) string {
+	if caCert == "" {
+		return ""
+	}
+	path := filepath.Join(filepath.Dir(caCert), "wgetrc")
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	body := "# written by ARTEX: trust the recording proxy CA\nca_certificate = " + caCert + "\ncheck_certificate = on\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		return ""
+	}
+	return path
+}
+
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
 // directly when it is off) and, only when a MITM CA is present, makes the common
@@ -322,6 +347,9 @@ func proxyEnv(proxyAddr, caCert string) []string {
 			"GIT_SSL_CAINFO="+caCert,
 			"NODE_EXTRA_CA_CERTS="+caCert,
 		)
+		if wgetRC := wgetRCPathFor(caCert); wgetRC != "" {
+			env = append(env, "WGETRC="+wgetRC)
+		}
 	}
 	return env
 }
@@ -488,6 +516,18 @@ func workerArtifactSpecStatic(runDir string) string {
 	shared := sharedDirForRun(runDir)
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等本次意图的私有中间产物，**一律写到当前工作目录（本次意图的专属工作目录，见首条消息路径，直接用相对路径即可，无需再手动建目录）**——**不要写 /tmp、不要用其它绝对路径**。" +
 		"\n后续单兵还要用的制品（SSH 私钥、路由表、字典、凭据文件）写到跨单兵共享目录 **" + shared + "**（只增不删），并在 record_fact 的 artifact_paths 里记下这些绝对路径。共享文件只放这个目录。"
+}
+
+// workerBudgetBlock tells the worker how much wall clock this run has. The
+// budget is enforced by the SDK/runBudget whether the model knows it or not:
+// when it hits, the run is cut and the intent ends exhausted. Surfaced in
+// launchInput so sysBody remains static and KV-cacheable across intents.
+func workerBudgetBlock(budget time.Duration) string {
+	secs := int(budget.Seconds())
+	if secs <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n\nRUN BUDGET\nThis run has %d seconds of wall clock. Write a fact as soon as you confirm something: when the budget ends the run is cut mid-tool and anything not written is lost. Do not start a scan you cannot finish in that time.\n", secs)
 }
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string, intranet bool, fp FootprintToggles) string {
@@ -730,9 +770,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.WorkerTools(), w.extraTools...)
+	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
+	// 跨单兵制品在同级 shared/，与规划者约定的密钥/字典路径对齐。
+	taskRoot := ensureRunDir(w.workDir, taskID, 0)
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	ensureTaskSharedDir(taskRoot)
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	base = wrapLocalFileTools(base, taskRoot, fmt.Sprintf("i%d", intent.ID))
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
@@ -745,10 +791,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// system prompt 保持任务级静态可缓存（角色正文 + 固定红线 + 任务级操作约束），
 	// 所有 per-intent 动态块（意图正文/骨架、目标资产、蜜罐提示、进场预塞、继承凭据、全局态势）
 	// 统一放进首条 User 消息，避免跨意图破坏 KV cache 前缀。
-	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
-	// 跨单兵制品在同级 shared/，与规划者约定的密钥/字典路径对齐。
-	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
-	ensureTaskSharedDir(filepath.Dir(runDir))
 	tsx.SetRunDir(runDir)
 	tools = wrapSkillHandoff(tools, runDir, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
@@ -827,13 +869,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Summary:          intentTaskText,
 		EnforceSharedTTL: true,
 	}) // 无相关撤退现场时为空串
-	userLaunch.WriteString(overview)
-	userLaunch.WriteString(manifestBlock)
-	userLaunch.WriteString("\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
-	launchInput := userLaunch.String()
-	log.Printf("[worker] intent #%d prompt chars: system=%d user=%d overview=%d entry_seed=%d",
-		intent.ID, utf8.RuneCountInString(sysBody), utf8.RuneCountInString(launchInput), utf8.RuneCountInString(overview), utf8.RuneCountInString(seedBlock))
-	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -842,6 +877,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		reserve = *w.settleTimeout
 	}
 	ctx, workDuration := withRunBudget(ctx, time.Now(), maxDur, reserve)
+	userLaunch.WriteString(overview)
+	userLaunch.WriteString(manifestBlock)
+	userLaunch.WriteString(workerBudgetBlock(workDuration))
+	userLaunch.WriteString("\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
+	launchInput := userLaunch.String()
+	log.Printf("[worker] intent #%d prompt chars: system=%d user=%d overview=%d entry_seed=%d",
+		intent.ID, utf8.RuneCountInString(sysBody), utf8.RuneCountInString(launchInput), utf8.RuneCountInString(overview), utf8.RuneCountInString(seedBlock))
+	system, boundary := deferredSystem(sysBody, def)
 	maxOptsDuration := workDuration
 	notifyFindingWrapped := notifyFinding
 	if maxDur >= 10*time.Minute && !clamped && workDuration > 0 {
@@ -869,6 +912,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DynamicBoundary: boundary,
 		Tools:           tools,
 		DeferredTools:   def.Deferred,
+		DisallowedTools: defaultDisallowedTools(),
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
@@ -887,7 +931,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    shellEnv(w.workDir, uaEnv(proxyEnv(proxyAddr, proxyCA), w.uaForTask(taskID))),
+		BashEnv:    toolguard.EnsureTempEnv(taskRoot, shellEnv(w.workDir, uaEnv(proxyEnv(proxyAddr, proxyCA), w.uaForTask(taskID)))),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,

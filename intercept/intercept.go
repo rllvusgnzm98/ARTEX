@@ -135,7 +135,8 @@ type Interceptor struct {
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
+	reviewer     Reviewer     // nil = LLM fallback judge not wired
+	staticJudge  *JudgeConfig // optional in-memory override for tests (db == nil)
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -148,7 +149,7 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
 // rule system when no intercept_enabled_tools setting has been saved.
 var defaultEnabledTools = []string{
-	"Bash", "WebFetch", "web_search",
+	"Bash", "Monitor", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
 	"register_session", "session_recon",
@@ -162,21 +163,43 @@ func New(d *db.DB) *Interceptor {
 	return &Interceptor{db: d, pending: newPendingManager()}
 }
 
+// NewStatic creates an in-memory Interceptor with fixed rules, enabled tools,
+// and an optional judge configuration (no database required). When enabledTools
+// is nil, defaultEnabledTools is used.
+func NewStatic(rules []db.InterceptRule, enabledTools []string, judge *JudgeConfig) *Interceptor {
+	if enabledTools == nil {
+		enabledTools = defaultEnabledTools
+	}
+	enabled := make(map[string]bool, len(enabledTools))
+	for _, n := range enabledTools {
+		enabled[n] = true
+	}
+	var judgeCopy *JudgeConfig
+	if judge != nil {
+		jc := *judge
+		judgeCopy = &jc
+	}
+	return &Interceptor{
+		cached:       compileRules(rules),
+		enabledTools: enabled,
+		pending:      newPendingManager(),
+		staticJudge:  judgeCopy,
+	}
+}
+
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
 // The next call to Match or IsToolEnabled will reload from the database.
 // Call this after any CRUD operation on rules or tool config.
 func (i *Interceptor) Invalidate() {
 	i.mu.Lock()
-	i.cached = nil
-	i.enabledTools = nil
+	if i.db != nil {
+		i.cached = nil
+		i.enabledTools = nil
+	}
 	i.mu.Unlock()
 }
 
-func (i *Interceptor) loadLocked() error {
-	rules, err := i.db.ListInterceptRules()
-	if err != nil {
-		return err
-	}
+func compileRules(rules []db.InterceptRule) []compiledRule {
 	var out []compiledRule
 	for _, r := range rules {
 		if !r.Enabled {
@@ -202,7 +225,24 @@ func (i *Interceptor) loadLocked() error {
 		}
 		out = append(out, cr)
 	}
-	i.cached = out
+	return out
+}
+
+func (i *Interceptor) loadLocked() error {
+	if i.db == nil {
+		i.cached = []compiledRule{}
+		m := make(map[string]bool, len(defaultEnabledTools))
+		for _, n := range defaultEnabledTools {
+			m[n] = true
+		}
+		i.enabledTools = m
+		return nil
+	}
+	rules, err := i.db.ListInterceptRules()
+	if err != nil {
+		return err
+	}
+	i.cached = compileRules(rules)
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
 	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
@@ -354,6 +394,37 @@ type JudgeConfig struct {
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
+	i.mu.RLock()
+	sj := i.staticJudge
+	i.mu.RUnlock()
+	if sj != nil {
+		c := *sj
+		if strings.TrimSpace(c.Prompt) == "" {
+			c.Prompt = DefaultJudgePrompt
+		}
+		if c.FailAction == "" {
+			c.FailAction = defaultJudgeFailAction
+		}
+		if c.AskTimeoutAction == "" {
+			c.AskTimeoutAction = defaultJudgeAskTimeoutAction
+		}
+		if c.TimeoutSeconds <= 0 {
+			c.TimeoutSeconds = defaultJudgeTimeoutSecs
+		}
+		if c.AskTimeoutSeconds <= 0 {
+			c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
+		}
+		return c
+	}
+	if i.db == nil {
+		return JudgeConfig{
+			Prompt:            DefaultJudgePrompt,
+			TimeoutSeconds:    defaultJudgeTimeoutSecs,
+			FailAction:        defaultJudgeFailAction,
+			AskTimeoutSeconds: defaultJudgeAskTimeoutSecs,
+			AskTimeoutAction:  defaultJudgeAskTimeoutAction,
+		}
+	}
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
@@ -484,6 +555,13 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	default:
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型输出无法解析,按失败策略处理"}
 	}
+	// If a referenced script could not be completely captured, never auto-allow:
+	// preserve an explicit deny/ask, but downgrade any allow (including fail-open
+	// fallback) to human review.
+	if input.ScriptCaptureStatus == "incomplete" && out.Action == "allow" {
+		out.Action = "ask"
+		out.Message = "脚本未能完整附加，无法排除隐藏副作用，需要人工确认"
+	}
 	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
 	out.RuleID = 0
 	if len(modelInput) > 0 {
@@ -530,8 +608,9 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
+	values := inputStrings(input)
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		if ruleMatches(r, toolName, input, values) {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
@@ -551,7 +630,10 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	return Decision{}, false
 }
 
-func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+// ruleMatches reports whether r applies to the call. For tool_input deny/ask
+// rules, raw JSON is checked first, then each decoded string value in values
+// (for any tool), and finally bashDecodedInput for shell-command tools.
+func ruleMatches(r compiledRule, toolName string, input []byte, values []string) bool {
 	if r.MatchType == "argv" {
 		if r.Action == "allow" {
 			if CheckArgvAllow(r.argv) != nil {
@@ -564,23 +646,53 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		}
 		return false
 	}
-	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
-		subject = toolName
+		return textRuleMatches(r, toolName)
 	case "tool_input":
-		subject = string(input)
+		if textRuleMatches(r, string(input)) {
+			return true
+		}
+		if r.Action != "deny" && r.Action != "ask" {
+			return false
+		}
+		for _, v := range values {
+			if textRuleMatches(r, v) {
+				return true
+			}
+		}
+		decoded, ok := bashDecodedInput(toolName, input)
+		return ok && textRuleMatches(r, decoded)
 	default:
 		return false
 	}
-	if textRuleMatches(r, subject) {
-		return true
+}
+
+// inputStrings returns every string value in a JSON tool input, at any depth.
+// Object keys are skipped. It returns nil if the input is not valid JSON.
+func inputStrings(input []byte) []string {
+	var doc any
+	if json.Unmarshal(input, &doc) != nil {
+		return nil
 	}
-	if r.MatchTarget != "tool_input" || (r.Action != "deny" && r.Action != "ask") {
-		return false
+	var out []string
+	var walk func(any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case string:
+			out = append(out, v)
+		case []any:
+			for _, e := range v {
+				walk(e)
+			}
+		case map[string]any:
+			for _, e := range v {
+				walk(e)
+			}
+		}
 	}
-	decoded, ok := bashDecodedInput(toolName, input)
-	return ok && textRuleMatches(r, decoded)
+	walk(doc)
+	return out
 }
 
 func textRuleMatches(r compiledRule, subject string) bool {
@@ -608,6 +720,9 @@ func defaultMessage(action, name string) string {
 // error is swallowed so logging never changes the tool call's outcome. The pending list
 // (status='pending') is unaffected, so it still shows only asks awaiting a decision.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	if i.db == nil {
+		return
+	}
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
 	stored := RedactStoredToolInput(toolName, input)

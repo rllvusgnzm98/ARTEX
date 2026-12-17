@@ -10,7 +10,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/klauspost/compress v1.18.6
-	github.com/lqqyt2423/go-mitmproxy v1.9.2
+	github.com/lqqyt2423/go-mitmproxy v1.9.5
 	github.com/miekg/dns v1.1.72
 	github.com/projectdiscovery/dnsx v1.2.3
 	golang.org/x/crypto v0.59.0

@@ -7,6 +7,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -205,9 +206,13 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
 	tsx.killWork = m.killWork     // enable kill_work tool (nil = unavailable)
 	tsx.emitSys = m.emitSys       // enable emit_sys card writer (nil = unavailable)
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。跨单兵制品在 shared/。
+	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	ensureTaskSharedDir(mainDir)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), defaultToolsExcept()...)
+	base = wrapLocalFileTools(base, mainDir, "")
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
@@ -215,9 +220,6 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 	if ts != nil && ts.ID() > 0 && m.todoFn != nil {
 		todos = m.todoFn(ts.ID())
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。跨单兵制品在 shared/。
-	mainDir := ensureRunDir(m.workDir, taskID, 0)
-	ensureTaskSharedDir(mainDir)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	sysBody := mainAgentSystem(goal, m.workDir, mainDir)
 	if ts != nil && m.wantConstraints() {
@@ -234,6 +236,7 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 		DynamicBoundary: boundary,
 		Tools:           tools,
 		DeferredTools:   def.Deferred,
+		DisallowedTools: defaultDisallowedTools(),
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
@@ -249,7 +252,7 @@ func (m *MainAgent) runChat(ctx context.Context, taskID int64, mainSeg int, as *
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               shellEnv(m.workDir, proxyEnv(m.proxyAddr, m.proxyCACert)), // Bash 子命令默认走代理+信任 CA
+		BashEnv:               toolguard.EnsureTempEnv(mainDir, shellEnv(m.workDir, proxyEnv(m.proxyAddr, m.proxyCACert))), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:            mainDir,                                                   // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              maxTurns,

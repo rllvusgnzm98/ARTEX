@@ -54,8 +54,11 @@ func wrapTargetSideOutput(t actool.CoreTool) actool.CoreTool {
 	if t == nil {
 		return t
 	}
+	if _, ok := t.(*untrustedOutputTool); ok {
+		return t
+	}
 	switch t.Name() {
-	case "Bash", "WebFetch":
+	case "Bash", "WebFetch", "shell_read", "Monitor", "TaskOutput":
 		return &untrustedOutputTool{CoreTool: t, source: untrustedSource(t.Name())}
 	default:
 		return t
@@ -68,6 +71,12 @@ func untrustedSource(name string) string {
 		return "bash-output"
 	case "WebFetch":
 		return "webfetch-output"
+	case "shell_read":
+		return "shell-read-output"
+	case "Monitor":
+		return "monitor-output"
+	case "TaskOutput":
+		return "task-output"
 	default:
 		return "tool-output"
 	}
@@ -83,8 +92,13 @@ func (t *untrustedOutputTool) Call(ctx context.Context, in json.RawMessage, tc *
 	if err != nil {
 		return res, err
 	}
+	copied := false
 	for i, b := range res.Content {
 		if b.Type == llm.BlockText {
+			if !copied {
+				res.Content = append([]llm.ContentBlock(nil), res.Content...)
+				copied = true
+			}
 			res.Content[i].Text = WrapUntrustedTargetFrame(t.source, b.Text)
 		}
 	}

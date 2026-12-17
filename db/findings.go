@@ -707,8 +707,9 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 }
 
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row
-// whose node_id matches — report_finding returns that node id, so an agent tool
-// can address the finding it just created. Returns rows affected (0 when no row).
+// whose node_id (or fallback finding row id) matches — report_finding returns the
+// node id while the UI panel shows the row id, so either identifier is accepted
+// and an unmatched id returns an error.
 func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error) {
 	return d.SetFindingReportVersionByNodeID(context.Background(), nodeID, report, nil)
 }

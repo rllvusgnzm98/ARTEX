@@ -21,7 +21,9 @@ func ShellHintAvailability(ctx context.Context, dataDir string) []tools.Availabi
 }
 
 func shellEnv(dataDir string, extra []string) []string {
-	return append(extra, "PATH="+tools.CommandPath(dataDir))
+	out := make([]string, len(extra), len(extra)+1)
+	copy(out, extra)
+	return append(out, "PATH="+tools.CommandPath(dataDir))
 }
 
 // ShellHintSeed is a kind=shell environment declaration: a CLI that may be

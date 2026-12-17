@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/netguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -149,16 +150,17 @@ func (t *uaWebFetch) Call(ctx context.Context, input json.RawMessage, tc *actool
 }
 
 // newWebFetchClient 复刻 norma v0.4.3 tool.newFetchClient：尊重官方
-// WebFetchConfig 的 Proxy / CACert / InsecureTLS。
+// WebFetchConfig 的 Proxy / CACert / InsecureTLS；直连（含无代理与代理失败
+// 回退直连）必须经由 netguard.DialContext 执行 SSRF 策略。
 func newWebFetchClient(cfg actool.WebFetchConfig) *http.Client {
-	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
-		return &http.Client{}
-	}
-	tr := &http.Transport{}
+	var tr *http.Transport
 	if cfg.Proxy != "" {
 		if pu, err := url.Parse(cfg.Proxy); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
+			tr = &http.Transport{Proxy: http.ProxyURL(pu)}
 		}
+	}
+	if tr == nil {
+		tr = netguard.Transport()
 	}
 	switch {
 	case cfg.InsecureTLS:

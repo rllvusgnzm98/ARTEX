@@ -30,15 +30,26 @@ type callWord struct {
 	AssignLike bool
 }
 
-// argvCompoundMatches reports whether any command executed within a Bash tool
-// call matches the deny/ask prefix rule tokens. It parses the entire Bash line,
-// walks every *syntax.CallExpr in the AST, strips known wrapper programs, and
-// recurses into eval, shell -c, env -S, flock -c, and parallel command-string
-// payloads up to argvMaxNestedPayloads deep.
+// isShellCommandTool reports whether toolName runs a shell command via its
+// "command" JSON field.
+func isShellCommandTool(toolName string) bool {
+	switch toolName {
+	case "Bash", "Monitor", "shell_open":
+		return true
+	default:
+		return false
+	}
+}
+
+// argvCompoundMatches reports whether any command executed within a shell-command
+// tool call (Bash, Monitor, shell_open) matches the deny/ask prefix rule tokens.
+// It parses the entire command line, walks every *syntax.CallExpr in the AST,
+// strips known wrapper programs, and recurses into eval, shell -c, env -S,
+// flock -c, and parallel command-string payloads up to argvMaxNestedPayloads deep.
 //
 // Parse errors never panic and always return false (no match).
 func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
-	if toolName != "Bash" || len(tokens) == 0 {
+	if !isShellCommandTool(toolName) || len(tokens) == 0 {
 		return false
 	}
 	var in struct {
@@ -53,14 +64,14 @@ func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
 	return bashCommandMatchesArgv(tokens, in.Command, 0)
 }
 
-// bashDecodedInput returns the input of a Bash call with its command replaced
-// by the commands the shell runs, joined by "; ", each word decoded as callWordOf
-// decodes it (backslash escapes, line continuations, single and double quotes,
-// $'...'), so a text rule written for "rm -rf" also meets r\m -rf. A word
-// that holds an expansion is kept as written. ok is false for another tool, or
-// when the command is empty or does not parse.
+// bashDecodedInput returns the input of a shell-command call with its command
+// replaced by the commands the shell runs, joined by "; ", each word decoded as
+// callWordOf decodes it (backslash escapes, line continuations, single and double
+// quotes, $'...'), so a text rule written for "rm -rf" also meets r\m -rf. A
+// word that holds an expansion is kept as written. ok is false for another tool,
+// or when the command is empty or does not parse.
 func bashDecodedInput(toolName string, input []byte) (string, bool) {
-	if toolName != "Bash" {
+	if !isShellCommandTool(toolName) {
 		return "", false
 	}
 	var in map[string]json.RawMessage

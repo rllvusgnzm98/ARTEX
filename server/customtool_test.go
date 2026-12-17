@@ -3,14 +3,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -190,5 +194,85 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
+	}
+}
+
+func TestCustomCommandToolTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell syntax")
+	}
+	s := &Server{}
+	res, err := s.runCommandTool(context.Background(), []byte(`{"command":"sleep 10", "timeout_ms":100}`), nil, nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "timed out") {
+		t.Fatalf("expected timeout, got %s, %v", res.Flatten(), err)
+	}
+}
+
+func TestExecPythonMemoryLimit(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires a process memory watchdog")
+	}
+	interp, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	t.Setenv("ARTEX_TOOL_MEMORY_LIMIT_MB", "16")
+	_, err = execPython(context.Background(), interp, "test", `import time
+b = bytearray(b'x') * (48 * 1024 * 1024)
+time.sleep(10)
+`, nil, t.TempDir(), nil, 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "memory limit exceeded") {
+		t.Fatalf("expected a memory limit error, got %v", err)
+	}
+}
+
+func TestExecPythonScrubsSecretsAndIsolatesTemp(t *testing.T) {
+	interp, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	t.Setenv("ARTEX_PG_DSN", "postgres://secret")
+	t.Setenv("OPENAI_API_KEY", "sk-secret")
+	t.Setenv("GH_TOKEN", "ghp-secret")
+	workDir := t.TempDir()
+	code := `import os
+print("pg=" + os.environ.get("ARTEX_PG_DSN", ""))
+print("openai=" + os.environ.get("OPENAI_API_KEY", ""))
+print("gh=" + os.environ.get("GH_TOKEN", ""))
+print("tmpdir=" + os.environ.get("TMPDIR", ""))
+`
+	out, err := execPython(context.Background(), interp, "test", code, nil, workDir, []string{"OPENAI_API_KEY=session-leak"}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("execPython error: %v\nout=%s", err, out)
+	}
+	wantTmp := filepath.Join(workDir, ".tmp")
+	for _, want := range []string{"pg=\n", "openai=\n", "gh=\n", "tmpdir=" + wantTmp} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("unexpected output (want %q):\n%s", want, out)
+		}
+	}
+}
+
+func TestHTTPToolBlocksDirectSSRFViaNetguard(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("should-not-reach"))
+	}))
+	defer srv.Close()
+
+	netguard.SetCheck(func(hostport string) string {
+		return "blocked loopback " + hostport
+	})
+	t.Cleanup(func() { netguard.SetCheck(nil) })
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
+	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error return: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), netguard.ErrBlocked.Error()) {
+		t.Fatalf("expected netguard block, got: %+v (%s)", res, res.Flatten())
+	}
+	if errors.Is(err, netguard.ErrBlocked) {
+		t.Fatalf("tool error should be returned via Result, not go error")
 	}
 }

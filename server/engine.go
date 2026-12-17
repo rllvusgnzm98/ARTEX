@@ -1808,6 +1808,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		if controlErr = transitionIntentState(t.Store, intent.ID, "running", "exhausted"); controlErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 超时收尾状态落库失败: %v", name, t.ID, intent.ID, controlErr)
+		} else {
+			_ = t.Store.SetIntentExhaustedReason(intent.ID, "task_settling")
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 因任务超时收尾结束(exhausted)，写回 %s", name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
@@ -1871,11 +1873,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	//（规划者据此知道这个方向试过但到达预算上限，而非当成已覆盖永久跳过或目标失败）；
 	// 出错→blocked；正常→done。
 	state := agent.IntentStateAfterRun(reason, err)
+	exhaustReason := ""
 	switch {
 	case reason == harness.ReasonMaxTurns && state == "exhausted":
 		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
+		exhaustReason = "max_turns"
 	case (reason == harness.ReasonTimeout || state == "exhausted"):
 		log.Printf("[worker %s] intent %d 运行超时(exhausted，墙钟安全上限)，收尾后写回 %s", name, intent.ID, wrote)
+		if state == "exhausted" {
+			exhaustReason = "timeout"
+		}
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		controlErr = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
@@ -1883,6 +1890,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		controlErr = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedGatewayWAF)
 	} else {
 		controlErr = transitionIntentState(t.Store, intent.ID, "running", state)
+		if controlErr == nil && exhaustReason != "" {
+			_ = t.Store.SetIntentExhaustedReason(intent.ID, exhaustReason)
+		}
 	}
 	if controlErr != nil {
 		log.Printf("[worker %s] task %s 意图 #%d outcome=persistence_failed 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, controlErr)

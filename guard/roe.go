@@ -281,8 +281,27 @@ func roeMessage(out []string, rules []ScopeRule) string {
 }
 
 // roeHosts returns the interaction targets of a tool call: ExtractHosts over
-// the shell surface for Bash 类工具,URL host for WebFetch。
+// the shell surface for Bash 类工具 (Bash/shell_open/shell_send/Monitor),
+// URL host for WebFetch。
 func roeHosts(toolName string, input []byte, cmd string) []string {
+	if cmd == "" {
+		switch toolName {
+		case "Bash", "shell_open", "Monitor":
+			var in struct {
+				Command string `json:"command"`
+			}
+			if json.Unmarshal(input, &in) == nil {
+				cmd = in.Command
+			}
+		case "shell_send":
+			var in struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(input, &in) == nil {
+				cmd = in.Text
+			}
+		}
+	}
 	if cmd != "" {
 		return ExtractHosts(cmd)
 	}

@@ -176,6 +176,9 @@ type Traffic struct {
 	// pace, when non-nil, delays requests per target host for politeness.
 	// Hot-swappable; nil means no pacing. Loopback is never paced.
 	pace atomic.Pointer[Pacer]
+	// ssrf, when non-nil, enforces the outbound SSRF destination policy on the
+	// recording proxy and (via CheckDestination) direct control-plane dials.
+	ssrf atomic.Pointer[ssrfGuard]
 }
 
 // hostGateFn is the RoE host check installed by SetHostGate.
@@ -233,6 +236,9 @@ func Open(dir, addr string) (*Traffic, error) {
 		if err := t.gateRequest(req); err != nil {
 			return nil, err
 		}
+		if err := t.ssrfRequest(req); err != nil {
+			return nil, err
+		}
 		return t.upstream.Load(), nil
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
@@ -246,6 +252,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	// reason. A nil error (allow, or no gate) keeps the pass-table decision.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
 		if err := t.gateRequest(req); err != nil {
+			return true
+		}
+		if err := t.ssrfRequest(req); err != nil {
 			return true
 		}
 		return !t.tunneling(hostOnly(req.Host))
@@ -376,6 +385,69 @@ func (t *Traffic) gateRequest(req *http.Request) error {
 	return t.gateHost(req.URL.Hostname())
 }
 
+// EnableSSRFGuard installs an outbound destination filter on the recording proxy.
+func (t *Traffic) EnableSSRFGuard(cfg SSRFGuardConfig) {
+	if t == nil {
+		return
+	}
+	if !cfg.Enabled {
+		t.ssrf.Store(nil)
+		return
+	}
+	t.ssrf.Store(newSSRFGuard(cfg))
+}
+
+// CheckDestination returns a non-empty reason when the active SSRF guard would
+// refuse host[:port]. Empty when the guard is off. Used to apply the same policy
+// to connections the control plane dials directly (see internal/netguard).
+func (t *Traffic) CheckDestination(hostport string) string {
+	if t == nil {
+		return ""
+	}
+	return t.ssrf.Load().Check(hostport)
+}
+
+func (t *Traffic) ssrfError(hostport, scheme string) error {
+	if t == nil {
+		return nil
+	}
+	g := t.ssrf.Load()
+	if g == nil {
+		return nil
+	}
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return nil
+	}
+	if _, port := splitHostAndPort(hostport); port == "" {
+		switch strings.ToLower(scheme) {
+		case "https":
+			hostport = net.JoinHostPort(strings.Trim(hostport, "[]"), "443")
+		case "http":
+			hostport = net.JoinHostPort(strings.Trim(hostport, "[]"), "80")
+		}
+	}
+	if reason := g.Check(hostport); reason != "" {
+		return fmt.Errorf("blocked by ARTEX proxy SSRF guard: %s", reason)
+	}
+	return nil
+}
+
+func (t *Traffic) ssrfRequest(req *http.Request) error {
+	if t == nil || req == nil {
+		return nil
+	}
+	host := req.Host
+	scheme := ""
+	if req.URL != nil {
+		if host == "" {
+			host = req.URL.Host
+		}
+		scheme = req.URL.Scheme
+	}
+	return t.ssrfError(host, scheme)
+}
+
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
@@ -484,6 +556,14 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	host := f.Request.URL.Hostname()
 	err := s.t.gateHost(host)
+	isGateErr := err != nil
+	if err == nil {
+		hp := f.Request.URL.Host
+		if hp == "" && f.Request.Header != nil {
+			hp = f.Request.Header.Get("Host")
+		}
+		err = s.t.ssrfError(hp, f.Request.URL.Scheme)
+	}
 	if err == nil {
 		if f.Request.Method != http.MethodConnect {
 			ctx := context.Background()
@@ -496,9 +576,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	// Default MITM looks up the upstream certificate before answering CONNECT.
 	// A gate error there is only WriteHeader(502) with an empty body. Skipping
-	// that lookup keeps the rejection on the lazy path: CONNECT 200, then this
-	// same 403 (with the reason) on the inner request. Allowed hosts are unchanged.
-	if f.Request.Method == http.MethodConnect && f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+	// that lookup for RoE gate errors keeps the rejection on the lazy path:
+	// CONNECT 200, then this same 403 (with the reason) on the inner request.
+	// SSRF denials reject CONNECT upfront (502 via SetUpstreamProxy) without dialing.
+	if isGateErr && f.Request.Method == http.MethodConnect && f.ConnContext != nil && f.ConnContext.ClientConn != nil {
 		f.ConnContext.ClientConn.UpstreamCert = false
 	}
 	f.Response = &mproxy.Response{

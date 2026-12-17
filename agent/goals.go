@@ -79,15 +79,38 @@ const goalsScopeTail = `
 - 若目标/描述中没有任何明确资产范围，则**不要**调用 add_task_scope。
 先用 add_task_scope 登记范围（如有），再调用 set_goals 提交目标。`
 
-// goalsPrompt renders the decomposer system prompt. The role-binding tail is
-// always present; the scope tail is only present when add_task_scope is wired.
+// goalsQualityTail is code-owned and always appended: it states what a goal must
+// look like. It lives here rather than in the editable body so editing the prompt
+// from the web cannot drop the rules that stop the decomposer from returning meta
+// text ("decomposition finished") or the operator objective copied back.
+const goalsQualityTail = `
+
+HARD RULES (code-owned, they override anything above).
+8. NEVER write a goal that describes the decomposition itself. Text such as "goal
+   decomposition finished", "objectives split complete" or any meta status is
+   FORBIDDEN: a goal is a result the operator must be able to verify, not a note
+   about your own work.
+9. Every goal must state an OUTCOME with a checkable condition: what artefacts or
+   evidence will exist when it is met (a documented inventory, a request and its
+   response, a reproduced step, a written report). If you cannot state the
+   condition, the goal is not ready.
+10. If the objective is too broad to decompose, do NOT invent steps: return ONE
+   goal that restates the operator objective as an outcome. A single correct goal
+   is always better than several invented ones.
+11. Never echo the operator objective, or the task description, verbatim as a
+   goal. Rewrite it as a verifiable result. The set_goals tool enforces this and
+   will reject an exact copy.
+`
+
+// goalsPrompt renders the decomposer system prompt. The role-binding and quality
+// tails are always present; the scope tail is only present when add_task_scope is wired.
 func goalsPrompt(dataDir string, withScope bool) string {
 	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
 	sys += goalsRoleBindTail
 	if withScope {
 		sys += goalsScopeTail
 	}
-	return sys
+	return sys + goalsQualityTail
 }
 
 // GoalSpec is one decomposed objective.
@@ -147,7 +170,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
 	// each goal under the task root. This is the catalog's real set_goals tool, so a
 	// web-edited description/schema on it applies here too.
-	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
+	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals", operatorGoal: goalText, operatorDesc: desc}
 	tsx.SetScopeSource("seed")
 	// Description rides in the user message (same channel as the goal), NOT via the
 	// {{.EngagementDescription}} template var — else a prompt that references the var

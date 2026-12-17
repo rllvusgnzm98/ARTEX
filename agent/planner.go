@@ -11,6 +11,7 @@ import (
 	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -475,11 +476,16 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	// shared/ 给跨单兵制品（密钥、路由表、字典）；worker 私有文件在 i<意图id>/。
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	ensureTaskSharedDir(taskDir)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// Bash/WebFetch 仍在集合里(开局极轻量探测要用),但由 plannerProbeHooks 按提示词里
 	// 那三条硬边界在 harness 层兜底:有 worker 事实后禁用、开局额度 PlannerProbeLimit 封顶。
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultToolsExcept()...)
+	base = wrapLocalFileTools(base, taskDir, "")
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -499,10 +505,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			situational += "\n\n" + extra
 		}
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	// shared/ 给跨单兵制品（密钥、路由表、字典）；worker 私有文件在 i<意图id>/。
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
-	ensureTaskSharedDir(taskDir)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	if p.wantConstraints() {
@@ -523,6 +525,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DynamicBoundary:        boundary,
 		Tools:                  tools,
 		DeferredTools:          def.Deferred,
+		DisallowedTools:        defaultDisallowedTools(),
 		UnlockSet:              def.Unlock,
 		PermissionMode:         permission.ModeBypass,
 		DisableBackgroundTasks: true, // planner 不应持有 Monitor/TaskOutput 自起后台轮询
@@ -539,7 +542,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               shellEnv(p.workDir, proxyEnv(p.proxyAddr, p.proxyCACert)), // Bash 子命令默认走代理+信任 CA
+		BashEnv:               toolguard.EnsureTempEnv(taskDir, shellEnv(p.workDir, proxyEnv(p.proxyAddr, p.proxyCACert))), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:            taskDir,                                                   // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)

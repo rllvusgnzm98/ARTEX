@@ -9,7 +9,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
-	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -23,13 +22,19 @@ type mcpClient interface {
 
 // connectMCP dials one MCP server per its transport. Callers must Close the client.
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+	return connectMCPInDir(ctx, m, "")
+}
+
+// connectMCPInDir dials one MCP server per its transport, setting workDir as the
+// child working directory for stdio servers when non-empty.
+func connectMCPInDir(ctx context.Context, m *db.MCPServer, workDir string) (mcpClient, error) {
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
 		cmd, args := resolvePlaywrightMCPCommand(m.Command, jsonStrSlice(m.Args), exec.LookPath)
-		return mcp.NewStdioClient(ctx, m.Name, cmd, jsonStrMap(m.Env), args...)
+		return newStdioMCPClient(ctx, m.Name, workDir, cmd, jsonStrMap(m.Env), args...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
@@ -49,7 +54,11 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	cl, err := connectMCP(ctx, m)
+	workDir := ""
+	if s != nil && s.m != nil {
+		workDir = s.m.dir
+	}
+	cl, err := connectMCPInDir(ctx, m, workDir)
 	if err != nil {
 		return err
 	}

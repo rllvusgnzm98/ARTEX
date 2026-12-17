@@ -112,7 +112,7 @@ func TestEnginePostBudgetRecordsOneTermination(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			dir := t.TempDir()
-			fixture := filepath.Join(dir, "fixture.txt")
+			fixture := filepath.Join(dir, "tasks", strconv.FormatInt(row.ID, 10), "i"+strconv.FormatInt(iid, 10), "fixture.txt")
 			lock, err := pg.Begin()
 			if err != nil {
 				t.Fatal(err)

@@ -567,6 +567,21 @@ func truncateUTF8(value string, maxBytes int) string {
 	return value[:end]
 }
 
+// SetIntentExhaustedReason records WHY an intent ran out: hit the step budget, hit
+// the wall-clock budget, or was cut by the task settling. The planner sees
+// exhausted intents in its overview and has to choose a different angle; without
+// the reason it cannot tell "tried and ran out of room" from "tried and failed".
+func (s *ExplorationStore) SetIntentExhaustedReason(id int64, reason string) error {
+	return s.SetIntentExhaustedReasonCtx(context.Background(), id, reason)
+}
+
+func (s *ExplorationStore) SetIntentExhaustedReasonCtx(ctx context.Context, id int64, reason string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
+SET payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('exhausted_reason', $1::text)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
+	return err
+}
+
 func (s *ExplorationStore) SetIntentBlockedReason(id int64, reason string) error {
 	return s.SetIntentBlockedReasonCtx(context.Background(), id, reason)
 }

@@ -53,6 +53,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 			summary = clipPlainRunes(s, intentSummaryMax)
 		}
 		m := map[string]any{"id": n.ID, "summary": summary, "state": n.State}
+		if why, ok := p["exhausted_reason"].(string); ok && why != "" {
+			m["exhausted_reason"] = why // 试过但没跑完：告诉 planner 是步数、墙钟还是收尾打断
+		}
 		if n.BlockedReason != "" {
 			m["blocked_reason"] = n.BlockedReason
 		}
@@ -100,6 +103,10 @@ type ToolSet struct {
 	// are filtered out of the agent's tool list. Scope detail is queried on demand
 	// via the task_scope API; the overview only carries a count.
 	coverageDisabled bool
+	// operatorGoal/operatorDesc keep the operator wording so set_goals can refuse a goal
+	// that is just that text copied back.
+	operatorGoal string
+	operatorDesc string
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -3124,10 +3131,40 @@ type goalItem struct {
 // addOneGoal 挂一条 goal 节点(open)到探索图:连到任务根(origin fact,rel spawns)。
 // origin 取 t.worker(缺省 system):goals 拆解器写入的记 "goals"、主 agent 运行时记
 // "human"。唤醒 planner 由 setGoals 在整批写完后统一做(见下),这里只负责落库。
-func (t *ToolSet) addOneGoal(ctx context.Context, it goalItem) (int64, error) {
+// normalizeGoalText folds the cosmetic differences a model introduces between two
+// calls about the same sentence: extra spaces and letter case.
+func normalizeGoalText(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func (t *ToolSet) addOneGoal(ctx context.Context, it goalItem) (int64, bool, error) {
 	text := strings.TrimSpace(it.Text)
 	if text == "" {
-		return 0, fmt.Errorf("text 不能为空")
+		return 0, false, fmt.Errorf("text 不能为空")
+	}
+	want := normalizeGoalText(text)
+	if t.operatorGoal != "" && want == normalizeGoalText(t.operatorGoal) {
+		return 0, false, fmt.Errorf("a goal cannot be the operator objective copied back: state the outcome and the evidence it leaves")
+	}
+	if t.operatorDesc != "" && want == normalizeGoalText(t.operatorDesc) {
+		return 0, false, fmt.Errorf("a goal cannot be the task description copied back: state the outcome and the evidence it leaves")
+	}
+	// The same objective comes back on a retry, and a batch can carry it twice.
+	// Reuse any non-dismissed goal node we already have: every extra copy has to
+	// be proved on its own before the task may close, so duplicates silently block completion.
+	if existing, err := t.ts.ListByKind(db.KindGoal, 0); err == nil {
+		for _, n := range existing {
+			if n == nil || n.State == "dismissed" || n.State == "abandoned" {
+				continue
+			}
+			var p map[string]any
+			if json.Unmarshal(n.Payload, &p) != nil {
+				continue
+			}
+			if cur, ok := p["text"].(string); ok && normalizeGoalText(cur) == want {
+				return n.ID, false, nil
+			}
+		}
 	}
 	payload := map[string]any{"text": text}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
@@ -3139,12 +3176,12 @@ func (t *ToolSet) addOneGoal(ctx context.Context, it goalItem) (int64, error) {
 	}
 	id, err := t.ts.AddNodeCtx(ctx, db.KindGoal, payload, 0, "open", origin, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if of, _ := t.ts.OriginFactID(); of > 0 && id > 0 {
 		_ = t.ts.LinkCtx(ctx, of, db.RelSpawns, id) // goals descend from the task root (origin fact)
 	}
-	return id, nil
+	return id, true, nil
 }
 
 // setGoals 给【本任务】新增探索目标(goal 节点)。既是目标拆解器的提交工具,也是主
@@ -3178,13 +3215,15 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			errs := map[string]string{}
 			var addedTexts []string
 			for i, it := range items {
-				id, err := t.addOneGoal(ctx, it)
+				id, created, err := t.addOneGoal(ctx, it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
-				addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
+				if created {
+					addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
+				}
 			}
 			if len(addedTexts) > 0 {
 				// 唤醒 planner(整批一次)。优先 notifyGoal:一次 set_goals 记一条「人新增了
