@@ -1,0 +1,53 @@
+@keyframes topo-cable-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.topo-edge-animated {
+  stroke-dasharray: 7 5;
+  animation: topo-cable-flow 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topo-edge-animated {
+    animation: none;
+  }
+}
+
+.topo-flow-canvas .react-flow__controls {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--card) 94%, transparent);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+}
+
+.topo-flow-canvas .react-flow__controls-button {
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+  color: var(--foreground);
+  fill: var(--foreground);
+}
+
+.topo-flow-canvas .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.topo-flow-canvas .react-flow__controls-button:hover {
+  background: var(--accent);
+}
+
+.topo-flow-canvas .react-flow__minimap {
+  background: color-mix(in oklab, var(--card) 92%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.1);
+}
+
+.topo-flow-canvas .react-flow__attribution {
+  display: none;
+}

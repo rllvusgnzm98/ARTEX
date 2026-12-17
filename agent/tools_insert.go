@@ -123,6 +123,12 @@ type assetInputItem struct {
 	IP           string           `json:"ip"`
 	BoundDomains []string         `json:"bound_domains"`
 	OpenPorts    []db.PortService `json:"open_ports"`
+	DeviceType   string           `json:"device_type"`
+	OS           string           `json:"os"`
+	Hostname     string           `json:"hostname"`
+	NICIPs       []string         `json:"nic_ips"`
+	ADDomain     string           `json:"ad_domain"`
+	Role         string           `json:"role"`
 
 	// ---- app ----
 	AppName     string `json:"app_name"`
@@ -199,6 +205,16 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							"service": str("服务名称，如 http/ssh/mysql 等（可选）"),
 						}, "port"),
 					},
+					"device_type": str("设备类型（ip 类型可选）：router|firewall|gateway|dc|server|container|pc|mobile|iot|other"),
+					"os":          str("操作系统与版本（ip 类型可选，如 Ubuntu 18.04 / Windows Server 2012 R2 / Windows 10）"),
+					"hostname":    str("主机名（ip 类型可选，如 owa2013 / win10-client）"),
+					"nic_ips": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "同机多网卡的其他网卡 IP 列表（ip 类型可选，用于多宿主跳板机融合）",
+					},
+					"ad_domain": str("所属 Active Directory 域名（ip 类型可选，如 rootkit.org）"),
+					"role":      str("设备角色（ip 类型可选，如 gateway|domain_controller|pivot|db_server|workstation）"),
 					// app
 					"app_name":    str("应用或逻辑资产名称（app 类型必填；除独立应用外，同一 HTTP 服务下可区分的逻辑系统/台账/视图/租户/组件如 archive/ledger/audit/south 也可按 app 登记，以便 intent/finding/fact 精确锚定）"),
 					"bundle_id":   str("Bundle ID（app 类型可选）"),
@@ -308,10 +324,12 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					})
 
 				case "ip":
+					extra := buildIPAssetExtra(item)
 					id, err = t.as.UpsertIPCtx(ctx, db.UpsertIPReq{
 						IP:           item.IP,
 						BoundDomains: item.BoundDomains,
 						OpenPorts:    item.OpenPorts,
+						Extra:        extra,
 						TaskID:       taskID,
 					})
 
@@ -436,6 +454,42 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			})
 		},
 	)
+}
+
+func buildIPAssetExtra(item assetInputItem) map[string]any {
+	extra := map[string]any{}
+	if v := strings.TrimSpace(item.DeviceType); v != "" {
+		extra["device_type"] = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(item.OS); v != "" {
+		extra["os"] = v
+	}
+	if v := strings.TrimSpace(item.Hostname); v != "" {
+		extra["hostname"] = v
+	}
+	if v := strings.TrimSpace(item.ADDomain); v != "" {
+		extra["ad_domain"] = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(item.Role); v != "" {
+		extra["role"] = strings.ToLower(v)
+	}
+	primaryIP := strings.TrimSpace(item.IP)
+	if len(item.NICIPs) > 0 {
+		seen := map[string]bool{}
+		var nics []string
+		for _, raw := range item.NICIPs {
+			cand := strings.TrimSpace(raw)
+			if cand == "" || cand == primaryIP || seen[cand] || net.ParseIP(cand) == nil {
+				continue
+			}
+			seen[cand] = true
+			nics = append(nics, cand)
+		}
+		if len(nics) > 0 {
+			extra["nic_ips"] = nics
+		}
+	}
+	return extra
 }
 
 // addCompanyScope writes to company_scope table and triggers asset attribution.

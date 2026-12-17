@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -251,5 +252,256 @@ func TestBuildTopologyAppendsTunnelNodes(t *testing.T) {
 	edges := topo["edges"].([]topoEdge)
 	if len(edges) != 1 || edges[0].From != "platform" || edges[0].To != "asset-1" || edges[0].Kind != "socks" {
 		t.Fatalf("隧道边不符合预期: %+v", edges)
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestBuildRichTopologyMultiHopAndControlStatus(t *testing.T) {
+	assets := []*db.Asset{
+		{ID: 1, Type: "ip", IP: "192.168.111.20", CSegment: "192.168.111.0/24"},
+		{ID: 2, Type: "ip", IP: "192.168.52.20", CSegment: "192.168.52.0/24"},
+		{ID: 3, Type: "ip", IP: "192.168.52.2", CSegment: "192.168.52.0/24"},
+		{ID: 4, Type: "ip", IP: "192.168.93.128", CSegment: "192.168.93.0/24"},
+		{ID: 5, Type: "ip", IP: "192.168.3.144", Domain: "owa2013.rootkit.org", CSegment: "192.168.3.0/24"},
+		{ID: 6, Type: "ip", IP: "192.168.3.74", CSegment: "192.168.3.0/24"},
+		{ID: 7, Type: "service", IP: "192.168.93.128", Port: intPtr(1433), ServiceName: "mssql"},
+	}
+	recs := []*db.SessionRecord{
+		{
+			ID: 130, Kind: "ssh", HostAssetID: 1, URL: "ssh://192.168.111.20:22",
+			Secret: json.RawMessage(`{"username":"root"}`), Status: db.SessionAlive, CreatedByTask: 1631,
+		},
+		{
+			ID: 131, Kind: "ssh", HostAssetID: 2, URL: "ssh://192.168.52.20:22",
+			Secret: json.RawMessage(`{"username":"ubuntu"}`), Status: db.SessionAlive, CreatedByTask: 1631,
+		},
+	}
+	tuns := []topoTunnel{
+		{ID: 36, Kind: "socks", ListenHost: "127.0.0.1", ListenPort: 10808, TargetHost: "192.168.52.0/24", ViaSessionID: 130, State: db.TunnelAlive},
+		{ID: 37, Kind: "socks", ListenHost: "127.0.0.1", ListenPort: 10809, TargetHost: "192.168.93.0/24", ViaSessionID: 131, State: db.TunnelAlive},
+		{ID: 38, Kind: "portfwd", ListenHost: "127.0.0.1", ListenPort: 18000, TargetHost: "192.168.52.20", TargetPort: 8000, ViaSessionID: 130, State: db.TunnelAlive},
+	}
+	findings := []*db.DBFinding{
+		{
+			ID: 941, VulnClass: "RCE / weak service credentials", Name: "MSSQL sa weak password enables xp_cmdshell RCE as Domain Admin",
+			Severity: db.SeverityCritical, Status: db.FindingPending, AssetIDs: []int64{4}, RouteKey: "mssql://192.168.93.128:1433",
+		},
+		{
+			ID: 943, VulnClass: "domain-compromise", Name: "rootkit.org 全域沦陷：DC OWA2013 ntdsutil dump",
+			Severity: db.SeverityCritical, Status: db.FindingPending, AssetIDs: []int64{4, 5},
+		},
+	}
+	creds := []*db.CredentialRecord{
+		{ID: 398, HostAssetID: 4, Username: "sa", CredType: "password", Secret: "SUPER_SECRET_PASSWORD_MUST_NOT_LEAK", Source: "mssql://192.168.93.128:1433", Verified: false},
+	}
+	routes := []*db.RouteHealth{
+		{DstHost: "192.168.52.2", RouteKey: "host://192.168.52.2", Layer: db.RouteLayerHost, Status: "degraded", ConsecutiveFailures: 2},
+	}
+
+	topo := buildRichTopology(topoBuildInput{
+		IPAssets:     assets[:6],
+		AllAssets:    assets,
+		Sessions:     recs,
+		Tunnels:      tuns,
+		Findings:     findings,
+		Credentials:  creds,
+		Routes:       routes,
+		CallbackHost: "192.168.111.25",
+		TaskScoped:   true,
+	})
+
+	raw, err := json.Marshal(topo)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if strings.Contains(string(raw), "SUPER_SECRET_PASSWORD_MUST_NOT_LEAK") {
+		t.Fatalf("topology leaked credential secret: %s", raw)
+	}
+
+	nodes := topo["nodes"].([]*topoNode)
+	byIP := map[string]*topoNode{}
+	for _, n := range nodes {
+		byIP[n.IP] = n
+	}
+
+	if byIP["192.168.111.20"].ControlStatus != "controlled_session" || byIP["192.168.111.20"].HopDepth != 1 || byIP["192.168.111.20"].ControlLevel != "root" {
+		t.Fatalf("gateway node mismatch: %+v", byIP["192.168.111.20"])
+	}
+	if byIP["192.168.52.20"].ControlStatus != "controlled_session" || byIP["192.168.52.20"].HopDepth != 2 {
+		t.Fatalf("52.20 node mismatch (want hop 2 controlled_session): %+v", byIP["192.168.52.20"])
+	}
+	if byIP["192.168.93.128"].ControlStatus != "controlled_rce" || byIP["192.168.93.128"].HopDepth != 3 || byIP["192.168.93.128"].ControlLevel != "domain_admin" {
+		t.Fatalf("93.128 node mismatch: %+v", byIP["192.168.93.128"])
+	}
+	if len(byIP["192.168.93.128"].Services) != 1 || byIP["192.168.93.128"].Services[0]["port"] != 1433 {
+		t.Fatalf("expected service port 1433 merged onto 93.128: %+v", byIP["192.168.93.128"].Services)
+	}
+	if byIP["192.168.3.144"].ControlStatus != "controlled_rce" || byIP["192.168.3.144"].HopDepth != 4 || byIP["192.168.3.144"].Hostname != "owa2013.rootkit.org" {
+		t.Fatalf("DC 3.144 node mismatch: %+v", byIP["192.168.3.144"])
+	}
+	if byIP["192.168.3.74"].ControlStatus != "discovered" || byIP["192.168.3.74"].HopDepth != 5 {
+		t.Fatalf("3.74 node mismatch: %+v", byIP["192.168.3.74"])
+	}
+	if byIP["192.168.52.2"].ControlStatus != "unreachable" {
+		t.Fatalf("52.2 should be unreachable, got: %+v", byIP["192.168.52.2"])
+	}
+
+	edges := topo["edges"].([]topoEdge)
+	for _, e := range edges {
+		if e.From == "platform" && e.To == "asset-2" {
+			t.Fatalf("should NOT create shortcut edge platform -> 52.20 when reached via 111.20 pivot: %+v", e)
+		}
+	}
+
+	sum := topo["summary"].(topoSummary)
+	if sum.ControlledHosts != 4 || sum.ControlledSessions != 2 || sum.ControlledRCE != 2 || sum.AliveTunnels != 3 || sum.TotalHosts != 6 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+}
+
+func TestBuildRichTopologyEnrichmentAndMultiNIC(t *testing.T) {
+	assets := []*db.Asset{
+		{ID: 1, Type: "ip", IP: "192.168.111.20", CSegment: "192.168.111.0/24", Extra: map[string]any{"os": "Ubuntu 18.04", "device_type": "server"}},
+		{ID: 2, Type: "ip", IP: "192.168.52.10", CSegment: "192.168.52.0/24"},
+		{ID: 3, Type: "ip", IP: "192.168.93.128", CSegment: "192.168.93.0/24", Extra: map[string]any{"nic_ips": []string{"192.168.3.73"}}, OpenPorts: []map[string]any{{"port": float64(1433), "service": "mssql"}}},
+		{ID: 4, Type: "ip", IP: "192.168.3.73", CSegment: "192.168.3.0/24"},
+		{ID: 5, Type: "ip", IP: "192.168.3.144", Domain: "owa2013.rootkit.org", CSegment: "192.168.3.0/24", CrownJewel: true, CrownJewelNote: "域控核心", OpenPorts: []map[string]any{{"port": float64(88), "service": "kerberos"}, {"port": float64(389), "service": "ldap"}}},
+		{ID: 6, Type: "ip", IP: "192.168.3.74", Domain: "DESKTOP-WIN10", CSegment: "192.168.3.0/24"},
+		{ID: 7, Type: "ip", IP: "192.168.52.254", CSegment: "192.168.52.0/24", Extra: map[string]any{"os": "OpenWrt", "device_type": "router"}},
+		{ID: 8, Type: "ip", IP: "10.0.8.8", CSegment: "10.0.8.0/24", BundleID: "com.acme.payapp", Extra: map[string]any{"os": "Android 13"}},
+		{ID: 9, Type: "ip", IP: "10.0.8.9", CSegment: "10.0.8.0/24", OpenPorts: []map[string]any{{"port": float64(554), "service": "rtsp"}}},
+		{ID: 10, Type: "ip", IP: "10.0.8.10", CSegment: "10.0.8.0/24"},
+		{ID: 11, Type: "ip", IP: "10.0.8.11", CSegment: "10.0.8.0/24", Extra: map[string]any{"os": "Alpine Linux", "device_type": "container"}},
+		{ID: 12, Type: "ip", IP: "10.0.8.12", CSegment: "10.0.8.0/24"},
+	}
+	recs := []*db.SessionRecord{
+		{
+			ID: 130, Kind: "ssh", HostAssetID: 1, URL: "ssh://192.168.111.20:22",
+			Secret: json.RawMessage(`{"username":"root","notes":"SSH 公钥认证登录"}`), Status: db.SessionAlive, CreatedByTask: 1631,
+		},
+		{
+			ID: 132, Kind: "http_php", HostAssetID: 10, URL: "http://10.0.8.10/shell.php", Lang: "php",
+			Secret: json.RawMessage(`{"secret":"MUST_NOT_LEAK_HTTP_KEY"}`), Status: db.SessionAlive, CreatedByTask: 1631,
+		},
+	}
+	tuns := []topoTunnel{
+		{ID: 36, Kind: "socks", ListenPort: 10808, TargetHost: "192.168.52.0/24", ViaSessionID: 130, State: db.TunnelAlive},
+	}
+	findings := []*db.DBFinding{
+		{
+			ID: 941, VulnClass: "RCE", Name: "MSSQL xp_cmdshell RCE (Domain Admin)",
+			Summary: "Windows Server 2012 R2", Severity: db.SeverityCritical, Status: db.FindingPending,
+			AssetIDs: []int64{3}, RouteKey: "mssql://192.168.93.128:1433",
+		},
+		{
+			ID: 943, VulnClass: "domain-compromise", Name: "rootkit.org 全域沦陷：DC OWA2013 ntdsutil dump",
+			Summary: "Windows Server 2012 R2", Severity: db.SeverityCritical, Status: db.FindingPending,
+			AssetIDs: []int64{3, 5},
+		},
+	}
+	creds := []*db.CredentialRecord{
+		{ID: 398, HostAssetID: 3, Username: "Administrator", Domain: "rootkit.org", CredType: "password", Secret: "TOP_SECRET_CRED_VALUE", Verified: true},
+	}
+	expNodes := []*db.Node{
+		{
+			ID: 1, Kind: db.KindFact, State: "confirmed", Anchors: []int64{1, 2},
+			Payload: json.RawMessage(`{"summary":"双网卡主机 ens33=192.168.111.20 ens38=192.168.52.10"}`),
+		},
+		{
+			ID: 2, Kind: db.KindFact, State: "confirmed", Anchors: []int64{6},
+			Payload: json.RawMessage(`{"summary":"Windows 10 办公终端当前处于关机/离线状态，需 Wake-on-Lan (WoL) 唤醒","category":"scope_limit"}`),
+		},
+		{
+			ID: 3, Kind: db.KindFact, State: "confirmed", Anchors: []int64{12},
+			Payload: json.RawMessage(`{"summary":"10.0.8.12 存在防火墙拦截，探测阻断","category":"scope_limit"}`),
+		},
+		{
+			ID: 4, Kind: db.KindGoal, State: "pending",
+			Payload: json.RawMessage(`{"summary":"获取 192.168.3.74 flag"}`),
+		},
+	}
+
+	topo := buildRichTopology(topoBuildInput{
+		IPAssets:     assets,
+		AllAssets:    assets,
+		Sessions:     recs,
+		Tunnels:      tuns,
+		Findings:     findings,
+		Credentials:  creds,
+		Nodes:        expNodes,
+		CallbackHost: "192.168.111.25",
+		TaskScoped:   true,
+	})
+
+	raw, err := json.Marshal(topo)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if strings.Contains(string(raw), "TOP_SECRET_CRED_VALUE") || strings.Contains(string(raw), "MUST_NOT_LEAK_HTTP_KEY") {
+		t.Fatalf("topology leaked raw secret: %s", raw)
+	}
+
+	nodes := topo["nodes"].([]*topoNode)
+	byIP := map[string]*topoNode{}
+	for _, n := range nodes {
+		byIP[n.IP] = n
+	}
+
+	// Dual-NIC hosts 52.10 -> merged into 111.20, 3.73 -> merged into 93.128.
+	if byIP["192.168.52.10"] != nil || byIP["192.168.3.73"] != nil {
+		t.Fatalf("expected secondary NIC nodes to be merged into primary bridge nodes")
+	}
+	gw := byIP["192.168.111.20"]
+	if gw == nil || !gw.IsBridge || len(gw.NICIPs) != 1 || gw.NICIPs[0] != "192.168.52.10" {
+		t.Fatalf("111.20 multi-nic merge mismatch: %+v", gw)
+	}
+	if gw.DeviceType != "server" || gw.OSFamily != "ubuntu" || gw.OSVersion != "Ubuntu 18.04" || gw.ControlMethod != "SSH 公钥认证" {
+		t.Fatalf("111.20 enrichment mismatch: %+v", gw)
+	}
+
+	pivotDB := byIP["192.168.93.128"]
+	if pivotDB == nil || !pivotDB.IsBridge || len(pivotDB.NICIPs) != 1 || pivotDB.NICIPs[0] != "192.168.3.73" {
+		t.Fatalf("93.128 multi-nic merge mismatch: %+v", pivotDB)
+	}
+	if pivotDB.OSFamily != "windows" || !strings.Contains(pivotDB.ControlMethod, "xp_cmdshell") && !strings.Contains(pivotDB.ControlMethod, "NTDS") {
+		t.Fatalf("93.128 OS/control mismatch: %+v", pivotDB)
+	}
+
+	if dc := byIP["192.168.3.144"]; dc == nil || dc.DeviceType != "dc" || dc.ADDomain != "rootkit.org" || dc.ADRole != "dc" || !dc.CrownJewel {
+		t.Fatalf("DC enrichment mismatch: %+v", dc)
+	}
+	if pc := byIP["192.168.3.74"]; pc == nil || pc.DeviceType != "pc" || pc.OSFamily != "windows" || pc.HealthFlag != "offline" || !pc.CrownJewel {
+		t.Fatalf("PC enrichment mismatch: %+v", pc)
+	}
+	if rt := byIP["192.168.52.254"]; rt == nil || rt.DeviceType != "router" || rt.OSFamily != "network_os" {
+		t.Fatalf("router enrichment mismatch: %+v", rt)
+	}
+	if mob := byIP["10.0.8.8"]; mob == nil || mob.DeviceType != "mobile" || mob.OSFamily != "android" {
+		t.Fatalf("mobile enrichment mismatch: %+v", mob)
+	}
+	if iot := byIP["10.0.8.9"]; iot == nil || iot.DeviceType != "iot" {
+		t.Fatalf("iot enrichment mismatch: %+v", iot)
+	}
+	if sh := byIP["10.0.8.10"]; sh == nil || sh.ControlMethod != "PHP Webshell" {
+		t.Fatalf("webshell control_method mismatch: %+v", sh)
+	}
+	if ctr := byIP["10.0.8.11"]; ctr == nil || ctr.DeviceType != "container" || ctr.OSFamily != "alpine" {
+		t.Fatalf("container enrichment mismatch: %+v", ctr)
+	}
+	if blk := byIP["10.0.8.12"]; blk == nil || blk.HealthFlag != "blocked" {
+		t.Fatalf("blocked node mismatch: %+v", blk)
+	}
+
+	// Ensure no self-loops after multi-NIC merging.
+	for _, e := range topo["edges"].([]topoEdge) {
+		if e.From == e.To {
+			t.Fatalf("self-loop edge created after NIC merge: %+v", e)
+		}
+	}
+
+	sum := topo["summary"].(topoSummary)
+	if sum.MultiNicBridges < 2 || sum.CrownJewels < 2 || sum.BlockedNodes < 2 {
+		t.Fatalf("unexpected enriched summary: %+v", sum)
 	}
 }

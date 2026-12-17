@@ -10,9 +10,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { Credential, IntranetTopology, ShellSession, Task } from "@/lib/types";
 
-import { type HostFilter, SessionsTab } from "./_components/sessions-tab";
 import { CredsTab } from "./_components/creds-tab";
 import { PendingScopeTab } from "./_components/pending-scope-tab";
+import { type HostFilter, SessionsTab } from "./_components/sessions-tab";
 import { TopologyGraph } from "./_components/topology-graph";
 
 export default function IntranetPage() {
@@ -29,6 +29,10 @@ export default function IntranetPage() {
   const taskParam = taskId === "all" ? undefined : taskId;
 
   React.useEffect(() => {
+    const qTask = new URLSearchParams(window.location.search).get("task_id");
+    if (qTask) {
+      setTaskId(qTask);
+    }
     api
       .tasks()
       .then((r) => setTasks(r.tasks))

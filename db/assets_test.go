@@ -116,6 +116,28 @@ func TestUpsertIP(t *testing.T) {
 	if cnt != 3 {
 		t.Errorf("open_ports merge: want 3 ports, got %d", cnt)
 	}
+
+	// Verify Extra is persisted and non-destructively merged across repeated UpsertIP calls.
+	if _, err := av2.UpsertIP(UpsertIPReq{
+		IP:     "192.168.10.5",
+		Extra:  map[string]any{"os": "Ubuntu 22.04", "device_type": "server"},
+		TaskID: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := av2.UpsertIP(UpsertIPReq{
+		IP:     "192.168.10.5",
+		Extra:  map[string]any{"role": "pivot", "nic_ips": []string{"10.10.10.5"}},
+		TaskID: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var extraOS, extraDev, extraRole string
+	d.QueryRow(`SELECT COALESCE(extra->>'os',''), COALESCE(extra->>'device_type',''), COALESCE(extra->>'role','') FROM assets WHERE id = $1`, id1).
+		Scan(&extraOS, &extraDev, &extraRole)
+	if extraOS != "Ubuntu 22.04" || extraDev != "server" || extraRole != "pivot" {
+		t.Errorf("extra merge mismatch: os=%q dev=%q role=%q", extraOS, extraDev, extraRole)
+	}
 }
 
 func TestUpsertIPBoundDomains(t *testing.T) {

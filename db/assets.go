@@ -370,6 +370,7 @@ type UpsertIPReq struct {
 	IP           string
 	BoundDomains []string
 	OpenPorts    []PortService
+	Extra        map[string]any
 	TaskID       int64
 }
 
@@ -409,11 +410,17 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 	if cseg != "" {
 		csegVal = cseg
 	}
+	extraJSON := "{}"
+	if len(req.Extra) > 0 {
+		if b, merr := json.Marshal(req.Extra); merr == nil {
+			extraJSON = string(b)
+		}
+	}
 
 	var id int64
 	err = s.tx.QueryRowContext(s.ctx, `
-INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids)
-VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[])
+INSERT INTO assets(type, ip, c_segment, bound_domains, open_ports, company_id, company_source, task_ids, extra)
+VALUES ('ip', $1, $2::cidr, $3::text[], $4::jsonb[], $5, 'scope', $6::bigint[], $7::jsonb)
 ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(assets.bound_domains || EXCLUDED.bound_domains))),
     open_ports    = (
@@ -435,8 +442,9 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
         ELSE assets.company_source
     END,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
+    extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
-RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
+RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs, extraJSON).Scan(&id)
 	return id, err
 }
 

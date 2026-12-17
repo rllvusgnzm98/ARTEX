@@ -21,6 +21,7 @@ import type {
   BatchCategoryItem,
   BatchControlItem,
   ChatAttachment,
+  Collection,
   CommandRecord,
   Company,
   CompanyScopeMutation,
@@ -49,6 +50,7 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  FofaRow,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -86,13 +88,11 @@ import type {
   SharedBrowserInput,
   SharedBrowserStatus,
   ShellSession,
+  ShodanRow,
   SkillCall,
   SkillItem,
   SSProject,
   SSTask,
-  Collection,
-  FofaRow,
-  ShodanRow,
   Stats,
   Task,
   TaskArchive,
@@ -1506,9 +1506,9 @@ export const api = {
 
   // 策略变更批准：AI 提议、人抉择（approve=proposed、custom=自带 overrides、reject=拒绝）。
   policyRequests: (taskId: string, all = false) =>
-    get<{ items: PolicyChangeRequest[] }>(`/tasks/${encodeURIComponent(taskId)}/policy-requests${all ? "?all=1" : ""}`).then(
-      (r) => arr(r.items),
-    ),
+    get<{ items: PolicyChangeRequest[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/policy-requests${all ? "?all=1" : ""}`,
+    ).then((r) => arr(r.items)),
   decidePolicyRequest: (id: number, action: "approve" | "reject" | "custom", overrides?: Record<string, unknown>) =>
     post<PolicyChangeRequest>(`/policy-requests/${id}/decide`, { action, overrides }),
   policyRequestGet: (id: number) => get<PolicyChangeRequest>(`/policy-requests/${id}`),
@@ -1519,6 +1519,8 @@ export const api = {
       nodes: arr(r.nodes),
       edges: arr(r.edges),
       segments: arr(r.segments),
+      summary: r.summary,
+      updated_at: r.updated_at,
     })),
   shellSessions: (taskId?: string) =>
     get<{ items: ShellSession[] }>(`/sessions${taskQuery(taskId)}`).then((r) => arr(r.items)),
@@ -1553,4 +1555,3 @@ export const api = {
     })),
   browserInput: (events: SharedBrowserInput[]) => post<void>("/browser/input", { events }),
 };
-

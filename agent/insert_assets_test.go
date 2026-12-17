@@ -460,3 +460,45 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 		t.Fatal("DB/connection error must be treated as storage failure")
 	}
 }
+
+func TestInsertAssetsIPHostMetadata(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	defer d.Exec(`DELETE FROM assets WHERE ip='10.99.88.10'`)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{
+				"type":        "ip",
+				"ip":          "10.99.88.10",
+				"device_type": "SERVER",
+				"os":          "Ubuntu 18.04",
+				"hostname":    "pivot-gw",
+				"ad_domain":   "CORP.LOCAL",
+				"role":        "gateway",
+				"nic_ips":     []string{"10.99.88.10", "172.16.88.10", "not-an-ip", "172.16.88.10"},
+			},
+		},
+	})
+	if errs, _ := out["errors"].([]any); len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	var rawExtra []byte
+	if err := d.QueryRow(`SELECT extra::text FROM assets WHERE type='ip' AND ip='10.99.88.10'`).Scan(&rawExtra); err != nil {
+		t.Fatal(err)
+	}
+	var extra map[string]any
+	if err := json.Unmarshal(rawExtra, &extra); err != nil {
+		t.Fatalf("unmarshal extra: %v", err)
+	}
+	if extra["device_type"] != "server" || extra["os"] != "Ubuntu 18.04" || extra["hostname"] != "pivot-gw" || extra["ad_domain"] != "corp.local" || extra["role"] != "gateway" {
+		t.Fatalf("unexpected extra fields: %+v", extra)
+	}
+	nics, _ := extra["nic_ips"].([]any)
+	if len(nics) != 1 || nics[0] != "172.16.88.10" {
+		t.Fatalf("expected sanitized nic_ips=[172.16.88.10], got %+v", extra["nic_ips"])
+	}
+}

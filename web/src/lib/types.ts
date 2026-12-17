@@ -663,8 +663,8 @@ export type ActivityKind =
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
   | "intercept_request" // user-approval request from the intercept layer
-  | "policy_request"    // AI-proposed RoE/policy change awaiting operator decision
-  | "scope_request";    // out-of-scope asset registration awaiting scope approval
+  | "policy_request" // AI-proposed RoE/policy change awaiting operator decision
+  | "scope_request"; // out-of-scope asset registration awaiting scope approval
 
 // ChatAttachment 是一次上传的文件:path 相对该会话/任务工作目录(即 agent 的 CWD)。
 export interface ChatAttachment {
@@ -1656,35 +1656,169 @@ export interface InterceptExecution {
   items: Activity[];
 }
 
+export type TopologyControlStatus =
+  | "platform"
+  | "controlled_session"
+  | "controlled_rce"
+  | "controlled_cred"
+  | "discovered"
+  | "unreachable";
+
+export interface TopoSessionRef {
+  id: number | string;
+  kind: string;
+  url: string;
+  lang?: string;
+  status: string;
+  username?: string;
+  last_beat?: string;
+}
+
+export interface TopoFindingRef {
+  id: number | string;
+  name: string;
+  vulnclass: string;
+  severity: string;
+  status: string;
+  route_key?: string;
+}
+
+export interface TopoCredRef {
+  id: number | string;
+  username: string;
+  cred_type: string;
+  domain?: string;
+  verified: boolean;
+  source?: string;
+}
+
+export interface TopoRouteRef {
+  route_key: string;
+  layer: string;
+  status: string;
+  consecutive_failures: number;
+}
+
+export type TopologyDeviceType =
+  | "platform"
+  | "router"
+  | "dc"
+  | "server"
+  | "container"
+  | "pc"
+  | "mobile"
+  | "iot"
+  | "unknown";
+
+export type TopologyOSFamily =
+  | "windows"
+  | "ubuntu"
+  | "centos"
+  | "debian"
+  | "alpine"
+  | "kali"
+  | "redhat"
+  | "linux"
+  | "macos"
+  | "android"
+  | "ios"
+  | "freebsd"
+  | "network_os"
+  | "unknown";
+
+export type TopologyHealthFlag = "blocked" | "offline" | "degraded" | "";
+
+export interface TopoFactRef {
+  id: number | string;
+  summary: string;
+  category?: string;
+  state?: string;
+}
+
+export interface IntranetTopologySummary {
+  total_hosts: number;
+  controlled_hosts: number;
+  controlled_sessions: number;
+  controlled_rce: number;
+  controlled_creds: number;
+  alive_sessions: number;
+  alive_tunnels: number;
+  segments: number;
+  multi_nic_bridges?: number;
+  blocked_nodes?: number;
+  crown_jewels?: number;
+  ad_domains?: string[];
+}
+
 /** GET /api/intranet/topology 的主机节点。 */
 export interface IntranetNode {
   id: string;
   ip: string;
+  hostname?: string;
   segment: string;
   has_session: boolean;
   alive_sessions: number;
   is_callback: boolean;
   services?: { port: number; service?: string }[];
+  control_status?: TopologyControlStatus;
+  control_summary?: string;
+  control_level?: string;
+  control_method?: string;
+  device_type?: TopologyDeviceType;
+  device_role?: string;
+  os_family?: TopologyOSFamily;
+  os_version?: string;
+  nic_ips?: string[];
+  extra_segments?: string[];
+  is_bridge?: boolean;
+  ad_domain?: string;
+  ad_role?: "dc" | "member" | string;
+  crown_jewel?: boolean;
+  crown_jewel_note?: string;
+  health_flag?: TopologyHealthFlag;
+  health_note?: string;
+  technologies?: string[];
+  fact_count?: number;
+  facts?: TopoFactRef[];
+  hop_depth?: number;
+  findings_count?: number;
+  critical_count?: number;
+  credentials_count?: number;
+  sessions?: TopoSessionRef[];
+  findings?: TopoFindingRef[];
+  credentials?: TopoCredRef[];
+  routes?: TopoRouteRef[];
 }
 
-/** GET /api/intranet/topology 的边。本刀通常为空（无隧道台账）。 */
+/** GET /api/intranet/topology 的边。 */
 export interface IntranetEdge {
   id: number | string;
   kind: string;
   from: string;
   to: string;
   state: string;
+  label?: string;
+  protocol?: string;
+  blocked_reason?: string;
+  tunnel_id?: number;
 }
 
 export interface IntranetSegment {
   name: string;
   color_key: string;
+  role?: string;
+  min_hop?: number;
+  host_count?: number;
+  controlled_count?: number;
+  ad_domain?: string;
 }
 
 export interface IntranetTopology {
   nodes: IntranetNode[];
   edges: IntranetEdge[];
   segments: IntranetSegment[];
+  summary?: IntranetTopologySummary;
+  updated_at?: string;
 }
 
 /** GET /api/sessions 的立足点会话记录。status: alive / dead。 */
