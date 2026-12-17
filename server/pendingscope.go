@@ -130,13 +130,27 @@ func (s *Server) reconRegisterPendingScope(taskID int64, ips map[string]bool) {
 		}
 	}
 	scopeApproval := true
+	scopeForbid := false
 	if s.m.pg != nil {
 		if sa, _, err := s.m.pg.TaskApprovalSettings(taskID); err == nil {
 			scopeApproval = sa
 		}
+		if pol, err := s.m.pg.TaskPolicy(taskID); err == nil && pol.ScopeExpansion == "forbid" {
+			scopeForbid = true
+		}
 	}
+	var excludeRules []guard.ScopeRule
+	for _, r := range rules {
+		if r.Exclude {
+			excludeRules = append(excludeRules, guard.ScopeRule{Kind: r.Kind, Value: r.Value})
+		}
+	}
+	excludeMatcher := guard.NewScopeMatcher(excludeRules)
 	for seg, exampleIP := range segExample {
-		if !scopeApproval {
+		if !scopeApproval && !scopeForbid {
+			if len(excludeRules) > 0 && excludeMatcher.InScope(exampleIP) {
+				continue
+			}
 			if _, err := as.AddAgentScope(taskID, "cidr", seg, "recon auto-scope (scope_approval_enabled=false)", "auto"); err != nil {
 				log.Printf("[pendingscope] 任务 %d 自动扩入网段 %s 失败: %v", taskID, seg, err)
 			}
