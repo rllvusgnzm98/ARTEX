@@ -2665,3 +2665,102 @@ func TestDirectionLedgerR13Regression_MissingDirectionRecordRejectedAsFindingAnd
 		t.Fatalf("expected 1 scope_limit fact, got %d", got)
 	}
 }
+
+func TestFindingRouteCrossProtocolCompatibility(t *testing.T) {
+	t.Run("MSSQL finding does not bind to observed GET 192.168.2.11/index.php", func(t *testing.T) {
+		ts := NewToolSet(nil, "worker")
+		obs := ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://192.168.2.11/index.php"}), mustJSON("200 OK"), false)
+		if len(obs) != 1 || obs[0].RouteKey != "GET 192.168.2.11/index.php" {
+			t.Fatalf("expected observed HTTP route, got %+v", obs)
+		}
+		res, err := ts.resolveRealDirectionCtx(context.Background(), resolveDirOpts{
+			ExcludeHostLiveness:   true,
+			RequireDisambiguation: true,
+			IntentLedgerDir:       &db.DirectionEntry{ID: 99, RouteKey: "GET 192.168.2.11/index.php", RouteLayer: db.RouteLayerAccess},
+			IntentPayloadRouteKey: "GET 192.168.2.11/index.php",
+			TextParts: []string{
+				"xp_cmdshell returned nt authority\\system on 192.168.2.11:1433",
+				"MSSQL xp_cmdshell remote code execution via sa",
+				"MSSQL xp_cmdshell RCE",
+			},
+			Summary: "MSSQL xp_cmdshell RCE",
+		})
+		if err != nil {
+			t.Fatalf("resolveRealDirectionCtx failed: %v", err)
+		}
+		if res.RouteKey != "" || res.Dir != nil {
+			t.Fatalf("expected MSSQL finding not to bind to HTTP route, got %+v", res)
+		}
+	})
+
+	t.Run("MSSQL finding binds to mssql route when both HTTP and sqlcmd are observed", func(t *testing.T) {
+		ts := NewToolSet(nil, "worker")
+		ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://192.168.2.11/index.php"}), mustJSON("200 OK"), false)
+		ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": `sqlcmd -S 192.168.2.11 -U sa -P pass -Q "EXEC xp_cmdshell 'whoami'"`}), mustJSON("nt authority\\system"), false)
+
+		res, err := ts.resolveRealDirectionCtx(context.Background(), resolveDirOpts{
+			ExcludeHostLiveness:   true,
+			RequireDisambiguation: true,
+			TextParts: []string{
+				"xp_cmdshell returned nt authority\\system on 192.168.2.11",
+				"MSSQL xp_cmdshell RCE",
+				"MSSQL xp_cmdshell",
+			},
+			Summary: "MSSQL xp_cmdshell RCE",
+		})
+		if err != nil {
+			t.Fatalf("resolveRealDirectionCtx failed: %v", err)
+		}
+		if res.RouteKey != "mssql://192.168.2.11:1433" {
+			t.Fatalf("expected mssql://192.168.2.11:1433, got %+v", res)
+		}
+	})
+
+	t.Run("HTTP SQLi mentioning MSSQL still binds to HTTP route", func(t *testing.T) {
+		ts := NewToolSet(nil, "worker")
+		ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s 'http://192.168.2.11/index.php?id=1'"}), mustJSON("Microsoft SQL Server error"), false)
+
+		res, err := ts.resolveRealDirectionCtx(context.Background(), resolveDirOpts{
+			ExcludeHostLiveness:   true,
+			RequireDisambiguation: true,
+			TextParts: []string{
+				"GET http://192.168.2.11/index.php?id=1 returned MSSQL error-based SQL injection",
+				"SQL injection on /index.php leaking MSSQL database version",
+				"MSSQL Error-Based SQL Injection",
+			},
+			Summary: "SQL injection on /index.php",
+		})
+		if err != nil {
+			t.Fatalf("resolveRealDirectionCtx failed: %v", err)
+		}
+		if res.RouteKey != "GET 192.168.2.11/index.php" {
+			t.Fatalf("expected GET 192.168.2.11/index.php, got %+v", res)
+		}
+	})
+
+	t.Run("SMB and AJP findings do not bind to unrelated HTTP route", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			parts []string
+		}{
+			{"SMB MS17-010", []string{"MS17-010 EternalBlue confirmed on 192.168.2.11:445", "SMB EternalBlue RCE", "SMB MS17-010"}},
+			{"AJP Ghostcat", []string{"AJP Ghostcat file read on 8009/tcp", "AJP13 Ghostcat arbitrary file read", "AJP Ghostcat"}},
+			{"Redis unauth", []string{"redis-cli 192.168.2.11:6379 INFO succeeded without auth", "Redis unauthenticated access", "Redis Unauth"}},
+		} {
+			ts := NewToolSet(nil, "worker")
+			ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://192.168.2.11/index.php"}), mustJSON("200 OK"), false)
+			res, err := ts.resolveRealDirectionCtx(context.Background(), resolveDirOpts{
+				ExcludeHostLiveness:   true,
+				RequireDisambiguation: true,
+				TextParts:             tc.parts,
+				Summary:               tc.name,
+			})
+			if err != nil {
+				t.Fatalf("%s: resolveRealDirectionCtx failed: %v", tc.name, err)
+			}
+			if res.RouteKey != "" {
+				t.Fatalf("%s: expected empty RouteKey, got %+v", tc.name, res)
+			}
+		}
+	})
+}

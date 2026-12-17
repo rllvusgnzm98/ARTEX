@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -311,6 +313,11 @@ var skipLocalShellCommands = map[string]bool{
 	"[": true, "[[": true, "tee": true, "xargs": true, "dirname": true, "basename": true,
 }
 
+var (
+	durationOrSizeTokenPattern  = regexp.MustCompile(`(?i)^\d+(?:ns|us|ms|s|m|h|d|b|kb|mb|gb|k|g)$`)
+	singleLabelDigitUnitPattern = regexp.MustCompile(`(?i)^\d+(?:ns|us|µs|ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|y|yr|yrs|b|k|kb|kib|mb|mib|g|gb|gib|t|tb|tib|p|pb|pib|bps|kbps|mbps|gbps)$`)
+)
+
 func isValidRouteHost(host string) bool {
 	h := strings.TrimSpace(host)
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) >= 2 {
@@ -328,8 +335,14 @@ func isValidRouteHost(host string) bool {
 	if ip := net.ParseIP(h); ip != nil {
 		return true
 	}
+	if durationOrSizeTokenPattern.MatchString(h) {
+		return false
+	}
 	hasLetter := false
 	labels := strings.Split(h, ".")
+	if len(labels) == 1 && singleLabelDigitUnitPattern.MatchString(h) {
+		return false
+	}
 	for _, lbl := range labels {
 		if len(lbl) == 0 || len(lbl) > 63 {
 			return false
@@ -1131,7 +1144,7 @@ func extractBashObservedRoutes(command, resultText string, isErr bool) []Observe
 			out = append(out, extractNetcatRoutes(tokens[1:], resultText, isErr)...)
 		case "ssh", "scp", "sftp":
 			out = append(out, extractSSHRoutes(cmdBase, tokens[1:], resultText, isErr)...)
-		case "smbclient", "smbmap", "crackmapexec", "nxc", "netexec", "evil-winrm", "openssl", "psql", "mysql", "redis-cli", "mongosh", "mongo", "ftp", "ldapsearch":
+		case "smbclient", "smbmap", "crackmapexec", "nxc", "netexec", "evil-winrm", "openssl", "psql", "mysql", "redis-cli", "mongosh", "mongo", "ftp", "ldapsearch", "sqlcmd":
 			out = append(out, extractServiceCLIRoutes(cmdBase, tokens[1:], resultText, isErr)...)
 		default:
 			if strings.HasPrefix(cmdBase, "impacket-") || strings.HasSuffix(cmdBase, "exec.py") || cmdBase == "secretsdump.py" || cmdBase == "mssqlclient.py" {
@@ -1468,7 +1481,19 @@ func extractNmapRoutes(args []string, resultText string, isErr bool) []ObservedR
 	isHostOnly := false
 	port := 0
 	var hosts []string
-	skipNext := map[string]bool{"-oN": true, "-oX": true, "-oG": true, "-oA": true, "-iL": true, "-e": true, "--script": true, "--min-rate": true, "-T": true}
+	skipNext := map[string]bool{
+		"-oN": true, "-oX": true, "-oG": true, "-oA": true, "-iL": true, "-e": true,
+		"--script": true, "--min-rate": true, "-T": true,
+		"--host-timeout": true, "--script-timeout": true,
+		"--max-rtt-timeout": true, "--min-rtt-timeout": true, "--initial-rtt-timeout": true,
+		"--max-retries": true, "--scan-delay": true, "--max-scan-delay": true,
+		"--min-hostgroup": true, "--max-hostgroup": true,
+		"--min-parallelism": true, "--max-parallelism": true,
+		"--stats-every": true, "--script-args": true, "--script-args-file": true,
+		"--proxies": true, "--source-port": true, "-g": true, "-S": true, "-D": true,
+		"--data-length": true, "--ttl": true, "--max-rate": true, "--top-ports": true,
+		"--exclude": true, "--excludefile": true, "-b": true,
+	}
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "-sn" || tok == "-sP" {
@@ -1516,7 +1541,10 @@ func extractNmapRoutes(args []string, resultText string, isErr bool) []ObservedR
 
 func extractNetcatRoutes(args []string, resultText string, isErr bool) []ObservedRequestRoute {
 	proto := "tcp"
-	skipNext := map[string]bool{"-w": true, "-W": true, "-p": true, "-s": true, "-e": true, "-c": true, "-X": true, "-x": true}
+	skipNext := map[string]bool{
+		"-w": true, "-W": true, "-p": true, "-s": true, "-e": true, "-c": true, "-X": true, "-x": true,
+		"-i": true, "-q": true, "-G": true, "-C": true, "-T": true,
+	}
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -1641,6 +1669,42 @@ func extractServiceCLIRoutes(cmdBase string, args []string, resultText string, i
 					return []ObservedRequestRoute{r}
 				}
 			}
+		}
+		return nil
+	case "sqlcmd":
+		host, port := "", 1433
+		parseSQLCmdTarget := func(raw string) {
+			s := strings.TrimSpace(raw)
+			if strings.HasPrefix(strings.ToLower(s), "tcp:") {
+				s = s[4:]
+			}
+			if comma := strings.LastIndexByte(s, ','); comma > 0 {
+				if p, err := strconv.Atoi(strings.TrimSpace(s[comma+1:])); err == nil && p > 0 {
+					port = p
+					s = s[:comma]
+				}
+			}
+			if slash := strings.IndexAny(s, `\/`); slash > 0 {
+				s = s[:slash]
+			}
+			h, p := splitHostPortLoose(s, port)
+			host = h
+			port = p
+		}
+		for i := 0; i < len(args); i++ {
+			tok := args[i]
+			if (tok == "-S" || tok == "--server") && i+1 < len(args) {
+				parseSQLCmdTarget(args[i+1])
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "-S") && len(tok) > 2 {
+				parseSQLCmdTarget(tok[2:])
+				continue
+			}
+		}
+		if r, ok := buildTransportRoute("mssql", host, port, resultText, isErr); ok {
+			return []ObservedRequestRoute{r}
 		}
 		return nil
 	}
@@ -1792,6 +1856,150 @@ func splitHostPortLoose(addr string, defaultPort int) (string, int) {
 	return strings.Trim(a, "[]"), defaultPort
 }
 
+var localInterfaceIPsFunc = cachedLocalNonLoopbackIPs
+
+var (
+	localIFCacheMu   sync.Mutex
+	localIFCacheIPs  map[string]bool
+	localIFCacheTime time.Time
+)
+
+func cachedLocalNonLoopbackIPs() map[string]bool {
+	localIFCacheMu.Lock()
+	cached := localIFCacheIPs
+	fresh := cached != nil && time.Since(localIFCacheTime) < 30*time.Second
+	localIFCacheMu.Unlock()
+	if !fresh {
+		collected := collectLocalNonLoopbackNICIPs()
+		localIFCacheMu.Lock()
+		localIFCacheIPs = collected
+		localIFCacheTime = time.Now()
+		cached = collected
+		localIFCacheMu.Unlock()
+	}
+	out := make(map[string]bool, len(cached)+1)
+	for k := range cached {
+		out[k] = true
+	}
+	if cb := strings.TrimSpace(config.CallbackAddr()); cb != "" {
+		cbHost := cb
+		if u, err := url.Parse(cb); err == nil && u != nil && u.Hostname() != "" {
+			cbHost = u.Hostname()
+		} else if h, _, err := net.SplitHostPort(cb); err == nil && h != "" {
+			cbHost = h
+		}
+		cbHost = strings.Trim(strings.TrimSpace(cbHost), "[]")
+		if ip := net.ParseIP(cbHost); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+			out[strings.ToLower(ip.String())] = true
+		}
+	}
+	return out
+}
+
+func collectLocalNonLoopbackNICIPs() map[string]bool {
+	out := make(map[string]bool)
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		out[strings.ToLower(ip.String())] = true
+	}
+	return out
+}
+
+func isLoopbackHostOrIP(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if zone := strings.IndexByte(h, '%'); zone > 0 {
+		h = h[:zone]
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isHostExplicitlyAuthorizedInScopeRows(ip net.IP, rows []db.TaskScope) bool {
+	if ip == nil || len(rows) == 0 {
+		return false
+	}
+	for _, r := range rows {
+		if r.Kind == "exclude_ip" || r.Kind == "exclude_cidr" {
+			if _, n, err := net.ParseCIDR(strings.TrimSpace(r.Net)); err == nil && n.Contains(ip) {
+				return false
+			}
+			if exIP := net.ParseIP(strings.TrimSpace(r.Net)); exIP != nil && exIP.Equal(ip) {
+				return false
+			}
+		}
+	}
+	for _, r := range rows {
+		if !db.IsAuthorizedTaskScopeRow(r) {
+			continue
+		}
+		netStr := strings.TrimSpace(r.Net)
+		if netStr == "" {
+			continue
+		}
+		switch r.Kind {
+		case "ip":
+			if _, n, err := net.ParseCIDR(netStr); err == nil && n.Contains(ip) {
+				return true
+			}
+			if scIP := net.ParseIP(netStr); scIP != nil && scIP.Equal(ip) {
+				return true
+			}
+		case "cidr":
+			if _, n, err := net.ParseCIDR(netStr); err == nil {
+				ones, bits := n.Mask.Size()
+				if ones == bits && n.Contains(ip) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) isLocalNonLoopbackInterfaceRoute(r ObservedRequestRoute) bool {
+	h := strings.TrimSpace(strings.Trim(r.DstHost, "[]"))
+	if h == "" || isLoopbackHostOrIP(h) {
+		return false
+	}
+	if zone := strings.IndexByte(h, '%'); zone > 0 {
+		h = h[:zone]
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return false
+	}
+	localIPs := localInterfaceIPsFunc()
+	if !localIPs[strings.ToLower(ip.String())] {
+		return false
+	}
+	if t != nil && t.as != nil && t.taskID > 0 {
+		if rows, err := t.as.ListTaskScope(t.taskID); err == nil {
+			if isHostExplicitlyAuthorizedInScopeRows(ip, rows) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ObserveToolExecution extracts canonical routes from one real tool invocation,
 // updates route_health and direction_ledger (when enabled), and caches the route
 // on the ToolSet's RequestRouteTracker for automatic attribution.
@@ -1810,6 +2018,9 @@ func (t *ToolSet) ObserveToolExecution(ctx context.Context, toolName string, inp
 	tracker := t.requestTracker()
 	var recorded []ObservedRequestRoute
 	for _, r := range routes {
+		if t.isLocalNonLoopbackInterfaceRoute(r) {
+			continue
+		}
 		if t.as != nil && t.taskID > 0 && r.RouteKey != "" {
 			var ownerIntent *int64
 			if t.ownerNode > 0 {

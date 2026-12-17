@@ -48,7 +48,7 @@ func (s *Server) addCredentialTool() actool.CoreTool {
 		Description: "【凭据登记】把从目标读到的口令/hash/密钥/ticket 登记为平台管理的凭据（secret AES-GCM 加密落库）。" +
 			"来源（source）写清楚从哪来，并尽量带上主机 IP/域名与 ssh/rdp/smb/winrm 等服务关键词，复用打分会用到；" +
 			"建议提供 host_asset_id 或 host（未传 host_asset_id 时平台会自动按 host 或 source 中的首个 IP/域名解析关联资产）。" +
-			"登记结果返回 credential_id（不明文回显 secret）；后续建立会话或验证越权时把该 credential_id 传给 register_session 或 dual_account_verify，验证通过后会自动标记为 verified。",
+			"登记结果返回 credential_id（不明文回显 secret）；后续建立会话或验证越权时把该 credential_id 传给 register_session（如 ssh/winrm/mssql/smb/wmi）或 dual_account_verify，verified 状态会自动联动更新。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -557,6 +557,64 @@ func (s *Server) observeCredentialVerified(ctx context.Context, taskID, credID i
 		return "凭据属于本任务，但标记已验证失败", false
 	}
 	return "", true
+}
+
+func splitCredentialDomainUser(raw string) (domain, user string) {
+	raw = strings.TrimSpace(raw)
+	if i := strings.LastIndex(raw, `\`); i >= 0 {
+		return strings.TrimSpace(raw[:i]), strings.TrimSpace(raw[i+1:])
+	}
+	return "", raw
+}
+
+func credentialUsernameMatches(credUser, sessionUser string) bool {
+	d1, u1 := splitCredentialDomainUser(credUser)
+	d2, u2 := splitCredentialDomainUser(sessionUser)
+	if u1 == "" || u2 == "" || !strings.EqualFold(u1, u2) {
+		return false
+	}
+	if d1 != "" && d2 != "" && !strings.EqualFold(d1, d2) {
+		return false
+	}
+	return true
+}
+
+// observeMatchingCredentialsVerified 在逻辑会话登记成功且未指定 credential_id 时调用：
+// 仅当传入非空 username 与非空 password/hash，且本任务未验证凭据的用户名（不区分大小写，
+// 单侧省略 DOMAIN\ 时按基用户名比对）与解密后的 c.Secret 精确一致时，才标记为已验证。
+// 绝不在日志或返回值中泄露 c.Secret。
+func (s *Server) observeMatchingCredentialsVerified(ctx context.Context, taskID, hostAssetID int64, host, username, secret string) []int64 {
+	if s == nil || s.credStore == nil || taskID <= 0 {
+		return nil
+	}
+	username = strings.TrimSpace(username)
+	if username == "" || secret == "" {
+		return nil
+	}
+	listed, err := s.credStore.ListByTask(ctx, taskID)
+	if err != nil {
+		log.Printf("[credentials] auto-verify list task=%d: %v", taskID, err)
+		return nil
+	}
+	var verifiedIDs []int64
+	for _, c := range listed.Items {
+		if c == nil || c.ID <= 0 || c.Verified {
+			continue
+		}
+		if !credentialUsernameMatches(c.Username, username) {
+			continue
+		}
+		if c.Secret != secret {
+			continue
+		}
+		if err := s.credStore.SetVerified(ctx, c.ID, true); err != nil {
+			log.Printf("[credentials] auto-verify SetVerified id=%d task=%d: %v", c.ID, taskID, err)
+			continue
+		}
+		log.Printf("[credentials] auto-verified credential id=%d task=%d host=%s host_asset_id=%d", c.ID, taskID, host, hostAssetID)
+		verifiedIDs = append(verifiedIDs, c.ID)
+	}
+	return verifiedIDs
 }
 
 // workerCredentialSeed 渲染本任务仍有效的继承凭据线索。查失败或没有继承凭据时返回空串，

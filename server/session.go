@@ -42,10 +42,10 @@ const (
 )
 
 // isLogicalSessionKind reports whether kind is a lightweight logical session
-// (winrm / ssh / msf_bind) that persists connection metadata without an active HTTP probe.
+// (winrm / ssh / msf_bind / mssql / smb / wmi) that persists connection metadata without an active HTTP probe.
 func isLogicalSessionKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "winrm", "ssh", "msf_bind":
+	case "winrm", "ssh", "msf_bind", "mssql", "smb", "wmi":
 		return true
 	default:
 		return false
@@ -189,49 +189,59 @@ func (s *Server) sessionTools() []actool.CoreTool {
 	}
 }
 
-// registerSessionTool 把已经存在的 HTTP 立足点或逻辑连接（winrm/ssh/msf_bind）登记为平台管理的会话：
+// registerSessionTool 把已经存在的 HTTP 立足点或逻辑连接（winrm/ssh/msf_bind/mssql/smb/wmi）登记为平台管理的会话：
 // HTTP 类型先做无害连通性探测（支持 GET/POST），成功才落库；失败返回原因，不伪造成功。
-// 逻辑类型（winrm/ssh/msf_bind）直接将连接元数据落库，不发起 HTTP 探针。
+// 逻辑类型（winrm/ssh/msf_bind/mssql/smb/wmi）直接将连接元数据落库，不发起 HTTP 探针。
 // 本工具不生成任何载荷，只对接已经存在的立足点。
 func (s *Server) registerSessionTool() actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: "register_session",
-		Description: "把已经存在的 HTTP 立足点或轻量逻辑连接（winrm/ssh/msf_bind）登记为平台管理的会话。" +
+		Description: "把已经存在的 HTTP 立足点或轻量逻辑连接（winrm/ssh/msf_bind/mssql/smb/wmi）登记为平台管理的会话。" +
 			"HTTP 通道类型：php / phpcmd / jsp / aspx / auto（自动探测），可选 method=POST|GET；" +
 			"已有加密通道可传 lang=phpenc|jspenc 且提供 secret（既有密钥）。" +
-			"逻辑连接类型：传 kind=winrm|ssh|msf_bind（附 host/url、port、username、method、notes），直接登记台账不发 HTTP 探针。" +
+			"逻辑连接类型：传 kind=winrm|ssh|msf_bind|mssql|smb|wmi（附 host/url、port、username、password、method、notes），直接登记台账不发 HTTP 探针。" +
 			"本工具不生成任何载荷，只对接已经存在的立足点。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"url":           strParam("立足点完整 URL，含协议（HTTP 通道必填；逻辑会话 winrm/ssh/msf_bind 未传 host 时必填）"),
-				"kind":          strParam("可选，会话类型：http（默认，走 HTTP 探针）| winrm | ssh | msf_bind（轻量逻辑连接登记，不发 HTTP 探针）"),
-				"method":        strParam("可选，HTTP 通道请求方式：POST（默认）| GET；逻辑会话可存连接/认证方法说明"),
-				"host":          strParam("可选，目标主机 IP/域名（逻辑会话 winrm/ssh/msf_bind 未传 url 时使用）"),
-				"port":          map[string]any{"type": "integer", "description": "可选，连接端口（用于逻辑会话 winrm/ssh/msf_bind）"},
-				"username":      strParam("可选，连接用户名（用于逻辑会话 winrm/ssh/msf_bind）"),
-				"notes":         strParam("可选，连接备注/复用说明（用于逻辑会话 winrm/ssh/msf_bind）"),
-				"password":      strParam("连接参数名（POST/GET 字段名，默认 cmd；加密通道不需要；逻辑会话可选存连接口令）"),
-				"lang":          strParam("HTTP 通道类型：php / phpcmd / jsp / aspx / auto（默认 auto）；phpenc / jspenc（已有加密通道）"),
-				"secret":        strParam("已有加密通道的密钥（仅 phpenc/jspenc 必填）"),
-				"credential_id": map[string]any{"type": "integer", "description": "可选。当平台探针成功或已验证的 SSH/WinRM 等逻辑会话完成登记（或复用）后，若该凭据属于本任务或已继承进本任务，才标记为已验证。0 或缺省不处理。模型自称已验证不会被采纳；不属于本任务的 id 只附加非致命提示，不影响登记成功。"},
+				"url":            strParam("立足点完整 URL，含协议（HTTP 通道必填；逻辑会话 winrm/ssh/msf_bind/mssql/smb/wmi 未传 host 时必填）"),
+				"kind":           strParam("可选，会话类型：http（默认，走 HTTP 探针）| winrm | ssh | msf_bind | mssql | smb | wmi（轻量逻辑连接登记，不发 HTTP 探针）"),
+				"method":         strParam("可选，HTTP 通道请求方式：POST（默认）| GET；逻辑会话可存连接/认证方法说明（如 xp_cmdshell/psexec/wmiexec/key）"),
+				"host":           strParam("可选，目标主机 IP/域名（逻辑会话 winrm/ssh/msf_bind/mssql/smb/wmi 未传 url 时使用）"),
+				"port":           map[string]any{"type": "integer", "description": "可选，连接端口（用于逻辑会话 winrm/ssh/msf_bind/mssql/smb/wmi）"},
+				"username":       strParam("可选，连接用户名（用于逻辑会话 winrm/ssh/msf_bind/mssql/smb/wmi）"),
+				"notes":          strParam("可选，连接备注/复用说明（用于逻辑会话 winrm/ssh/msf_bind/mssql/smb/wmi）"),
+				"password":       strParam("连接参数名（POST/GET 字段名，默认 cmd；加密通道不需要；逻辑会话可选存连接口令/hash）"),
+				"lang":           strParam("HTTP 通道类型：php / phpcmd / jsp / aspx / auto（默认 auto）；phpenc / jspenc（已有加密通道）"),
+				"secret":         strParam("已有加密通道的密钥（仅 phpenc/jspenc 必填）"),
+				"os":             strParam("可选，目标操作系统与版本（如 Ubuntu 18.04 / Windows Server 2012 R2）"),
+				"device_type":    strParam("可选，设备类型：router|firewall|gateway|dc|server|container|pc|mobile|iot|other"),
+				"hostname":       strParam("可选，目标主机名"),
+				"privilege":      strParam("可选，当前控制权限等级：root|system|domain_admin|admin|user"),
+				"control_method": strParam("可选，控制手段简述，如 SSH 公钥 / MSSQL xp_cmdshell / PHP Webshell / WinRM"),
+				"credential_id":  map[string]any{"type": "integer", "description": "可选。当平台探针成功或已验证的 SSH/WinRM/MSSQL/SMB/WMI 等逻辑会话完成登记（或复用）后，若该凭据属于本任务或已继承进本任务，才标记为已验证。0 或缺省时若传入匹配的 username+password 也会自动关联已验证状态。模型自称已验证不会被采纳；不属于本任务的 id 只附加非致命提示，不影响登记成功。"},
 			},
 		},
 		ReadOnly:    func(json.RawMessage) bool { return false },
 		Permissions: sessionPerm,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
-				URL          string `json:"url"`
-				Kind         string `json:"kind"`
-				Method       string `json:"method"`
-				Host         string `json:"host"`
-				Port         int    `json:"port"`
-				Username     string `json:"username"`
-				Notes        string `json:"notes"`
-				Password     string `json:"password"`
-				Lang         string `json:"lang"`
-				Secret       string `json:"secret"`
-				CredentialID int64  `json:"credential_id"`
+				URL           string `json:"url"`
+				Kind          string `json:"kind"`
+				Method        string `json:"method"`
+				Host          string `json:"host"`
+				Port          int    `json:"port"`
+				Username      string `json:"username"`
+				Notes         string `json:"notes"`
+				Password      string `json:"password"`
+				Lang          string `json:"lang"`
+				Secret        string `json:"secret"`
+				OS            string `json:"os"`
+				DeviceType    string `json:"device_type"`
+				Hostname      string `json:"hostname"`
+				Privilege     string `json:"privilege"`
+				ControlMethod string `json:"control_method"`
+				CredentialID  int64  `json:"credential_id"`
 			}
 			_ = json.Unmarshal(in, &a)
 			a.URL = strings.TrimSpace(a.URL)
@@ -239,12 +249,19 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 			if kind == "" && isLogicalSessionKind(a.Lang) {
 				kind = strings.ToLower(strings.TrimSpace(a.Lang))
 			}
+			meta := sessionHostMeta{
+				OS:            strings.TrimSpace(a.OS),
+				DeviceType:    strings.TrimSpace(a.DeviceType),
+				Hostname:      strings.TrimSpace(a.Hostname),
+				Privilege:     strings.TrimSpace(a.Privilege),
+				ControlMethod: strings.TrimSpace(a.ControlMethod),
+			}
 
 			if isLogicalSessionKind(kind) {
-				return s.registerLogicalSession(ctx, kind, a.URL, a.Host, a.Port, a.Username, a.Password, a.Method, a.Lang, a.Notes, a.CredentialID)
+				return s.registerLogicalSession(ctx, kind, a.URL, a.Host, a.Port, a.Username, a.Password, a.Method, a.Lang, a.Notes, meta, a.CredentialID)
 			}
 			if kind != "" && kind != "http" && !strings.HasPrefix(kind, "http_") {
-				return actool.Errorf(fmt.Sprintf("不支持的会话类型 %q（支持 http / winrm / ssh / msf_bind）", a.Kind)), nil
+				return actool.Errorf(fmt.Sprintf("不支持的会话类型 %q（支持 http / winrm / ssh / msf_bind / mssql / smb / wmi）", a.Kind)), nil
 			}
 			if a.URL == "" {
 				return actool.Errorf("url 为必填参数"), nil
@@ -298,6 +315,7 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 						s.sessStore.SetHostAsset(ctx, existing.ID, aid)
 					}
 				}
+				s.enrichSessionHostAsset(ctx, ri.TaskID, urlHostname(a.URL), info.Platform, meta)
 				return s.httpRegisterResult(ctx, existing.ID, true, info, epMethod, assetID, warn, ri.TaskID, a.CredentialID)
 			}
 			rec := &db.SessionRecord{
@@ -322,20 +340,69 @@ func (s *Server) registerSessionTool() actool.CoreTool {
 					s.sessStore.SetHostAsset(ctx, id, aid)
 				}
 			}
+			s.enrichSessionHostAsset(ctx, ri.TaskID, urlHostname(a.URL), info.Platform, meta)
 			return s.httpRegisterResult(ctx, id, false, info, epMethod, assetID, warn, ri.TaskID, a.CredentialID)
 		},
 	})
 }
 
+type sessionHostMeta struct {
+	OS            string
+	DeviceType    string
+	Hostname      string
+	Privilege     string
+	ControlMethod string
+}
+
+func urlHostname(rawURL string) string {
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		return strings.TrimSpace(u.Hostname())
+	}
+	return ""
+}
+
+func (s *Server) enrichSessionHostAsset(ctx context.Context, taskID int64, host, fallbackPlatform string, meta sessionHostMeta) {
+	if s.m == nil || s.m.Assets() == nil || net.ParseIP(host) == nil {
+		return
+	}
+	osVal := meta.OS
+	if osVal == "" {
+		osVal = strings.TrimSpace(fallbackPlatform)
+	}
+	extra := map[string]any{}
+	if osVal != "" {
+		extra["os"] = osVal
+	}
+	if meta.DeviceType != "" {
+		extra["device_type"] = meta.DeviceType
+	}
+	if meta.Hostname != "" {
+		extra["hostname"] = meta.Hostname
+	}
+	if len(extra) == 0 {
+		return
+	}
+	_, _ = s.m.Assets().UpsertIPCtx(ctx, db.UpsertIPReq{
+		IP:     host,
+		Extra:  extra,
+		TaskID: taskID,
+	})
+}
+
 type logicalSessionSecret struct {
-	Kind     string `json:"kind"`
-	URL      string `json:"url"`
-	Host     string `json:"host,omitempty"`
-	Port     int    `json:"port,omitempty"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	Method   string `json:"method,omitempty"`
-	Notes    string `json:"notes,omitempty"`
+	Kind          string `json:"kind"`
+	URL           string `json:"url"`
+	Host          string `json:"host,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	Method        string `json:"method,omitempty"`
+	Notes         string `json:"notes,omitempty"`
+	OS            string `json:"os,omitempty"`
+	DeviceType    string `json:"device_type,omitempty"`
+	Hostname      string `json:"hostname,omitempty"`
+	Privilege     string `json:"privilege,omitempty"`
+	ControlMethod string `json:"control_method,omitempty"`
 }
 
 func resolveLogicalSessionEndpoint(kind, rawURL, rawHost string, rawPort int) (sessURL, host string, port int) {
@@ -418,7 +485,7 @@ func (s *Server) httpRegisterResult(ctx context.Context, id int64, reused bool, 
 }
 
 // normalizeSessionURL normalizes a session URL for deduplication comparisons:
-// lowercases scheme/host, strips default scheme ports (:80/:443/:22/:5985), and
+// lowercases scheme/host, strips default scheme ports (:80/:443/:22/:5985/:1433/:445/:135), and
 // removes a bare trailing slash when there is no query string.
 func normalizeSessionURL(raw string) string {
 	raw = strings.TrimSpace(raw)
@@ -443,6 +510,12 @@ func normalizeSessionURL(raw string) string {
 	case scheme == "ssh" && port == "22":
 		port = ""
 	case scheme == "winrm" && port == "5985":
+		port = ""
+	case scheme == "mssql" && port == "1433":
+		port = ""
+	case scheme == "smb" && port == "445":
+		port = ""
+	case scheme == "wmi" && port == "135":
 		port = ""
 	}
 	var hostPort string
@@ -531,7 +604,7 @@ func (s *Server) findExistingAliveSession(ctx context.Context, taskID int64, kin
 	return findReusableSession(recs, taskID, kind, targetURL, hostAssetID, username)
 }
 
-func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHost string, rawPort int, username, password, method, lang, notes string, credentialID int64) (actool.Result, error) {
+func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHost string, rawPort int, username, password, method, lang, notes string, hostMeta sessionHostMeta, credentialID int64) (actool.Result, error) {
 	if s.sessStore == nil {
 		return actool.Errorf("会话子系统未就绪"), nil
 	}
@@ -553,16 +626,32 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	ri := agent.RunInfoFrom(ctx)
 	var assetID int64
 	if s.m != nil && s.m.Assets() != nil && net.ParseIP(host) != nil {
+		extra := map[string]any{}
+		if hostMeta.OS != "" {
+			extra["os"] = hostMeta.OS
+		}
+		if hostMeta.DeviceType != "" {
+			extra["device_type"] = hostMeta.DeviceType
+		}
+		if hostMeta.Hostname != "" {
+			extra["hostname"] = hostMeta.Hostname
+		}
 		if aid, aerr := s.m.Assets().UpsertIP(db.UpsertIPReq{
-			IP: host, TaskID: ri.TaskID,
+			IP: host, Extra: extra, TaskID: ri.TaskID,
 		}); aerr == nil {
 			assetID = aid
 		}
 	}
 	matchUser := username
-	if matchUser == "" {
-		if u, uerr := url.Parse(sessURL); uerr == nil && u.User != nil {
+	matchSecret := password
+	if u, uerr := url.Parse(sessURL); uerr == nil && u.User != nil {
+		if matchUser == "" {
 			matchUser = strings.TrimSpace(u.User.Username())
+		}
+		if matchSecret == "" {
+			if p, ok := u.User.Password(); ok {
+				matchSecret = p
+			}
 		}
 	}
 	if existing := s.findExistingAliveSession(ctx, ri.TaskID, kind, sessURL, assetID, matchUser); existing != nil {
@@ -589,21 +678,41 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 		if meta.Notes == "" {
 			meta.Notes = notes
 		}
+		if meta.OS == "" {
+			meta.OS = hostMeta.OS
+		}
+		if meta.DeviceType == "" {
+			meta.DeviceType = hostMeta.DeviceType
+		}
+		if meta.Hostname == "" {
+			meta.Hostname = hostMeta.Hostname
+		}
+		if meta.Privilege == "" {
+			meta.Privilege = hostMeta.Privilege
+		}
+		if meta.ControlMethod == "" {
+			meta.ControlMethod = hostMeta.ControlMethod
+		}
 		existingLang := existing.Lang
 		if existingLang == "" {
 			existingLang = langVal
 		}
-		return s.logicalRegisterResult(ctx, existing.ID, true, existing.Kind, existingLang, existing.URL, meta.Host, meta.Port, meta.Username, meta.Method, meta.Notes, assetID, warn, ri.TaskID, credentialID)
+		return s.logicalRegisterResult(ctx, existing.ID, true, existing.Kind, existingLang, existing.URL, meta.Host, meta.Port, meta.Username, meta.Method, meta.Notes, assetID, warn, ri.TaskID, credentialID, matchUser, matchSecret)
 	}
 	sec := logicalSessionSecret{
-		Kind:     kind,
-		URL:      sessURL,
-		Host:     host,
-		Port:     port,
-		Username: username,
-		Password: password,
-		Method:   method,
-		Notes:    notes,
+		Kind:          kind,
+		URL:           sessURL,
+		Host:          host,
+		Port:          port,
+		Username:      username,
+		Password:      password,
+		Method:        method,
+		Notes:         notes,
+		OS:            hostMeta.OS,
+		DeviceType:    hostMeta.DeviceType,
+		Hostname:      hostMeta.Hostname,
+		Privilege:     hostMeta.Privilege,
+		ControlMethod: hostMeta.ControlMethod,
 	}
 	secretBytes, err := json.Marshal(sec)
 	if err != nil {
@@ -626,10 +735,10 @@ func (s *Server) registerLogicalSession(ctx context.Context, kind, rawURL, rawHo
 	if added, total := agent.ExtendWorkerProgressFromContext(ctx, 5*time.Minute); added > 0 {
 		log.Printf("[session] task %d intent #%d 登记逻辑立足点(%s)，运行预算续期 +%s（累计 +%s）", ri.TaskID, ri.IntentID, kind, added, total)
 	}
-	return s.logicalRegisterResult(ctx, id, false, kind, langVal, sessURL, host, port, username, method, notes, assetID, warn, ri.TaskID, credentialID)
+	return s.logicalRegisterResult(ctx, id, false, kind, langVal, sessURL, host, port, username, method, notes, assetID, warn, ri.TaskID, credentialID, matchUser, matchSecret)
 }
 
-func (s *Server) logicalRegisterResult(ctx context.Context, id int64, reused bool, kind, langVal, sessURL, host string, port int, username, method, notes string, assetID int64, warn string, taskID, credID int64) (actool.Result, error) {
+func (s *Server) logicalRegisterResult(ctx context.Context, id int64, reused bool, kind, langVal, sessURL, host string, port int, username, method, notes string, assetID int64, warn string, taskID, credID int64, matchUser, matchSecret string) (actool.Result, error) {
 	msg := fmt.Sprintf("已登记 %s 逻辑连接（未执行 HTTP 探针），后续单兵可通过台账发现并复用", kind)
 	if reused {
 		msg = fmt.Sprintf("复用已存在的存活 %s 逻辑会话 #%d（已刷新心跳）", kind, id)
@@ -665,10 +774,15 @@ func (s *Server) logicalRegisterResult(ctx context.Context, id int64, reused boo
 	if warn != "" {
 		out["roe_warning"] = warn
 	}
-	if note, ok := s.observeCredentialVerified(ctx, taskID, credID); note != "" {
-		out["credential_warning"] = note
-	} else if ok {
+	if credID > 0 {
+		if note, ok := s.observeCredentialVerified(ctx, taskID, credID); note != "" {
+			out["credential_warning"] = note
+		} else if ok {
+			out["credential_verified"] = true
+		}
+	} else if ids := s.observeMatchingCredentialsVerified(ctx, taskID, assetID, host, matchUser, matchSecret); len(ids) > 0 {
 		out["credential_verified"] = true
+		out["credential_verified_ids"] = ids
 	}
 	return jsonResult(out)
 }

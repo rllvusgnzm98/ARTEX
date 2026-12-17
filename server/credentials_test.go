@@ -891,7 +891,7 @@ func TestCredentialToolSchemaGuidance(t *testing.T) {
 	s := &Server{}
 	tool := s.addCredentialTool()
 	desc := tool.Description()
-	for _, kw := range []string{"host_asset_id", "host", "register_session", "dual_account_verify", "verified"} {
+	for _, kw := range []string{"host_asset_id", "host", "register_session", "dual_account_verify", "verified", "mssql", "smb", "wmi"} {
 		if !strings.Contains(desc, kw) {
 			t.Fatalf("add_credential description should mention %q: %s", kw, desc)
 		}
@@ -1034,5 +1034,90 @@ func TestCredentialAddAutoResolvesHostAssetID(t *testing.T) {
 	}
 	if rec, _ := cs.Get(context.Background(), cid6); rec == nil || rec.HostAssetID != 0 {
 		t.Fatalf("out-of-scope IP must leave HostAssetID=0: %+v", rec)
+	}
+}
+
+func TestCredentialUsernameMatchesAndAutoVerify(t *testing.T) {
+	cases := []struct {
+		credUser    string
+		sessionUser string
+		want        bool
+	}{
+		{`CORP\Administrator`, `administrator`, true},
+		{`administrator`, `CORP\Administrator`, true},
+		{`CORP\Admin`, `corp\admin`, true},
+		{`CORP\Admin`, `OTHER\Admin`, false},
+		{``, `admin`, false},
+		{`admin`, ``, false},
+		{`alice`, `bob`, false},
+	}
+	for _, tc := range cases {
+		if got := credentialUsernameMatches(tc.credUser, tc.sessionUser); got != tc.want {
+			t.Fatalf("credentialUsernameMatches(%q, %q) = %v, want %v", tc.credUser, tc.sessionUser, got, tc.want)
+		}
+	}
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	task, err := m.CreateTaskWithOptions("auto verify creds", "fixture", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := mustTaskID(t, task.ID)
+	t.Cleanup(func() {
+		_, _ = m.PG().Exec(`DELETE FROM credentials WHERE task_id=$1`, taskID)
+		_ = m.PG().DeleteTask(taskID)
+	})
+
+	cs := db.NewCredentialStore(m.PG(), []byte("auto-verify-cred-test-master-key"))
+	s := &Server{credStore: cs, m: m}
+	ctx := context.Background()
+
+	id1, err := cs.Create(ctx, &db.CredentialRecord{
+		TaskID: taskID, Username: `CORP\mssql_svc`, CredType: db.CredPassword,
+		Secret: "SvcPass!42", Source: "mssql",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idAlready, err := cs.Create(ctx, &db.CredentialRecord{
+		TaskID: taskID, Username: "mssql_svc", CredType: db.CredPassword,
+		Secret: "SvcPass!42", Source: "already verified", Verified: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idWrongSec, err := cs.Create(ctx, &db.CredentialRecord{
+		TaskID: taskID, Username: "mssql_svc", CredType: db.CredPassword,
+		Secret: "WrongPass!42", Source: "other",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty username or empty secret must be a no-op.
+	if got := s.observeMatchingCredentialsVerified(ctx, taskID, 0, "10.0.0.5", "", "SvcPass!42"); len(got) != 0 {
+		t.Fatalf("empty username must not verify anything, got %v", got)
+	}
+	if got := s.observeMatchingCredentialsVerified(ctx, taskID, 0, "10.0.0.5", "mssql_svc", ""); len(got) != 0 {
+		t.Fatalf("empty secret must not verify anything, got %v", got)
+	}
+
+	got := s.observeMatchingCredentialsVerified(ctx, taskID, 0, "10.0.0.5", "MSSQL_SVC", "SvcPass!42")
+	if len(got) != 1 || got[0] != id1 {
+		t.Fatalf("observeMatchingCredentialsVerified = %v, want [%d]", got, id1)
+	}
+	if c1, _ := cs.Get(ctx, id1); c1 == nil || !c1.Verified {
+		t.Fatalf("expected id1=%d verified, got %+v", id1, c1)
+	}
+	if cAlready, _ := cs.Get(ctx, idAlready); cAlready == nil || !cAlready.Verified {
+		t.Fatalf("expected idAlready=%d still verified", idAlready)
+	}
+	if cWrong, _ := cs.Get(ctx, idWrongSec); cWrong == nil || cWrong.Verified {
+		t.Fatalf("expected idWrongSec=%d unverified, got %+v", idWrongSec, cWrong)
 	}
 }

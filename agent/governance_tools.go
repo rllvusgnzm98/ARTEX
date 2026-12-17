@@ -229,26 +229,121 @@ func ValidateWatcherTargets(rawTargets json.RawMessage) ([]any, error) {
 	return targets, nil
 }
 
+// ParseWatcherTunnelID parses an optional tunnel_id from probe_spec,
+// accepting either a positive JSON integer or a positive numeric string.
+func ParseWatcherTunnelID(raw json.RawMessage) (int64, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, true, fmt.Errorf("probe_spec.tunnel_id 字符串解析失败")
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, true, fmt.Errorf("probe_spec.tunnel_id 不能为空字符串")
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, true, fmt.Errorf("probe_spec.tunnel_id %q 无效，必须为正整数", s)
+		}
+		return n, true, nil
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, true, fmt.Errorf("probe_spec.tunnel_id 必须为正整数或数字字符串")
+	}
+	return n, true, nil
+}
+
+// ParseWatcherProxyAddr validates and normalizes an optional SOCKS5 proxy_addr
+// in probe_spec (accepting host:port or socks5://host:port).
+func ParseWatcherProxyAddr(raw string) (string, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", nil
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", "", fmt.Errorf("probe_spec.proxy_addr %q 不能包含空白字符", raw)
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 无效：%v", raw, err)
+		}
+		if !strings.EqualFold(u.Scheme, "socks5") {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 仅支持 host:port 或 socks5://host:port", raw)
+		}
+		if u.User != nil {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 不允许内嵌认证信息", raw)
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 不能包含路径或查询参数", raw)
+		}
+		h := strings.Trim(u.Hostname(), "[]")
+		p := u.Port()
+		if h == "" || p == "" {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 必须包含主机和端口", raw)
+		}
+		portNum, err := strconv.Atoi(p)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 端口无效", raw)
+		}
+		if net.ParseIP(h) == nil && !isValidWatcherHostname(h) {
+			return "", "", fmt.Errorf("probe_spec.proxy_addr %q 主机名/IP 无效", raw)
+		}
+		return h, net.JoinHostPort(h, p), nil
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", "", fmt.Errorf("probe_spec.proxy_addr %q 必须为 host:port 或 socks5://host:port", raw)
+	}
+	h = strings.Trim(h, "[]")
+	portNum, perr := strconv.Atoi(p)
+	if h == "" || p == "" || perr != nil || portNum < 1 || portNum > 65535 {
+		return "", "", fmt.Errorf("probe_spec.proxy_addr %q 主机或端口无效", raw)
+	}
+	if net.ParseIP(h) == nil && !isValidWatcherHostname(h) {
+		return "", "", fmt.Errorf("probe_spec.proxy_addr %q 主机名/IP 无效", raw)
+	}
+	return h, net.JoinHostPort(h, p), nil
+}
+
 func validateWatcherProbeSpec(raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
 		return nil
 	}
 	var spec struct {
-		Type      string `json:"type"`
-		TimeoutMS int    `json:"timeout_ms"`
-		Ports     []int  `json:"ports"`
+		Type      string          `json:"type"`
+		TimeoutMS int             `json:"timeout_ms"`
+		Ports     []int           `json:"ports"`
+		TunnelID  json.RawMessage `json:"tunnel_id"`
+		ProxyAddr string          `json:"proxy_addr"`
 	}
 	if err := json.Unmarshal(trimmed, &spec); err != nil {
 		return fmt.Errorf("probe_spec 必须是 JSON object：%v", err)
 	}
 	probeType := strings.ToLower(strings.TrimSpace(spec.Type))
-	if probeType != "" && probeType != "tcp_connect" && probeType != "manual" {
-		return fmt.Errorf("probe_spec.type 仅支持 tcp_connect（宿主机直连，不穿透多跳 SOCKS 内网）或 manual（多跳内网/脚本或 worker 手动 watcher_update），收到 %q", spec.Type)
+	if probeType != "" && probeType != "tcp_connect" && probeType != "socks_tcp_connect" && probeType != "manual" {
+		return fmt.Errorf("probe_spec.type 仅支持 tcp_connect、socks_tcp_connect 或 manual，收到 %q", spec.Type)
+	}
+	if spec.TimeoutMS < 0 {
+		return fmt.Errorf("probe_spec.timeout_ms 不能为负数")
 	}
 	for _, p := range spec.Ports {
 		if p < 1 || p > 65535 {
 			return fmt.Errorf("probe_spec.ports 包含无效端口 %d", p)
+		}
+	}
+	if _, _, err := ParseWatcherTunnelID(spec.TunnelID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(spec.ProxyAddr) != "" {
+		if _, _, err := ParseWatcherProxyAddr(spec.ProxyAddr); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -430,7 +525,7 @@ func (t *ToolSet) watcherRegister() actool.CoreTool {
 		"watcher_key":      str("唯一键，缺省由 name 归一"),
 		"name":             str("watcher 名称"),
 		"targets":          map[string]any{"type": "array", "description": "目标列表（必填且非空），每项必须为干净的 IP、host:port、域名、http(s):// 或 tcp:// URL，或 {\"host\":\"...\",\"port\":445} 对象；禁止带空格、括号备注或自然语言描述"},
-		"probe_spec":       map[string]any{"type": "object", "description": "探测规格：{\"type\":\"tcp_connect\"|\"manual\",\"ports\":[...],\"timeout_ms\":1500,\"route_key\":\"...\",\"tunnel_id\":\"...\"}。注意：tcp_connect 由宿主机直连探测，无法穿透多跳 SOCKS/内网代理；多跳内网或需脚本/worker 主动回传的场景请设 type:\"manual\""},
+		"probe_spec":       map[string]any{"type": "object", "description": "探测规格：{\"type\":\"tcp_connect\"|\"socks_tcp_connect\"|\"manual\",\"ports\":[...],\"timeout_ms\":1500,\"route_key\":\"...\",\"tunnel_id\":39,\"proxy_addr\":\"127.0.0.1:1080\"}。内网目标可传 tunnel_id（或本地 proxy_addr）并配合 tcp_connect 或 socks_tcp_connect，由平台通过存活的 SOCKS5 隧道原生探测目标端口，无需退回 manual + sleep；仅非 TCP/自定义应用层条件才设 type:\"manual\""},
 		"interval_seconds": intp("探测间隔，默认600"),
 		"ttl_seconds":      intp("有效期秒数；0 表示不过期"),
 		"trigger_intent":   map[string]any{"type": "object", "description": "命中后要创建的 intent，字段同 add_intent 单条；execution_mode 缺省 recovery"},

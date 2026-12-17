@@ -837,6 +837,59 @@ func matchCandidatesByAssets(candidates []ObservedRequestRoute, logicalNames []s
 	return nil
 }
 
+var (
+	httpMethodPathIndicatorPattern = regexp.MustCompile(`(?i)\b(?:get|post|put|delete|patch|head|options)\s+/`)
+	httpProtoOrStatusPattern       = regexp.MustCompile(`(?i)\bhttps?\b|\bhttp/\d(?:\.\d)?\b|\bstatus(?:\s*code)?\s*[:=]\s*[1-5]\d\d\b|\b(?:200|301|302|401|403|404|500)\s+ok\b`)
+	webOrHTTPFindingPattern        = regexp.MustCompile(`(?i)\b(?:sqli|sql\s+injection|sqlmap|union\s+select|boolean-based|time-based|error-based|xss|cross-site\s+scripting|csrf|ssrf|xxe|lfi|rfi|ssti|idor|open\s+redirect|set-cookie|cookie|cors|csp|web\s+app|webapp|webpage|website|html|http\s+header|user-agent|referer|graphql|swagger|rest\s+api|uri|url)\b|\.(?:php|asp|aspx|jsp|jspx|cgi|do|action)\b`)
+	nonHTTPProtocolFamilyPattern   = regexp.MustCompile(`(?i)\b(?:mssql|xp_cmdshell|sp_configure|sp_oacreate|tds|sqlcmd|sql\s+server|mysql|mysqld|mariadb|postgres|postgresql|psql|pg_exec|redis|redis-cli|slaveof|replicaof|smb|smbv1|smbv2|smbv3|smbclient|smbmap|ms17-010|ms17_010|eternalblue|psexec|smbexec|wmiexec|atexec|dcomexec|wmi|dcsync|ntds|ntds\.dit|kerberos|kerberoast|asreproast|ldap|ldaps|zerologon|netlogon|secretsdump|crackmapexec|netexec|ssh|openssh|sshd|sftp|scp|rdp|xfreerdp|rdesktop|mstsc|bluekeep|winrm|evil-winrm|ftp|vsftpd|proftpd|pure-ftpd|ajp|ajp13|ghostcat)\b|(?:1433|3306|5432|6379|445|139|135|389|636|88|22|3389|5985|5986|21|8009)/tcp|\b(?:mssql|mysql|postgres|postgresql|redis|smb|ldap|ldaps|kerberos|ssh|rdp|winrm|ftp|ajp)://`)
+)
+
+func hasHTTPProtocolIndicators(parts []string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	if strings.Contains(combined, "http://") || strings.Contains(combined, "https://") {
+		return true
+	}
+	hints := extractTextRouteHints(parts)
+	if len(hints.routes) > 0 || len(hints.authPaths) > 0 {
+		return true
+	}
+	return httpMethodPathIndicatorPattern.MatchString(combined) ||
+		httpProtoOrStatusPattern.MatchString(combined) ||
+		webOrHTTPFindingPattern.MatchString(combined)
+}
+
+func isUnambiguousNonHTTPProtocol(parts []string) bool {
+	combined := strings.ToLower(strings.Join(parts, "\n"))
+	if strings.TrimSpace(combined) == "" {
+		return false
+	}
+	if hasHTTPProtocolIndicators(parts) {
+		return false
+	}
+	return nonHTTPProtocolFamilyPattern.MatchString(combined)
+}
+
+func isHTTPRouteKeyOrTransport(routeKey, method, transport string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(transport)) {
+	case "http", "https":
+		return true
+	}
+	rk := strings.ToUpper(strings.TrimSpace(routeKey))
+	for _, prefix := range []string{"GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ", "SESSION://HTTP/", "SESSION://HTTPS/"} {
+		if strings.HasPrefix(rk, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *ToolSet) resolveRealDirectionCtx(ctx context.Context, opts resolveDirOpts) (resolvedDirection, error) {
 	origin := strings.TrimSpace(opts.PromoteOrigin)
 	if origin == "" {
@@ -880,6 +933,7 @@ func (t *ToolSet) resolveRealDirectionCtx(ctx context.Context, opts resolveDirOp
 	}
 
 	// 3. Disambiguate from real requests observed during this ToolSet execution.
+	nonHTTPFinding := isUnambiguousNonHTTPProtocol(opts.TextParts)
 	if allCandidates := t.requestTracker().List(); len(allCandidates) > 0 {
 		candidates := allCandidates
 		if opts.ExcludeHostLiveness {
@@ -892,6 +946,16 @@ func (t *ToolSet) resolveRealDirectionCtx(ctx context.Context, opts resolveDirOp
 				filtered = append(filtered, c)
 			}
 			candidates = filtered
+		}
+		if nonHTTPFinding && len(candidates) > 0 {
+			compatible := make([]ObservedRequestRoute, 0, len(candidates))
+			for _, c := range candidates {
+				if isHTTPRouteKeyOrTransport(c.RouteKey, c.Method, c.Transport) {
+					continue
+				}
+				compatible = append(compatible, c)
+			}
+			candidates = compatible
 		}
 		if len(candidates) > 0 {
 			var chosen *ObservedRequestRoute
@@ -945,6 +1009,7 @@ func (t *ToolSet) resolveRealDirectionCtx(ctx context.Context, opts resolveDirOp
 
 	// 4. No new request in this run (or non-directional general fallback): inherit from intent if compatible.
 	if opts.IntentLedgerDir != nil && !opts.CoarseUpstream &&
+		(!nonHTTPFinding || !isHTTPRouteKeyOrTransport(opts.IntentLedgerDir.RouteKey, "", "")) &&
 		(!opts.ExcludeHostLiveness || (!strings.EqualFold(strings.TrimSpace(opts.IntentLedgerDir.RouteLayer), db.RouteLayerHost) && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.IntentLedgerDir.RouteKey)), "host://"))) &&
 		t.directionCompatibleWithCall(opts.IntentLedgerDir, opts.AssetIDs, logicalAsset, "", "") {
 		return resolvedDirection{
@@ -961,7 +1026,8 @@ func (t *ToolSet) resolveRealDirectionCtx(ctx context.Context, opts resolveDirOp
 				rl = norm
 			}
 		}
-		if !opts.ExcludeHostLiveness || (!strings.EqualFold(rl, db.RouteLayerHost) && !strings.HasPrefix(strings.ToLower(rk), "host://")) {
+		if (!nonHTTPFinding || !isHTTPRouteKeyOrTransport(rk, "", "")) &&
+			(!opts.ExcludeHostLiveness || (!strings.EqualFold(rl, db.RouteLayerHost) && !strings.HasPrefix(strings.ToLower(rk), "host://"))) {
 			var dir *db.DirectionEntry
 			if DirectionLedgerEnabled() && !isRawURLRouteKey(rk) && rl != db.RouteLayerHost && len(opts.AssetIDs) > 0 {
 				dir, _ = t.ensureRealDirectionRegisteredCtx(ctx, 0, logicalAsset, opts.AssetIDs, rk, rl, opts.Summary, origin)

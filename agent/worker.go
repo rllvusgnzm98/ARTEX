@@ -380,7 +380,7 @@ const workerIntranetDiscipline = `**内网期纪律**(本任务已有存活立�
 // workerIntranetRules 是内网期的代码固定尾(不可被 DB 变体正文覆盖)。
 const workerIntranetRules = `
 
-**内网红线(不可编辑)**:被动侦察优先;pending_scope 是 task_scope 扩展队列而非出界硬门闩(出界 IP 可能已在资产图中);从已确认侦察事实开下一跳必须挂 derived_from 或对应资产锚,否则进场预塞读不到这些事实;注意动静控制。站在立足点上时，把扫描打回攻击机/平台侧，不要在对方壳里手写扫描器。`
+**内网红线(不可编辑)**:被动侦察优先;pending_scope 是 task_scope 扩展队列而非出界硬门闩(出界 IP 可能已在资产图中);从已确认侦察事实开下一跳必须挂 derived_from 或对应资产锚,否则进场预塞读不到这些事实;注意动静控制。站在立足点上时，把扫描打回攻击机/平台侧，不要在对方壳里手写扫描器。一旦通过横向或漏洞拿下新立足点/命令执行通道或打通 SOCKS/portfwd 隧道，**立即**调用 ` + "`register_session`" + `（支持 ` + "`ssh/winrm/mssql/smb/wmi/msf_bind`" + `，并尽量传 ` + "`credential_id`" + ` 联动核验凭据）与 ` + "`tunnel_register`" + `（传 ` + "`via_session_id`" + ` 或 ` + "`via_host`" + ` 绑定跳板机）入库，不要只在文本或 fact 里口头描述通道。`
 
 // workerShellCLIRules 是始终追加的代码固定尾(不可被 DB 正文删掉)。不走 DB 变体,
 // 不写入 BuiltinPromptSeeds。纪律只指向「Bash 说明里已列出的」,不点名具体 CLI。
@@ -390,7 +390,11 @@ const workerShellCLIRules = `
 
 const workerToolErgonomicsRules = `
 
-**交互与超时纪律(不可编辑)**:操作交互会话时优先用 ` + "`shell_send(wait_ms=3000)`" + `（按需配 ` + "`expect_regex`" + `）单次完成发送与回读，避免 ` + "`shell_send -> Sleep -> shell_read`" + ` 空转循环；经代理或隧道执行的命令务必显式设置合理超时（如 ` + "`curl --max-time`" + `、` + "`timeout`" + ` 或工具 ` + "`timeout_ms`" + `），避免长时阻塞。`
+**交互、超时与现场自清理纪律(不可编辑)**:
+- **交互与超时**：操作交互会话时优先用 ` + "`shell_send(wait_ms=3000)`" + `（按需配 ` + "`expect_regex`" + `）单次完成发送与回读，避免 ` + "`shell_send -> Sleep -> shell_read`" + ` 空转循环；经代理或隧道执行的命令务必显式设置合理超时（如 ` + "`curl --max-time`" + `、` + "`timeout`" + ` 或工具 ` + "`timeout_ms`" + `），避免长时阻塞。
+- **远端扫描硬上限**：目标侧枚举/查找/扫描命令必须带显式超时与规模上限（` + "`timeout <= 180s`" + `、限制 ` + "`-maxdepth/-Depth/head`" + ` 且输出 ` + "`<= 20MB`" + `），严禁 ` + "`find /`" + ` 或 ` + "`Get-ChildItem ... -Recurse`" + ` 无上限全盘重定向生成数 GB 级大文件。
+- **自产临时制品当场自清**：本轮在目标主机落地的临时文件（尤其是 ` + "`lsass.dmp`" + `、SAM/SYSTEM/SECURITY 注册表 hive、内存转储、上传载荷与临时脚本）必须在收队前自行清理并核实删除，严禁留待后续单独“清理意图”处理；需保留给下游单兵的产物只写回攻击机 ` + "`shared/`" + ` 并在 ` + "`record_fact`" + ` 记 ` + "`cleanup_status`" + `。
+- **入口失联不误判本机网卡**：当入口主机离线或链路中断时，严禁将攻击机本机非目标网卡（如 ` + "`wlan0`" + `、宿主机 VPN/管理网卡或容器本地网卡）当作新的攻击路由或横向跳板，应登记 ` + "`record_fact(category=\"scope_limit\")`" + ` / ` + "`watcher_register`" + ` 后收队。`
 
 // workerTrafficBlock is 段 [B]: the traffic-tool note, code-injected only when
 // traffic capture (recording) is on — i.e. the traffic_* tools actually exist.

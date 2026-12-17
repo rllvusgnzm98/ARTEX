@@ -543,6 +543,97 @@ func isLoopbackTunnelHost(host string) bool {
 	}
 }
 
+func normalizeTunnelLookupHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		s = h
+	}
+	s = strings.Trim(s, "[]")
+	s = strings.TrimSuffix(strings.TrimSpace(s), ".")
+	return strings.ToLower(s)
+}
+
+func assetMatchesLookupHost(a *db.Asset, candidate string) bool {
+	if a == nil || candidate == "" {
+		return false
+	}
+	if normalizeTunnelLookupHost(a.IP) == candidate {
+		return true
+	}
+	if normalizeTunnelLookupHost(a.Domain) == candidate {
+		return true
+	}
+	for _, bd := range a.BoundDomains {
+		if normalizeTunnelLookupHost(bd) == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) resolveTunnelViaSessionID(ctx context.Context, taskID int64, viaHost, listenHost string) int64 {
+	if s == nil || s.sessStore == nil || taskID <= 0 {
+		return 0
+	}
+	candidate := normalizeTunnelLookupHost(viaHost)
+	if candidate == "" && !isLoopbackTunnelHost(listenHost) {
+		candidate = normalizeTunnelLookupHost(listenHost)
+	}
+	if candidate == "" {
+		return 0
+	}
+	recs, err := s.sessStore.List(ctx, db.SessionAlive)
+	if err != nil {
+		return 0
+	}
+	var assetCandidates []*db.SessionRecord
+	seenAssetIDs := map[int64]bool{}
+	var assetIDs []int64
+	for i := len(recs) - 1; i >= 0; i-- {
+		rec := recs[i]
+		if rec == nil || rec.Status != db.SessionAlive || rec.CreatedByTask != taskID {
+			continue
+		}
+		if normalizeTunnelLookupHost(sessionRecordHost(rec)) == candidate {
+			return rec.ID
+		}
+		if rec.HostAssetID > 0 {
+			assetCandidates = append(assetCandidates, rec)
+			if !seenAssetIDs[rec.HostAssetID] {
+				seenAssetIDs[rec.HostAssetID] = true
+				assetIDs = append(assetIDs, rec.HostAssetID)
+			}
+		}
+	}
+	if len(assetCandidates) == 0 || s.m == nil || s.m.Assets() == nil {
+		return 0
+	}
+	assets, err := s.m.Assets().GetByIDs(assetIDs)
+	if err != nil || len(assets) == 0 {
+		return 0
+	}
+	byID := make(map[int64]*db.Asset, len(assets))
+	for _, a := range assets {
+		if a != nil && a.ID > 0 {
+			byID[a.ID] = a
+		}
+	}
+	for _, rec := range assetCandidates {
+		if assetMatchesLookupHost(byID[rec.HostAssetID], candidate) {
+			return rec.ID
+		}
+	}
+	return 0
+}
+
 func tunnelRecordMatchKey(r *db.TunnelRecord) (listenAddr, targetAddr string) {
 	if r == nil {
 		return "", ""
@@ -590,6 +681,7 @@ func (s *Server) tunnelRegisterTool() actool.CoreTool {
 				"protocol":       strParam("可选，代理/转发协议说明（如 socks5 / tcp / ssh_local / chisel / frp）"),
 				"adapter":        strParam("可选，工具/适配器名称（默认 external 或沿用 protocol）"),
 				"via_session_id": map[string]any{"type": "integer", "description": "可选，经由哪条立足点会话建立（0 表示外部）"},
+				"via_host":       strParam("可选，跳板机 IP/主机名；未传 via_session_id 时平台自动匹配该主机的存活会话 id"),
 				"state":          strParam("可选，状态：alive（默认）| deploying | stopped | error"),
 				"notes":          strParam("可选，备注/认证或复用说明"),
 			},
@@ -608,6 +700,7 @@ func (s *Server) tunnelRegisterTool() actool.CoreTool {
 				Protocol     string `json:"protocol"`
 				Adapter      string `json:"adapter"`
 				ViaSessionID int64  `json:"via_session_id"`
+				ViaHost      string `json:"via_host"`
 				State        string `json:"state"`
 				Notes        string `json:"notes"`
 			}
@@ -672,11 +765,15 @@ func (s *Server) tunnelRegisterTool() actool.CoreTool {
 			}
 			notes := strings.TrimSpace(a.Notes)
 			ri := agent.RunInfoFrom(ctx)
+			viaSessionID := a.ViaSessionID
+			if viaSessionID <= 0 && s.sessStore != nil && ri.TaskID > 0 {
+				viaSessionID = s.resolveTunnelViaSessionID(ctx, ri.TaskID, a.ViaHost, listenHost)
+			}
 			params := externalTunnelParams{
 				Kind:         kind,
 				Adapter:      adapter,
 				TaskID:       ri.TaskID,
-				ViaSessionID: a.ViaSessionID,
+				ViaSessionID: viaSessionID,
 				ListenHost:   listenHost,
 				ListenPort:   listenPort,
 				TargetHost:   targetHost,
@@ -743,7 +840,7 @@ func (s *Server) tunnelRegisterTool() actool.CoreTool {
 					ListenPort:   listenPort,
 					TargetHost:   targetHost,
 					TargetPort:   targetPort,
-					ViaSessionID: a.ViaSessionID,
+					ViaSessionID: viaSessionID,
 					DeployParams: paramsRaw,
 					State:        state,
 				}
@@ -767,6 +864,11 @@ func (s *Server) tunnelRegisterTool() actool.CoreTool {
 			}
 			if normTarget != "" {
 				out["target_addr"] = normTarget
+			}
+			if viaSessionID > 0 {
+				out["via_session_id"] = viaSessionID
+			} else if existing != nil && existing.ViaSessionID > 0 {
+				out["via_session_id"] = existing.ViaSessionID
 			}
 			if protocol != "" {
 				out["protocol"] = protocol
@@ -865,8 +967,15 @@ func collectTopoTunnels(ctx context.Context, live tunnelLiveLister, taskID int64
 			continue
 		}
 		out = append(out, topoTunnel{
-			ID: r.ID, Kind: r.Kind, TargetHost: r.TargetHost, TargetPort: r.TargetPort,
-			ViaSessionID: r.ViaSessionID, State: r.State,
+			ID:           r.ID,
+			Kind:         r.Kind,
+			Adapter:      r.Adapter,
+			ListenHost:   r.ListenHost,
+			ListenPort:   r.ListenPort,
+			TargetHost:   r.TargetHost,
+			TargetPort:   r.TargetPort,
+			ViaSessionID: r.ViaSessionID,
+			State:        r.State,
 		})
 	}
 	return out

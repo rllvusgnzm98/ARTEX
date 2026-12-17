@@ -160,3 +160,134 @@ func TestTunnelRegisterSocksAndPortfwdDedup(t *testing.T) {
 		t.Fatalf("tunnel_list count=%v, want 2", listOut["count"])
 	}
 }
+
+func TestTunnelRegisterAutoResolvesViaSessionID(t *testing.T) {
+	pg := openIntranetTestDB(t)
+	taskA, err := pg.CreateTask("tunnel via_session auto A", "resolve from listen_addr and via_host", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	taskB, err := pg.CreateTask("tunnel via_session auto B", "cross-task isolation", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+	tStore := db.NewTunnelStore(pg)
+	sStore := db.NewSessionStore(pg, []byte("tunnel-via-session-test-master!"))
+	t.Cleanup(func() {
+		for _, tid := range []int64{taskA.ID, taskB.ID} {
+			recs, _ := tStore.ListByTask(context.Background(), tid)
+			for _, r := range recs {
+				_ = tStore.Delete(context.Background(), r.ID)
+			}
+			_, _ = pg.Exec(`DELETE FROM sessions WHERE created_by_task=$1`, tid)
+			_ = pg.DeleteTask(tid)
+		}
+		_, _ = pg.Exec(`DELETE FROM assets WHERE ip IN ('192.168.111.23','192.168.111.24')`)
+	})
+
+	s := &Server{
+		m:         &Manager{pg: pg, assets: pg.Assets()},
+		tunnels:   &tunnelRuntime{store: tStore},
+		sessStore: sStore,
+	}
+	regTool := s.tunnelRegisterTool()
+
+	// Verify schema includes via_host.
+	props, _ := regTool.InputSchema()["properties"].(map[string]any)
+	if _, ok := props["via_host"].(map[string]any); !ok {
+		t.Fatalf("tunnel_register schema must define via_host: %#v", props)
+	}
+
+	ctx := context.Background()
+	jumpAssetID, err := pg.Assets().UpsertIP(db.UpsertIPReq{IP: "192.168.111.24", TaskID: taskA.ID})
+	if err != nil {
+		t.Fatalf("UpsertIP: %v", err)
+	}
+
+	// Alive session on 192.168.111.23 in task A (matched via sessionRecordHost).
+	sessJumpA, err := sStore.Create(ctx, &db.SessionRecord{
+		Kind: "ssh", URL: "ssh://192.168.111.23:22", Lang: "ssh",
+		Status: db.SessionAlive, CreatedByTask: taskA.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Alive session on 192.168.111.24 in task A (matched via HostAssetID IP lookup).
+	sessAssetA, err := sStore.Create(ctx, &db.SessionRecord{
+		Kind: "http_phpcmd", HostAssetID: jumpAssetID, URL: "http://jump-web.internal/s.php", Lang: "phpcmd",
+		Status: db.SessionAlive, CreatedByTask: taskA.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dead session and foreign-task session on 192.168.111.99 must never match.
+	_, err = sStore.Create(ctx, &db.SessionRecord{
+		Kind: "ssh", URL: "ssh://192.168.111.99:22", Lang: "ssh",
+		Status: db.SessionDead, CreatedByTask: taskA.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sStore.Create(ctx, &db.SessionRecord{
+		Kind: "ssh", URL: "ssh://192.168.111.99:22", Lang: "ssh",
+		Status: db.SessionAlive, CreatedByTask: taskB.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctxA := agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskA.ID})
+
+	// 1. Remote non-loopback listen_addr (e.g. ew ssocksd on 192.168.111.23:1090) auto-resolves via_session_id.
+	in1, _ := json.Marshal(map[string]any{
+		"listen_addr": "192.168.111.23:1090",
+		"protocol":    "socks5",
+		"notes":       "ew ssocksd on jump host",
+	})
+	res1, err := regTool.Call(ctxA, in1, &actool.ToolContext{})
+	if err != nil || res1.IsError {
+		t.Fatalf("remote listen_addr register failed: err=%v body=%s", err, res1.Flatten())
+	}
+	out1 := toolResultJSON(t, res1)
+	if got := int64(out1["via_session_id"].(float64)); got != sessJumpA {
+		t.Fatalf("out1[via_session_id]=%d, want %d", got, sessJumpA)
+	}
+	rec1, err := tStore.Get(ctx, int64(out1["tunnel_id"].(float64)))
+	if err != nil || rec1 == nil || rec1.ViaSessionID != sessJumpA {
+		t.Fatalf("stored rec1.ViaSessionID=%+v, want %d (err=%v)", rec1, sessJumpA, err)
+	}
+
+	// 2. Loopback listen_addr with explicit via_host resolves via HostAssetID IP lookup.
+	in2, _ := json.Marshal(map[string]any{
+		"listen_addr": "127.0.0.1:10888",
+		"protocol":    "socks5",
+		"via_host":    "192.168.111.24",
+	})
+	res2, err := regTool.Call(ctxA, in2, &actool.ToolContext{})
+	if err != nil || res2.IsError {
+		t.Fatalf("via_host register failed: err=%v body=%s", err, res2.Flatten())
+	}
+	out2 := toolResultJSON(t, res2)
+	if got := int64(out2["via_session_id"].(float64)); got != sessAssetA {
+		t.Fatalf("out2[via_session_id]=%d, want %d", got, sessAssetA)
+	}
+	rec2, err := tStore.Get(ctx, int64(out2["tunnel_id"].(float64)))
+	if err != nil || rec2 == nil || rec2.ViaSessionID != sessAssetA {
+		t.Fatalf("stored rec2.ViaSessionID=%+v, want %d (err=%v)", rec2, sessAssetA, err)
+	}
+
+	// 3. Dead or foreign-task sessions must not be matched.
+	in3, _ := json.Marshal(map[string]any{
+		"listen_addr": "127.0.0.1:10999",
+		"protocol":    "socks5",
+		"via_host":    "192.168.111.99",
+	})
+	res3, err := regTool.Call(ctxA, in3, &actool.ToolContext{})
+	if err != nil || res3.IsError {
+		t.Fatalf("dead/foreign via_host register failed: err=%v body=%s", err, res3.Flatten())
+	}
+	out3 := toolResultJSON(t, res3)
+	if out3["via_session_id"] != nil {
+		t.Fatalf("dead/foreign session must not resolve via_session_id: %#v", out3)
+	}
+}

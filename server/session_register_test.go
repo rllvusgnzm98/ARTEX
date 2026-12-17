@@ -287,3 +287,194 @@ func TestRegisterSessionLogicalKindsSkipProbeAndStartupDeadMark(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterSessionMSSQLSMBWMIAndAutoVerifyCredentials(t *testing.T) {
+	// Verify normalizeSessionURL default port stripping for mssql/smb/wmi.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"mssql://10.10.10.5:1433", "mssql://10.10.10.5"},
+		{"smb://10.10.10.6:445", "smb://10.10.10.6"},
+		{"wmi://10.10.10.7:135", "wmi://10.10.10.7"},
+		{"mssql://10.10.10.5:14330", "mssql://10.10.10.5:14330"},
+	} {
+		if got := normalizeSessionURL(tc.raw); got != tc.want {
+			t.Fatalf("normalizeSessionURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	pg := openIntranetTestDB(t)
+	task, err := pg.CreateTask("register mssql smb wmi test", "verify logical kinds and auto cred link", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	otherTask, err := pg.CreateTask("other task isolation", "must not auto-verify foreign cred", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("CreateTask other: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM credentials WHERE task_id IN ($1,$2)`, task.ID, otherTask.ID)
+		_, _ = pg.Exec(`DELETE FROM sessions WHERE created_by_task IN ($1,$2)`, task.ID, otherTask.ID)
+		_ = pg.DeleteTask(task.ID)
+		_ = pg.DeleteTask(otherTask.ID)
+	})
+
+	masterKey := []byte("mssql-smb-wmi-auto-verify-key!!")
+	sessStore := db.NewSessionStore(pg, masterKey)
+	credStore := db.NewCredentialStore(pg, masterKey)
+	s := &Server{
+		m:         &Manager{pg: pg, assets: pg.Assets()},
+		sessStore: sessStore,
+		sessReg:   session.NewRegistry(),
+		credStore: credStore,
+		ctx:       context.Background(),
+	}
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID})
+	tool := s.registerSessionTool()
+
+	// Seed credentials: matching (with DOMAIN\ prefix), wrong secret, conflicting domain, and foreign task.
+	saSecret := "Mssql#Secret!2026"
+	ntHash := "31d6cfe0d16ae931b73c59d7e0c089c0"
+	wmiSecret := "WmiPass!999"
+
+	cMSSQL, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: task.ID, Username: `CORP\sa`, CredType: db.CredPassword,
+		Secret: saSecret, Source: "config on 10.20.0.10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWrongPass, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: task.ID, Username: "sa", CredType: db.CredPassword,
+		Secret: "DifferentSecret!", Source: "guess",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cSMB, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: task.ID, Username: "Administrator", CredType: db.CredHashNT,
+		Secret: ntHash, Source: "lsass 10.20.0.11",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOtherDomain, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: task.ID, Username: `OTHER\Administrator`, CredType: db.CredHashNT,
+		Secret: ntHash, Source: "other domain",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWMI, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: task.ID, Username: `LAB\ops`, CredType: db.CredPassword,
+		Secret: wmiSecret, Source: "wmi creds",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cForeign, err := credStore.Create(ctx, &db.CredentialRecord{
+		TaskID: otherTask.ID, Username: "sa", CredType: db.CredPassword,
+		Secret: saSecret, Source: "foreign task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		input          map[string]any
+		wantKind       string
+		wantURL        string
+		wantVerifiedID int64
+		secretLeak     string
+	}{
+		{
+			name: "mssql auto-verifies matching sa credential (domain stripped)",
+			input: map[string]any{
+				"kind":     "mssql",
+				"host":     "10.20.0.10",
+				"port":     1433,
+				"username": "SA",
+				"password": saSecret,
+				"method":   "xp_cmdshell",
+			},
+			wantKind:       "mssql",
+			wantURL:        "mssql://10.20.0.10:1433",
+			wantVerifiedID: cMSSQL,
+			secretLeak:     saSecret,
+		},
+		{
+			name: "smb auto-verifies matching NT hash credential (session has domain, cred omits)",
+			input: map[string]any{
+				"kind":     "smb",
+				"host":     "10.20.0.11",
+				"port":     445,
+				"username": `CORP\administrator`,
+				"password": ntHash,
+				"method":   "psexec",
+			},
+			wantKind:       "smb",
+			wantURL:        "smb://10.20.0.11:445",
+			wantVerifiedID: cSMB,
+			secretLeak:     ntHash,
+		},
+		{
+			name: "wmi auto-verifies matching domain credential",
+			input: map[string]any{
+				"kind":     "wmi",
+				"host":     "10.20.0.12",
+				"port":     135,
+				"username": "ops",
+				"password": wmiSecret,
+				"method":   "wmiexec",
+			},
+			wantKind:       "wmi",
+			wantURL:        "wmi://10.20.0.12:135",
+			wantVerifiedID: cWMI,
+			secretLeak:     wmiSecret,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in, _ := json.Marshal(tc.input)
+			res, callErr := tool.Call(ctx, in, &actool.ToolContext{})
+			if callErr != nil || res.IsError {
+				t.Fatalf("Call failed: err=%v res=%s", callErr, res.Flatten())
+			}
+			flat := res.Flatten()
+			if strings.Contains(flat, tc.secretLeak) {
+				t.Fatalf("register_session output leaked secret %q: %s", tc.secretLeak, flat)
+			}
+			out := toolResultJSON(t, res)
+			if out["kind"] != tc.wantKind || out["url"] != tc.wantURL || out["logical"] != true {
+				t.Fatalf("unexpected logical session output: %#v", out)
+			}
+			if out["credential_verified"] != true {
+				t.Fatalf("expected credential_verified=true, got %#v", out)
+			}
+			rawIDs, ok := out["credential_verified_ids"].([]any)
+			if !ok || len(rawIDs) != 1 || int64(rawIDs[0].(float64)) != tc.wantVerifiedID {
+				t.Fatalf("credential_verified_ids=%#v, want [%d]", out["credential_verified_ids"], tc.wantVerifiedID)
+			}
+		})
+	}
+
+	checkVerified := func(id int64, want bool) {
+		t.Helper()
+		c, gerr := credStore.Get(context.Background(), id)
+		if gerr != nil || c == nil {
+			t.Fatalf("Get(%d): %v", id, gerr)
+		}
+		if c.Verified != want {
+			t.Fatalf("cred %d verified=%v, want %v", id, c.Verified, want)
+		}
+	}
+	checkVerified(cMSSQL, true)
+	checkVerified(cSMB, true)
+	checkVerified(cWMI, true)
+	checkVerified(cWrongPass, false)
+	checkVerified(cOtherDomain, false)
+	checkVerified(cForeign, false)
+}

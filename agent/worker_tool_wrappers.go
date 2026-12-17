@@ -27,7 +27,11 @@ const (
 	bashBinaryThresholdBytes  = 4096
 	bashBinaryPreviewMaxBytes = 512
 	bashBinaryBadRatioPercent = 15
+
+	bashPureSleepMaxSeconds = 120.0
 )
+
+const bashUnboundedScanWarning = "[guardrail warning: unbounded full-disk redirect scan detected; cap remote scans with timeout <=180s, -maxdepth/-Depth, or head/Select-Object -First (output <=20MB), and clean up target-side temp files before exiting]"
 
 const taskOutputStillRunningHint = "[TaskOutput 90s cap reached: task is still running] Inspect progress/output so far, check for proxy or tunnel congestion, or TaskStop and switch to a lightweight or port-forwarded script instead of blocking for minutes."
 
@@ -428,6 +432,12 @@ func (t *bashBinaryGuardTool) AcceptsRawInput() bool {
 }
 
 func (t *bashBinaryGuardTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	cmd := extractBashCommand(in)
+	if cmd != "" && bashOnlySleepRe.MatchString(cmd) {
+		if sec := parseBashSleepSeconds(cmd); sec > bashPureSleepMaxSeconds {
+			return actool.Errorf(fmt.Sprintf("Error: pure Bash sleep %.0fs exceeds the %.0fs single-command limit. Do not block a worker with long sleep loops; use watcher_register (probe_spec supports tcp_connect / socks_tcp_connect with SOCKS5 tunnel_id) and exit cleanly.", sec, bashPureSleepMaxSeconds)), nil
+		}
+	}
 	res, err := t.CoreTool.Call(ctx, in, tc)
 	if err != nil {
 		return res, err
@@ -443,7 +453,35 @@ func (t *bashBinaryGuardTool) Call(ctx context.Context, in json.RawMessage, tc *
 		}
 		res.Content[i].Text = truncateBinaryOutput(b.Text)
 	}
+	if cmd != "" && isUnboundedFullDiskRedirectScan(cmd) {
+		res = appendResultText(res, bashUnboundedScanWarning)
+	}
 	return res, nil
+}
+
+var (
+	unboundedFindRootRe    = regexp.MustCompile(`(?i)(?:^|[;&|\s(])find\s+/(?:\s|$)`)
+	unboundedGciRecurseRe  = regexp.MustCompile(`(?i)\b(?:Get-ChildItem|gci)\b[^\r\n]*-Recurse\b`)
+	scanRedirectTargetRe   = regexp.MustCompile(`(?i)(?:(?:>>?|\|?\s*tee(?:\s+-a)?)\s*["']?[^\s"'|;&>]+\.(?:out|txt|log)\b|\b(?:Out-File|Set-Content)\b[^\r\n]*\.(?:out|txt|log)\b)`)
+	scanBoundedGuardHintRe = regexp.MustCompile(`(?i)(?:(?:^|[;&|\s(])timeout\s+(?:-[a-zA-Z0-9=]+\s+)*[0-9]|\s-maxdepth\b|\s-Depth\b|\|\s*head\b|\bSelect-Object\s+-First\b|\bSelect\s+-First\b|\bWait-Job\s+-Timeout\b)`)
+)
+
+func extractBashCommand(in json.RawMessage) string {
+	var args struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(in, &args)
+	return strings.TrimSpace(args.Command)
+}
+
+func isUnboundedFullDiskRedirectScan(cmd string) bool {
+	if cmd == "" || scanBoundedGuardHintRe.MatchString(cmd) {
+		return false
+	}
+	if !scanRedirectTargetRe.MatchString(cmd) {
+		return false
+	}
+	return unboundedFindRootRe.MatchString(cmd) || unboundedGciRecurseRe.MatchString(cmd)
 }
 
 func isPredominantlyBinary(s string) bool {

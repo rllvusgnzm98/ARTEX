@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -1021,6 +1022,118 @@ func TestRequestRouteTask1631Regressions(t *testing.T) {
 		routes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": cmd}), "ok", false)
 		if len(routes) != 1 || routes[0].RouteKey != "GET 10.0.0.8/api" {
 			t.Fatalf("expected python URL route, got %+v", routes)
+		}
+	})
+}
+
+func TestRequestRouteDurationFilteringSQLCmdAndLocalNICFilter(t *testing.T) {
+	t.Run("isValidRouteHost rejects duration and size tokens", func(t *testing.T) {
+		rejected := []string{"10s", "500ms", "500MS", "2m", "1h", "3d", "100b", "64kb", "10MB", "2gb", "5k", "4g", "500us", "100ns", "5sec", "2tb"}
+		for _, tok := range rejected {
+			if isValidRouteHost(tok) {
+				t.Errorf("isValidRouteHost(%q) = true, want false", tok)
+			}
+		}
+		allowed := []string{"10.0.0.1", "192.168.2.11", "::1", "dc01.corp.local", "gw"}
+		for _, tok := range allowed {
+			if !isValidRouteHost(tok) {
+				t.Errorf("isValidRouteHost(%q) = false, want true", tok)
+			}
+		}
+	})
+
+	t.Run("nmap --host-timeout 10s does not produce tcp://10s", func(t *testing.T) {
+		cmd := "nmap -sV --host-timeout 10s --script-timeout 30s --max-rtt-timeout 500ms --max-rate 1000 -g 53 --top-ports 100 -p 1433 192.168.2.11"
+		routes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": cmd}), "1433/tcp open ms-sql-s", false)
+		if len(routes) != 1 || routes[0].RouteKey != "tcp://192.168.2.11:1433" {
+			t.Fatalf("unexpected nmap routes: %+v", routes)
+		}
+	})
+
+	t.Run("netcat skipNext flags and ping timeouts", func(t *testing.T) {
+		ncRoutes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": "nc -z -w 3 -i 1 -q 2 192.168.2.11 445"}), "succeeded", false)
+		if len(ncRoutes) != 1 || ncRoutes[0].RouteKey != "tcp://192.168.2.11:445" {
+			t.Fatalf("unexpected netcat routes: %+v", ncRoutes)
+		}
+		pingRoutes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": "ping -c 1 -W 2 -w 5 192.168.2.11"}), "1 received", false)
+		if len(pingRoutes) != 1 || pingRoutes[0].RouteKey != "host://192.168.2.11" {
+			t.Fatalf("unexpected ping routes: %+v", pingRoutes)
+		}
+		pingDurRoutes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": "ping -W 2s 192.168.2.11"}), "1 received", false)
+		if len(pingDurRoutes) != 1 || pingDurRoutes[0].RouteKey != "host://192.168.2.11" {
+			t.Fatalf("unexpected ping duration routes: %+v", pingDurRoutes)
+		}
+	})
+
+	t.Run("sqlcmd -S extracts mssql route cleanly", func(t *testing.T) {
+		cases := []struct {
+			cmd     string
+			wantKey string
+		}{
+			{`sqlcmd -S 192.168.2.11 -U sa -P Secret123 -Q "SELECT @@VERSION"`, "mssql://192.168.2.11:1433"},
+			{`sqlcmd -S 192.168.2.11,1434 -U sa -P 123456 -Q "SELECT 1"`, "mssql://192.168.2.11:1434"},
+			{`sqlcmd -S 'tcp:192.168.2.11\SQLEXPRESS,1435' -U sa -Q "SELECT 1"`, "mssql://192.168.2.11:1435"},
+			{`sqlcmd -S192.168.2.11,1433 -U sa`, "mssql://192.168.2.11:1433"},
+		}
+		for _, tc := range cases {
+			routes := ExtractObservedRoutes("Bash", mustJSON(map[string]any{"command": tc.cmd}), "1 rows affected", false)
+			if len(routes) != 1 || routes[0].RouteKey != tc.wantKey {
+				t.Fatalf("cmd=%q -> got %+v, want RouteKey=%q", tc.cmd, routes, tc.wantKey)
+			}
+		}
+	})
+
+	t.Run("local non-loopback NIC IPs filtered while 127.0.0.1 preserved", func(t *testing.T) {
+		orig := localInterfaceIPsFunc
+		localInterfaceIPsFunc = func() map[string]bool {
+			return map[string]bool{
+				"10.8.0.6":       true,
+				"192.168.111.25": true,
+				"127.0.0.1":      true, // verify loopback is still never filtered on non-control-plane ports
+			}
+		}
+		t.Cleanup(func() { localInterfaceIPsFunc = orig })
+
+		ts := NewToolSet(nil, "worker")
+		if got := ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://10.8.0.6:8080/health"}), mustJSON("ok"), false); len(got) != 0 {
+			t.Fatalf("expected VPN local NIC 10.8.0.6 to be filtered, got %+v", got)
+		}
+		if got := ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "nmap -p 445 192.168.111.25"}), mustJSON("closed"), false); len(got) != 0 {
+			t.Fatalf("expected wlan0 local NIC 192.168.111.25 to be filtered, got %+v", got)
+		}
+		localGot := ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://127.0.0.1:45123/fixture/ping"}), mustJSON("pong"), false)
+		if len(localGot) != 1 || localGot[0].RouteKey != "GET 127.0.0.1:45123/fixture/ping" {
+			t.Fatalf("expected 127.0.0.1:45123 to be preserved, got %+v", localGot)
+		}
+		targetGot := ts.ObserveToolExecution(context.Background(), "Bash", mustJSON(map[string]any{"command": "curl -s http://192.168.2.11/index.php"}), mustJSON("200"), false)
+		if len(targetGot) != 1 || targetGot[0].RouteKey != "GET 192.168.2.11/index.php" {
+			t.Fatalf("expected target 192.168.2.11 to be recorded, got %+v", targetGot)
+		}
+		if list := ts.requestTracker().List(); len(list) != 2 {
+			t.Fatalf("expected 2 recorded routes (127.0.0.1 + 192.168.2.11), got %+v", list)
+		}
+	})
+
+	t.Run("task_scope explicit ip authorization logic", func(t *testing.T) {
+		ipVPN := net.ParseIP("10.8.0.6")
+		ipWLAN := net.ParseIP("192.168.111.25")
+		if isHostExplicitlyAuthorizedInScopeRows(ipVPN, nil) {
+			t.Fatalf("expected nil scope rows not to authorize local NIC")
+		}
+		if !isHostExplicitlyAuthorizedInScopeRows(ipVPN, []db.TaskScope{{Kind: "ip", Net: "10.8.0.6/32", Source: "manual"}}) {
+			t.Fatalf("expected manual ip 10.8.0.6/32 to authorize local NIC")
+		}
+		if isHostExplicitlyAuthorizedInScopeRows(ipVPN, []db.TaskScope{{Kind: "ip", Net: "10.8.0.6/32", Source: "agent"}}) {
+			t.Fatalf("expected unapproved agent scope not to authorize local NIC")
+		}
+		if isHostExplicitlyAuthorizedInScopeRows(ipWLAN, []db.TaskScope{{Kind: "cidr", Net: "192.168.111.0/24", Source: "manual"}}) {
+			t.Fatalf("expected broad /24 cidr not to implicitly authorize attacker wlan0 NIC")
+		}
+		if isHostExplicitlyAuthorizedInScopeRows(ipVPN, []db.TaskScope{
+			{Kind: "ip", Net: "10.8.0.6/32", Source: "manual"},
+			{Kind: "exclude_ip", Net: "10.8.0.6/32", Source: "manual"},
+		}) {
+			t.Fatalf("expected exclude_ip to override authorization")
 		}
 	})
 }

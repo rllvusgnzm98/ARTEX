@@ -417,10 +417,79 @@ func TestWorkerToolWrappersBashBinaryGuard(t *testing.T) {
 
 func TestWorkerPromptGuidanceIncludesShellSendAndTimeouts(t *testing.T) {
 	sys := workerSystem("", "", "/data", "/data/tasks/1/i1", false, DefaultFootprint())
-	if !strings.Contains(sys, "shell_send(wait_ms=3000)") {
-		t.Fatalf("worker prompt missing shell_send(wait_ms=3000) guidance:\n%s", sys)
+	for _, want := range []string{"shell_send(wait_ms=3000)", "timeout", "20MB", "lsass.dmp", "wlan0"} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("worker prompt missing %q guidance:\n%s", want, sys)
+		}
 	}
-	if !strings.Contains(sys, "timeout") {
-		t.Fatalf("worker prompt missing explicit timeout guidance:\n%s", sys)
+
+	intranetSys := workerSystem("", "", "/data", "/data/tasks/1/i1", true, DefaultFootprint())
+	for _, want := range []string{"register_session", "credential_id", "tunnel_register", "via_session_id", "via_host"} {
+		if !strings.Contains(intranetSys, want) {
+			t.Fatalf("intranet worker prompt missing %q guidance:\n%s", want, intranetSys)
+		}
+	}
+}
+
+func TestWorkerToolWrappersBashSleepAndScanGuardrail(t *testing.T) {
+	var ran int
+	inner := &stubCoreTool{
+		name: "Bash",
+		callFn: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			ran++
+			return actool.Text("ok"), nil
+		},
+	}
+	guarded := wrapBashBinaryGuard(inner)
+
+	// 1. Pure sleep > 120s is rejected before calling inner Bash.
+	res, err := guarded.Call(t.Context(), json.RawMessage(`{"command":"sleep 180"}`), nil)
+	if err != nil {
+		t.Fatalf("expected nil Go error, got %v", err)
+	}
+	if !res.IsError || ran != 0 {
+		t.Fatalf("expected IsError=true and 0 inner calls for pure sleep 180, got IsError=%v ran=%d", res.IsError, ran)
+	}
+	if !strings.Contains(res.Flatten(), "watcher_register") || !strings.Contains(res.Flatten(), "120s") {
+		t.Fatalf("expected actionable watcher_register error, got: %s", res.Flatten())
+	}
+
+	// 2. Pure sleep <= 120s is allowed.
+	res, err = guarded.Call(t.Context(), json.RawMessage(`{"command":"sleep 120"}`), nil)
+	if err != nil || res.IsError || ran != 1 {
+		t.Fatalf("sleep 120 should pass through cleanly: err=%v res=%+v ran=%d", err, res, ran)
+	}
+
+	// 3. Unbounded full-disk redirect scans execute and append guardrail warning.
+	for _, cmd := range []string{
+		`find / -name "*flag*" 2>/dev/null > /tmp/all.txt`,
+		`powershell -c "Get-ChildItem C:\\ -Recurse | Out-File C:\\Temp\\files.out"`,
+	} {
+		in, _ := json.Marshal(map[string]string{"command": cmd})
+		res, err = guarded.Call(t.Context(), in, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("unbounded scan %q unexpectedly failed: err=%v res=%+v", cmd, err, res)
+		}
+		if !strings.Contains(res.Flatten(), "guardrail warning") {
+			t.Fatalf("expected guardrail warning for %q, got: %s", cmd, res.Flatten())
+		}
+	}
+
+	// 4. Legitimate bounded scans and normal commands pass through with zero warning.
+	for _, cmd := range []string{
+		`timeout 30 find / -name "*.conf" > conf.txt`,
+		`find / -maxdepth 2 -name "*.conf" > conf.txt`,
+		`find /var/www/html -type f > web.txt`,
+		`Get-ChildItem C:\inetpub -Recurse -Depth 2 > web.txt`,
+		`curl -s --max-time 15 http://127.0.0.1:8080/health`,
+	} {
+		in, _ := json.Marshal(map[string]string{"command": cmd})
+		res, err = guarded.Call(t.Context(), in, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("normal command %q failed: err=%v res=%+v", cmd, err, res)
+		}
+		if res.Flatten() != "ok" {
+			t.Fatalf("normal command %q should not get warning, got: %s", cmd, res.Flatten())
+		}
 	}
 }

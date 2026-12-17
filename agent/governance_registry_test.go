@@ -93,8 +93,37 @@ func TestWatcherRegisterValidationUnit(t *testing.T) {
 	if err := validateWatcherProbeSpec(json.RawMessage(`{"type":"tcp_connect","ports":[445,3389]}`)); err != nil {
 		t.Errorf("tcp_connect probe_spec rejected: %v", err)
 	}
-	if err := validateWatcherProbeSpec(json.RawMessage(`{"type":"icmp"}`)); err == nil {
-		t.Errorf("expected error for unsupported probe_spec type icmp")
+	for _, validSpec := range []string{
+		`{"type":"socks_tcp_connect","tunnel_id":39,"ports":[445]}`,
+		`{"type":"socks_tcp_connect","tunnel_id":"39","timeout_ms":1500}`,
+		`{"type":"tcp_connect","tunnel_id":12}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"127.0.0.1:1080"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"socks5://127.0.0.1:1080"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"[::1]:1080"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"socks5://localhost:10808"}`,
+	} {
+		if err := validateWatcherProbeSpec(json.RawMessage(validSpec)); err != nil {
+			t.Errorf("valid probe_spec %s rejected: %v", validSpec, err)
+		}
+	}
+	for _, badSpec := range []string{
+		`{"type":"icmp"}`,
+		`{"type":"socks_tcp_connect","tunnel_id":0}`,
+		`{"type":"socks_tcp_connect","tunnel_id":-3}`,
+		`{"type":"socks_tcp_connect","tunnel_id":"abc"}`,
+		`{"type":"socks_tcp_connect","tunnel_id":""}`,
+		`{"type":"socks_tcp_connect","tunnel_id":true}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"http://127.0.0.1:8080"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"127.0.0.1"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"127.0.0.1:70000"}`,
+		`{"type":"socks_tcp_connect","proxy_addr":"socks5://user:pass@127.0.0.1:1080"}`,
+		`{"type":"socks_tcp_connect","ports":[0]}`,
+		`{"type":"socks_tcp_connect","timeout_ms":-1}`,
+		`[]`,
+	} {
+		if err := validateWatcherProbeSpec(json.RawMessage(badSpec)); err == nil {
+			t.Errorf("expected error for malformed probe_spec %s", badSpec)
+		}
 	}
 
 	// Exercise watcher_register tool validation directly without needing a DB row.
@@ -114,6 +143,17 @@ func TestWatcherRegisterValidationUnit(t *testing.T) {
 	}
 	if !res.IsError {
 		t.Fatalf("expected tool error for invalid probe_spec type, got %s", res.Flatten())
+	}
+	res, err = tool.Call(context.Background(), json.RawMessage(`{"name":"bad-tunnel-id","targets":["192.168.52.30"],"probe_spec":{"type":"socks_tcp_connect","tunnel_id":"not-a-num"}}`), nil)
+	if err != nil {
+		t.Fatalf("tool call error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected tool error for malformed tunnel_id, got %s", res.Flatten())
+	}
+	rawSchema, mErr := json.Marshal(tool.InputSchema())
+	if mErr != nil || !strings.Contains(string(rawSchema), "socks_tcp_connect") || !strings.Contains(string(rawSchema), "tunnel_id") {
+		t.Fatalf("watcher_register schema should document socks_tcp_connect and tunnel_id, got %s (err=%v)", string(rawSchema), mErr)
 	}
 }
 
