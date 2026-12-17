@@ -462,12 +462,10 @@ func (t *ToolSet) watcherRegister() actool.CoreTool {
 			}
 			allowAutoScope := false
 			if policy, err := t.as.TaskPolicy(t.taskID); err == nil {
-				if policy.Profile == db.ProfileCTFLab || policy.ScopeExpansion == "auto" {
+				scopeApproval, _, _ := t.as.TaskApprovalSettings(t.taskID)
+				if policy.Profile == db.ProfileCTFLab || policy.ScopeExpansion == "auto" || (!scopeApproval && policy.ScopeExpansion != "forbid") {
 					allowAutoScope = true
 				}
-			}
-			if scopeApproval, _, err := t.as.TaskApprovalSettings(t.taskID); err == nil && !scopeApproval {
-				allowAutoScope = true
 			}
 			if allowed, reason := WatcherTargetsAuthorized(scopeRows, targets, allowAutoScope); !allowed {
 				return actool.Errorf(fmt.Sprintf("%s（请在 targets 中使用本任务已授权的干净 IP/域名/URL，或先完成 scope 授权后再登记 watcher）", reason)), nil

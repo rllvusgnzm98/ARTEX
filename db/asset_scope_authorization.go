@@ -140,7 +140,7 @@ func (s *AssetStore) CheckAssetsAuthorized(taskID int64, assetIDs []int64) ([]As
 		return nil, err
 	}
 	scopeApproval, _, _ := s.db.TaskApprovalSettings(taskID)
-	autoExpand := policy.ScopeExpansion == "auto" || !scopeApproval
+	autoExpand := policy.ScopeExpansion == "auto" || (!scopeApproval && policy.ScopeExpansion != "forbid")
 	out := make([]AssetScopeDecision, 0, len(assetIDs))
 	companyScope := map[int64]bool{}
 	hasAuthorizedScope := false

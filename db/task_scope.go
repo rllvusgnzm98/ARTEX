@@ -431,12 +431,11 @@ func (s *AssetStore) AddAutoScopeCtx(ctx context.Context, taskID int64, assetTyp
 	existing = s.expandAuthorizedDerivedScope(existing)
 	decision, pendingKind, pendingVal := evaluateAutoScope(existing, cand)
 	if decision == autoScopePending {
-		scopeApproval, _, _ := s.db.TaskApprovalSettings(taskID)
-		if !scopeApproval {
-			return s.upsertTaskScope(cand)
-		}
-		if policy, err := s.db.TaskPolicy(taskID); err == nil && policy.ScopeExpansion == "auto" {
-			return s.upsertTaskScope(cand)
+		if policy, err := s.db.TaskPolicy(taskID); err == nil {
+			scopeApproval, _, _ := s.db.TaskApprovalSettings(taskID)
+			if policy.ScopeExpansion == "auto" || (!scopeApproval && policy.ScopeExpansion != "forbid") {
+				return s.upsertTaskScope(cand)
+			}
 		}
 	}
 	switch decision {
