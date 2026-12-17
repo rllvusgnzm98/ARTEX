@@ -129,7 +129,19 @@ func (s *Server) reconRegisterPendingScope(taskID int64, ips map[string]bool) {
 			}
 		}
 	}
+	scopeApproval := true
+	if s.m.pg != nil {
+		if sa, _, err := s.m.pg.TaskApprovalSettings(taskID); err == nil {
+			scopeApproval = sa
+		}
+	}
 	for seg, exampleIP := range segExample {
+		if !scopeApproval {
+			if _, err := as.AddAgentScope(taskID, "cidr", seg, "recon auto-scope (scope_approval_enabled=false)", "auto"); err != nil {
+				log.Printf("[pendingscope] 任务 %d 自动扩入网段 %s 失败: %v", taskID, seg, err)
+			}
+			continue
+		}
 		created, err := as.UpsertPendingScope(taskID, "cidr", seg)
 		if err != nil {
 			log.Printf("[pendingscope] 任务 %d 登记 %s 失败: %v", taskID, seg, err)

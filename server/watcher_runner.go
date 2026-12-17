@@ -119,6 +119,9 @@ func (m *Manager) watcherScopeAllows(w *pgdb.TaskWatcher) (bool, string) {
 				allowAutoScope = true
 			}
 		}
+		if scopeApproval, _, err := m.pg.TaskApprovalSettings(w.TaskID); err == nil && !scopeApproval {
+			allowAutoScope = true
+		}
 	}
 	if allowAutoScope {
 		profile = pgdb.ProfileCTFLab

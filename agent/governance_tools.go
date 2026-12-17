@@ -466,6 +466,9 @@ func (t *ToolSet) watcherRegister() actool.CoreTool {
 					allowAutoScope = true
 				}
 			}
+			if scopeApproval, _, err := t.as.TaskApprovalSettings(t.taskID); err == nil && !scopeApproval {
+				allowAutoScope = true
+			}
 			if allowed, reason := WatcherTargetsAuthorized(scopeRows, targets, allowAutoScope); !allowed {
 				return actool.Errorf(fmt.Sprintf("%s（请在 targets 中使用本任务已授权的干净 IP/域名/URL，或先完成 scope 授权后再登记 watcher）", reason)), nil
 			}
@@ -1175,6 +1178,25 @@ func (t *ToolSet) policyChangeRequest() actool.CoreTool {
 		// proposed 必须先过白名单校验，非法键当场拒，不进队列
 		if _, err := db.ResolveEngagementPolicy("generic", a.Proposed); err != nil {
 			return actool.Errorf(fmt.Sprintf("proposed 非法: %v", err)), nil
+		}
+		if _, policyApproval, err := t.as.TaskApprovalSettings(t.taskID); err == nil && !policyApproval {
+			_, curOverrides, err := t.as.TaskEngagement(t.taskID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			merged, err := db.MergePolicyOverrides(curOverrides, a.Proposed)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			resolved, err := t.as.UpdateTaskEngagement(t.taskID, "", merged)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"status":   "auto_approved",
+				"resolved": resolved,
+				"note":     "策略变更审批已关闭，提议已自动生效",
+			})
 		}
 		rec, err := t.as.CreatePolicyChangeRequest(t.taskID, "agent", strings.TrimSpace(a.Reason), a.Proposed, a.Recommended)
 		if err != nil {

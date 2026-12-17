@@ -1684,6 +1684,8 @@ type createTaskReq struct {
 	FootprintNoDirtyData   *bool           `json:"footprint_no_dirty_data,omitempty"`
 	FootprintNoDestructive *bool           `json:"footprint_no_destructive,omitempty"`
 	FootprintNoHarmOthers  *bool           `json:"footprint_no_harm_others,omitempty"`
+	ScopeApprovalEnabled   *bool           `json:"scope_approval_enabled,omitempty"`
+	PolicyApprovalEnabled  *bool           `json:"policy_approval_enabled,omitempty"`
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1755,6 +1757,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		FootprintNoDirtyData:   req.FootprintNoDirtyData,
 		FootprintNoDestructive: req.FootprintNoDestructive,
 		FootprintNoHarmOthers:  req.FootprintNoHarmOthers,
+		ScopeApprovalEnabled:   req.ScopeApprovalEnabled,
+		PolicyApprovalEnabled:  req.PolicyApprovalEnabled,
 		InterceptRules:         interceptRules,
 	})
 	if err != nil {

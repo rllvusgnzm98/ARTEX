@@ -3166,6 +3166,8 @@ function CreateTaskSheet({
   const [footprintNoDirtyData, setFootprintNoDirtyData] = React.useState(false);
   const [footprintNoDestructive, setFootprintNoDestructive] = React.useState(false);
   const [footprintNoHarmOthers, setFootprintNoHarmOthers] = React.useState(false);
+  const [scopeApprovalEnabled, setScopeApprovalEnabled] = React.useState(true);
+  const [policyApprovalEnabled, setPolicyApprovalEnabled] = React.useState(true);
   const footprintEnabled =
     footprintPace || footprintMinTouch || footprintNoDirtyData || footprintNoDestructive || footprintNoHarmOthers;
   function setAllFootprints(on: boolean) {
@@ -3252,6 +3254,8 @@ function CreateTaskSheet({
         footprintNoDirtyData,
         footprintNoDestructive,
         footprintNoHarmOthers,
+        scopeApprovalEnabled,
+        policyApprovalEnabled,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3271,6 +3275,8 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setAllFootprints(false);
+      setScopeApprovalEnabled(true);
+      setPolicyApprovalEnabled(true);
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3558,6 +3564,32 @@ function CreateTaskSheet({
                       </label>
                     </div>
                   )}
+                </div>
+                <div className="grid gap-1">
+                  <label htmlFor="scope-approval" className="flex items-center gap-2 text-sm">
+                    <Switch
+                      id="scope-approval"
+                      checked={scopeApprovalEnabled}
+                      onCheckedChange={setScopeApprovalEnabled}
+                    />
+                    网段授权审批
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    默认开启：发现范围外新网段或资产时登记待授权并需人工审批。关闭后自动扩入任务范围，不阻塞执行也不产生待授权卡片。
+                  </p>
+                </div>
+                <div className="grid gap-1">
+                  <label htmlFor="policy-approval" className="flex items-center gap-2 text-sm">
+                    <Switch
+                      id="policy-approval"
+                      checked={policyApprovalEnabled}
+                      onCheckedChange={setPolicyApprovalEnabled}
+                    />
+                    策略变更审批
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    默认开启：AI 发起的策略变更提议需人工审批后生效。关闭后提议直接自动生效，不阻塞执行也不产生待审批卡片。
+                  </p>
                 </div>
               </CollapsibleContent>
             </Collapsible>
