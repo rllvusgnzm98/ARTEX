@@ -115,8 +115,11 @@ func (m *Manager) watcherScopeAllows(w *pgdb.TaskWatcher) (bool, string) {
 	if m.pg != nil {
 		if p, overrides, err := m.pg.TaskEngagement(w.TaskID); err == nil {
 			profile = p
-			if pol, err := pgdb.ResolveEngagementPolicy(p, overrides); err == nil && pol.ScopeExpansion == "auto" {
-				allowAutoScope = true
+			if pol, err := pgdb.ResolveEngagementPolicy(p, overrides); err == nil {
+				scopeApproval, _, _ := m.pg.TaskApprovalSettings(w.TaskID)
+				if pol.ScopeExpansion == "auto" || (!scopeApproval && pol.ScopeExpansion != "forbid") {
+					allowAutoScope = true
+				}
 			}
 		}
 	}

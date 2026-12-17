@@ -544,6 +544,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     footprint_no_dirty_data BOOLEAN NOT NULL DEFAULT true,
     footprint_no_destructive BOOLEAN NOT NULL DEFAULT true,
     footprint_no_harm_others BOOLEAN NOT NULL DEFAULT true,
+    scope_approval_enabled BOOLEAN NOT NULL DEFAULT true,
+    policy_approval_enabled BOOLEAN NOT NULL DEFAULT true,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -575,6 +577,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_min_touch BOOLEAN NOT NULL 
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_no_dirty_data BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_no_destructive BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS footprint_no_harm_others BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_approval_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS policy_approval_enabled BOOLEAN NOT NULL DEFAULT true;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.

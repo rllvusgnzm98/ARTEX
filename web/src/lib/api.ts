@@ -306,6 +306,8 @@ export const api = {
     footprintNoDirtyData?: boolean;
     footprintNoDestructive?: boolean;
     footprintNoHarmOthers?: boolean;
+    scopeApprovalEnabled?: boolean;
+    policyApprovalEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -326,6 +328,8 @@ export const api = {
       footprint_no_dirty_data: input.footprintNoDirtyData ?? false,
       footprint_no_destructive: input.footprintNoDestructive ?? false,
       footprint_no_harm_others: input.footprintNoHarmOthers ?? false,
+      scope_approval_enabled: input.scopeApprovalEnabled ?? true,
+      policy_approval_enabled: input.policyApprovalEnabled ?? true,
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),

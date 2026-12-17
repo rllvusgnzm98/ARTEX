@@ -44,6 +44,8 @@ export interface Task {
   footprint_no_dirty_data?: boolean;
   footprint_no_destructive?: boolean;
   footprint_no_harm_others?: boolean;
+  scope_approval_enabled?: boolean;
+  policy_approval_enabled?: boolean;
 }
 
 export interface TaskCategory {
