@@ -20,11 +20,20 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { useAuthedEventSource } from "@/hooks/use-authed-event-source";
 import { api } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
-import type { SharedBrowserAction, SharedBrowserInput, SharedBrowserStatus } from "@/lib/types";
+import type { Conversation, SharedBrowserAction, SharedBrowserInput, SharedBrowserStatus, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // 共享浏览器实时画面：与 Agent 通过 browser MCP 驱动的是同一个 Chromium 实例。
@@ -62,6 +71,23 @@ function tabLabel(tab: { title: string; url: string }): string {
   return tab.url || "新标签页";
 }
 
+function truncateLabel(text: string, max = 36): string {
+  const trimmed = text.trim();
+  return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+}
+
+function scopePayload(scope: string): { task_id?: number; session_id?: string } | undefined {
+  if (scope.startsWith("task-")) {
+    const id = Number.parseInt(scope.slice(5), 10);
+    if (Number.isInteger(id) && id > 0) return { task_id: id };
+  }
+  if (scope.startsWith("session-")) {
+    const sid = scope.slice(8).trim();
+    if (sid) return { session_id: sid };
+  }
+  return undefined;
+}
+
 export default function SharedBrowserPage() {
   const [status, setStatus] = React.useState<SharedBrowserStatus>(EMPTY_STATUS);
   const [frame, setFrame] = React.useState("");
@@ -71,6 +97,10 @@ export default function SharedBrowserPage() {
   const [editingAddress, setEditingAddress] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [conversations, setConversations] = React.useState<Conversation[]>([]);
+  const [selectedScope, setSelectedScope] = React.useState("operator");
+  const userPickedScopeRef = React.useRef(false);
 
   const viewRef = React.useRef<HTMLDivElement>(null);
   const imgRef = React.useRef<HTMLImageElement>(null);
@@ -97,6 +127,50 @@ export default function SharedBrowserPage() {
       }
     };
   }, []);
+
+  React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const taskParam = params.get("task_id")?.trim() ?? "";
+    if (/^\d+$/.test(taskParam)) {
+      const taskId = Number.parseInt(taskParam, 10);
+      if (Number.isInteger(taskId) && taskId > 0) {
+        userPickedScopeRef.current = true;
+        setSelectedScope(`task-${taskId}`);
+      }
+    } else {
+      const sessionParam = params.get("session_id")?.trim() ?? "";
+      if (sessionParam) {
+        userPickedScopeRef.current = true;
+        setSelectedScope(`session-${sessionParam}`);
+      }
+    }
+
+    if (MOCK) return;
+    let alive = true;
+    api
+      .tasks()
+      .then((r) => {
+        if (!alive) return;
+        setTasks(r.tasks.filter((t) => /^\d+$/.test(t.id) && Number(t.id) > 0));
+      })
+      .catch(() => undefined);
+    api
+      .conversations()
+      .then((items) => {
+        if (!alive) return;
+        setConversations(items.filter((c) => Number.isInteger(c.id) && c.id > 0));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (status.running && status.profile_scope && !userPickedScopeRef.current) {
+      setSelectedScope(status.profile_scope);
+    }
+  }, [status.running, status.profile_scope]);
 
   // 先查询一次状态，确认后端已开启共享浏览器再建立 SSE 流（未开启时 stream 返回 409）。
   React.useEffect(() => {
@@ -154,6 +228,17 @@ export default function SharedBrowserPage() {
 
   const control = React.useCallback(
     (action: SharedBrowserAction, target?: string) => runAction(() => api.browserControl(action, target)),
+    [runAction],
+  );
+
+  const startScope = React.useCallback(
+    (scope: string) =>
+      runAction(async () => {
+        const s = await api.browserStart(scopePayload(scope));
+        setFrame("");
+        if (s.enabled) setStreamReady(true);
+        return s;
+      }),
     [runAction],
   );
 
@@ -263,6 +348,14 @@ export default function SharedBrowserPage() {
   if (status.operator) holder = "operator";
   else if (status.agent) holder = "agent";
 
+  const currentScope = status.profile_scope ?? "";
+  const isScopeChanged = !status.running || selectedScope !== currentScope;
+  const isScopeLocked = status.running && (status.operator || Boolean(status.agent));
+  const hasSelectedOption =
+    selectedScope === "operator" ||
+    tasks.some((t) => `task-${t.id}` === selectedScope) ||
+    conversations.some((c) => `session-conv-${c.id}` === selectedScope);
+
   let placeholder: React.ReactNode;
   if (MOCK) {
     placeholder = <span>共享浏览器实时画面需要连接 ARTEX 后端。</span>;
@@ -275,11 +368,51 @@ export default function SharedBrowserPage() {
           共享浏览器会在 Agent 首次调用浏览器工具时自动启动；您也可以现在手动启动，以便在任务开始前预先登录目标系统。
         </span>
         {status.error && <span className="text-red-600 dark:text-red-400">{status.error}</span>}
-        <Button size="sm" disabled={busy} onClick={() => void runAction(() => api.browserStart())}>
+        <Button size="sm" disabled={busy} onClick={() => void startScope(selectedScope)}>
           {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
           启动浏览器
         </Button>
       </>
+    );
+  }
+
+  let scopeAction: React.ReactNode;
+  if (!status.running) {
+    scopeAction = (
+      <Button size="sm" className="h-8" disabled={MOCK || busy} onClick={() => void startScope(selectedScope)}>
+        {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
+        启动浏览器
+      </Button>
+    );
+  } else if (isScopeChanged) {
+    scopeAction = (
+      <Button
+        size="sm"
+        variant="secondary"
+        className="h-8"
+        disabled={MOCK || busy || isScopeLocked}
+        onClick={() => void startScope(selectedScope)}
+      >
+        {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <RotateCwIcon className="size-3.5" />}
+        切换并重启
+      </Button>
+    );
+  } else {
+    scopeAction = <span className="text-muted-foreground text-xs">当前已使用此配置</span>;
+  }
+
+  let scopeHint: React.ReactNode = null;
+  if (status.running && status.operator) {
+    scopeHint = (
+      <span className="text-amber-600 text-xs dark:text-amber-400">人工接管中，切换前请先点击「交还控制」</span>
+    );
+  } else if (status.running && status.agent) {
+    scopeHint = <span className="text-muted-foreground text-xs">Agent 操控中，暂不可切换</span>;
+  } else if (selectedScope === "operator") {
+    scopeHint = (
+      <span className="text-muted-foreground text-xs">
+        提示：如需为任务预登录，请选择具体任务，否则任务运行时会切到 task-&lt;id&gt;。
+      </span>
     );
   }
 
@@ -335,6 +468,74 @@ export default function SharedBrowserPage() {
               立即接管
             </Button>
           )}
+        </div>
+      )}
+
+      {status.enabled && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+          <span className="font-medium text-muted-foreground text-xs">隔离配置</span>
+          <Select
+            value={selectedScope}
+            onValueChange={(v) => {
+              if (!v) return;
+              userPickedScopeRef.current = true;
+              setSelectedScope(v);
+            }}
+            disabled={MOCK || busy || isScopeLocked}
+          >
+            <SelectTrigger className="h-8 w-80 max-w-full text-xs">
+              <SelectValue placeholder="选择隔离配置" />
+            </SelectTrigger>
+            <SelectContent>
+              {!hasSelectedOption && (
+                <>
+                  <SelectGroup>
+                    <SelectLabel>当前/指定配置</SelectLabel>
+                    <SelectItem value={selectedScope} className="font-mono text-xs">
+                      {selectedScope}
+                    </SelectItem>
+                  </SelectGroup>
+                  <SelectSeparator />
+                </>
+              )}
+              <SelectGroup>
+                <SelectLabel>任务（与对应任务共享登录态）</SelectLabel>
+                {tasks.length > 0 ? (
+                  tasks.map((t) => (
+                    <SelectItem key={t.id} value={`task-${t.id}`} className="text-xs">
+                      #{t.id} {truncateLabel(t.name?.trim() || t.description?.trim() || "未命名任务")}
+                      {t.status === "running" ? " (运行中)" : ""}
+                    </SelectItem>
+                  ))
+                ) : (
+                  <div className="px-2 py-1 text-muted-foreground text-xs">暂无任务</div>
+                )}
+              </SelectGroup>
+              <SelectSeparator />
+              <SelectGroup>
+                <SelectLabel>对话会话</SelectLabel>
+                {conversations.length > 0 ? (
+                  conversations.map((c) => (
+                    <SelectItem key={c.id} value={`session-conv-${c.id}`} className="text-xs">
+                      对话 #{c.id} {truncateLabel(c.title?.trim() || "未命名对话")}
+                    </SelectItem>
+                  ))
+                ) : (
+                  <div className="px-2 py-1 text-muted-foreground text-xs">暂无对话</div>
+                )}
+              </SelectGroup>
+              <SelectSeparator />
+              <SelectGroup>
+                <SelectLabel>独立会话</SelectLabel>
+                <SelectItem value="operator" className="text-xs">
+                  operator（不与任务共享）
+                </SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+
+          {scopeAction}
+          {scopeHint}
         </div>
       )}
 
